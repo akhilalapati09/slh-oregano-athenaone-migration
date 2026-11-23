@@ -18,7 +18,8 @@ One connection per public call, closed when the call returns. The generated stat
 oregon_sync/agent/sql/pm/<Table>.sql by oregon_sync/agent/sql/build_pm_sql.py (a test keeps them in sync).
 Errors carry a code, the table and the exception class name only (PmSourceError, original chained): never row values or a
 driver message, which can quote data. Files are written to <name>.part and renamed when complete, so a failed call leaves
-no partial file and a re-run simply overwrites. Every statement has an ORDER BY on the primary key (extract chunks follow
+no partial file and a re-run simply overwrites. CSV text (csv_value): SQL NULL is written as \\N and an empty string as
+an empty field, so the two stay apart; a text value starting with a backslash gets one more backslash in front. Every statement has an ORDER BY on the primary key (extract chunks follow
 the sorted ids), so unchanged data gives byte-identical files."""
 from __future__ import annotations
 
@@ -91,6 +92,7 @@ WRITE_PERMS = ("INSERT", "UPDATE", "DELETE")
 SNAPSHOT_HEADER = ("pk", "patient_profile_id", "row_hash")
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 OWNER_COLUMNS = "o ([OwnedRowId], [OwnerPatientProfileId])"
+NULL_TEXT = r"\N"  # SQL NULL in extract files (csv_value)
 
 # Executed without parameters, so the literal '%' is safe. Rule as etl/sql/30_xform_patient.sql include_flag.
 LIST_PATIENTS_SQL = """SELECT p.[PatientProfileId], p.[PatientId],
@@ -194,8 +196,13 @@ def _typed(value: Any) -> tuple[str, str]:
 
 
 def csv_value(value: Any) -> str:
-    """Text written to extract files: NULL as empty, datetimes ISO-8601, bytes as hex, bit as 1/0."""
-    return "" if value is None else _typed(value)[1]
+    """Text written to extract files: NULL as the sentinel NULL_TEXT (\\N), '' as an empty field, a text value starting
+    with a backslash with one more in front (so it never reads as the sentinel), datetimes ISO-8601, bytes as hex, bit as
+    1/0. The staging loader decodes it (oregon_sync/controller/stage_schema.convert_expr)."""
+    if value is None:
+        return NULL_TEXT
+    tag, text = _typed(value)
+    return "\\" + text if tag == "s" and text.startswith("\\") else text
 
 
 def row_fingerprint(values: Iterable[Any]) -> str:

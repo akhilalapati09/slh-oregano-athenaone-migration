@@ -6,6 +6,7 @@ from __future__ import annotations
 import csv
 import datetime as dt
 import gzip
+import hashlib
 import re
 import uuid
 from decimal import Decimal
@@ -164,7 +165,25 @@ def test_extract_writes_none_empty_bytes_hex_decimal_plain_and_lf_line_ends(tmp_
     src.extract([1], tmp_path)
     raw = gzip.decompress((tmp_path / "PatientRace.csv.gz").read_bytes()).decode("utf-8")
     assert "\r" not in raw.replace('a,"b"\nc', "")
-    assert _read_gz(tmp_path / "PatientRace.csv.gz")[1] == ["1", "", "00ff", "0.00000000", "1", "1970-01-15", 'a,"b"\nc']
+    assert _read_gz(tmp_path / "PatientRace.csv.gz")[1] == ["1", r"\N", "00ff", "0.00000000", "1", "1970-01-15", 'a,"b"\nc']
+
+
+# value -> extract text: NULL is the sentinel \N, '' an empty field, a leading backslash doubled
+CSV_TEXT = [(None, r"\N"), ("", ""), (" ", " "), (r"\N", r"\\N"), (r"\\N", r"\\\N"), ("\\", "\\\\"), (r"a\N", r"a\N"),
+            ("x", "x"), (0, "0"), (b"", ""), (Decimal("0"), "0")]
+
+
+@pytest.mark.parametrize("value, text", CSV_TEXT)
+def test_csv_value_writes_null_as_sentinel_and_escapes_a_leading_backslash(value, text):
+    """The staging loader decodes this again (oregon_sync/controller/stage_schema.convert_expr)."""
+    assert pm.csv_value(value) == text
+
+
+def test_snapshot_fingerprints_are_computed_on_values_not_on_csv_text():
+    """The NULL sentinel is a CSV-text rule only: fingerprints still tell NULL, '' and the text \\N apart, as before."""
+    assert len({row_fingerprint([None]), row_fingerprint([""]), row_fingerprint([r"\N"])}) == 3
+    payload = '[null,["s","\\\\x"]]'  # JSON of the typed values, independent of csv_value
+    assert row_fingerprint([None, "\\x"]) == hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def test_extract_rejects_empty_batch(tmp_path):
@@ -223,8 +242,8 @@ def test_extract_reference_ships_the_source_schema_of_every_shipped_table(tmp_pa
     assert rows[0] == list(pm.COLUMNS_HEADER) == [
         "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH", "NUMERIC_PRECISION",
         "NUMERIC_SCALE", "DATETIME_PRECISION", "IS_NULLABLE"]
-    assert rows[1] == ["PatientProfile", "PatientProfileId", "1", "int", "", "10", "0", "", "YES"]
-    assert rows[2] == ["PatientProfile", "Note", "2", "varchar", "60", "", "", "", "YES"]
+    assert rows[1] == ["PatientProfile", "PatientProfileId", "1", "int", r"\N", "10", "0", r"\N", "YES"]
+    assert rows[2] == ["PatientProfile", "Note", "2", "varchar", "60", r"\N", r"\N", r"\N", "YES"]
 
 
 def test_extract_reference_fails_when_a_shipped_table_has_no_columns_visible(tmp_path):

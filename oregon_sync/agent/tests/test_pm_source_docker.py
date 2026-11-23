@@ -138,6 +138,8 @@ def test_extract_returns_only_given_patients(source, tmp_path, monkeypatch):
                           "DateOfServiceFrom", "Created", "LastModified"]
     assert (proc["TotalFee"], proc["Stamp"], proc["Voided"], proc["DateOfServiceFrom"]) == (
         "120.5000", "00ff", "0", "2026-02-01T00:00:00")
+    second = _read(tmp_path / "PatientVisitProcs.csv.gz")[1]  # SQL NULL is the sentinel \N, never an empty field
+    assert (second["Stamp"], second["DateOfServiceFrom"]) == (pm.NULL_TEXT, pm.NULL_TEXT) == (r"\N", r"\N")
 
 
 def test_obsolete_patient_listed_with_flag(source):
@@ -156,6 +158,7 @@ def test_extract_reference_ships_whole_tables(source, tmp_path):
     assert [(r["COLUMN_NAME"], r["DATA_TYPE"]) for r in procs][:4] == [
         ("PatientVisitProcsId", "int"), ("PatientVisitId", "int"), ("CPTCode", "varchar"), ("TotalFee", "money")]
     assert procs[2]["CHARACTER_MAXIMUM_LENGTH"] == "10" and procs[6]["DATA_TYPE"] == "varbinary"
+    assert procs[0]["CHARACTER_MAXIMUM_LENGTH"] == r"\N"  # NULL for an int column
 
 
 def test_snapshot_hash_changes_when_any_column_changes(source, db, tmp_path):
