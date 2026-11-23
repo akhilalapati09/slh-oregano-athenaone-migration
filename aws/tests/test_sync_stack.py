@@ -275,7 +275,8 @@ def test_task_role_sqs_dynamodb_s3_scoped(resources):
     assert {a for a in by_action if a.startswith("sqs:")} == {
         "sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes",
     }
-    ddb = {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query"}
+    ddb = {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query",
+           "dynamodb:BatchWriteItem"}
     assert {a for a in by_action if a.startswith("dynamodb:")} == ddb
     for action in ddb:
         assert by_action[action] == [("Allow", ["${StateTable.Arn}"], None)]
@@ -605,6 +606,28 @@ def test_boundary_covers_every_task_and_execution_role_action(resources):
     allowed = {a for s in doc["Statement"] for a in _actions(s)}
     used = {a for d in (_task_role_policy(resources), _execution_role_policy(resources))
             for s in _statements(d) for a in _actions(s)}
+    assert used <= allowed, used - allowed
+
+
+STATE_STORE_PY = AWS_DIR.parent / "oregon_sync" / "controller" / "state.py"
+
+
+def _state_store_dynamodb_actions():
+    """dynamodb:<Action> of every low-level client call in the controller's StateStore (self._ddb.<method>(...))."""
+    methods = set(re.findall(r"self\._ddb\.(\w+)\(", STATE_STORE_PY.read_text(encoding="utf-8")))
+    return {"dynamodb:" + "".join(part.capitalize() for part in m.split("_")) for m in methods}
+
+
+def test_task_role_and_boundary_allow_every_state_store_dynamodb_call(resources):
+    used = _state_store_dynamodb_actions()
+    assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:BatchWriteItem"} <= used  # the scan works
+    by_action = _by_action(_task_role_policy(resources))
+    for action in sorted(used):
+        assert by_action.get(action) == [("Allow", ["${StateTable.Arn}"], None)], action
+    doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
+    table = f"arn:aws:dynamodb:{REGION}:{ACCOUNT}:table/slh-migration-*"
+    allowed = {a for stmt in doc["Statement"] if stmt["Effect"] == "Allow" and table in _list(stmt["Resource"])
+               for a in _actions(stmt)}
     assert used <= allowed, used - allowed
 
 
