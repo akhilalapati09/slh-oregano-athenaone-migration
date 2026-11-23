@@ -1,13 +1,14 @@
 """Reads the client's practice-management database (athenaPractice, SQL Server) strictly read-only into local gzip CSV files:
-the patient list, the rows of a batch of patients from the 11 patient-owned tables, whole reference tables, and per-table
-row-fingerprint snapshots for change detection. Nothing is created or changed on the source: the only statements sent are
-the three SET session options and plain SELECTs; patient ids travel only as bind parameters (at most 1,000 per statement).
+the patient list, the rows of a batch of patients from the 11 patient-owned tables, whole reference tables plus the source
+schema (INFORMATION_SCHEMA.COLUMNS) of all 16 shipped tables, and per-table row-fingerprint snapshots for change detection.
+Nothing is created or changed on the source: the only statements sent are the three SET session options and plain SELECTs;
+patient ids (at most 1,000 per statement) and table names travel only as bind parameters.
 
     source = PmSource(connect)
     source.assert_read_only()                      # PermissionError("PM_WRITE_PERMISSION" | "PM_PERMISSION_UNVERIFIED")
     refs = source.list_patients()                  # [PatientRef(patient_profile_id, patient_id, included), ...]
     source.extract([r.patient_profile_id for r in refs[:500]], Path("out/batch1"))   # <Table>.csv.gz -> {table: rows}
-    source.extract_reference(Path("out/reference"))                                  # <Table>.csv.gz -> {table: rows}
+    source.extract_reference(Path("out/reference"))   # <Table>.csv.gz + _columns.csv.gz -> {table | "_columns": rows}
     source.snapshot(Path("out/snapshot"))          # <Table>.snapshot.csv.gz: pk, patient_profile_id, row_hash
 
 connect contract: a zero-argument callable returning an open DB-API 2.0 connection (python-tds in production, '%s'
@@ -72,6 +73,12 @@ PATIENT_KEY = {
                          "  JOIN [dbo].[PatientVisit] v ON v.[PatientVisitId] = r.[PatientVisitId]",
 }
 SHARED_TABLES = frozenset({"Guarantor", "Employer", "PatientContacts"})
+# The source schema of every shipped table travels with the reference files (_columns.csv.gz), so the staging database
+# on our box is created with the same columns and types (oregon_sync/controller/stage_schema.py).
+COLUMNS_TABLES = PM_TABLES + PM_REFERENCE
+COLUMNS_FILE = "_columns"
+COLUMNS_HEADER = ("TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH",
+                  "NUMERIC_PRECISION", "NUMERIC_SCALE", "DATETIME_PRECISION", "IS_NULLABLE")
 
 LOGIN_TIMEOUT_S = 15
 QUERY_TIMEOUT_S = 3600
@@ -150,6 +157,18 @@ def snapshot_sql(table: str) -> str:
 
 def reference_sql(table: str) -> str:
     return f"SELECT t.* FROM [dbo].{quote(table)} t ORDER BY t.{quote(REFERENCE_KEY[table])}"
+
+
+def columns_template() -> str:
+    """The source schema of the shipped tables, whose names are bound at {tables} (one marker per name)."""
+    cols = [f"c.{quote(n)}" for n in COLUMNS_HEADER]
+    return (f"SELECT {', '.join(cols[:5])},\n       {', '.join(cols[5:])}\n  FROM [INFORMATION_SCHEMA].[COLUMNS] c\n"
+            " WHERE c.[TABLE_SCHEMA] = 'dbo' AND c.[TABLE_NAME] IN ({tables})\n"
+            " ORDER BY c.[TABLE_NAME], c.[ORDINAL_POSITION]")
+
+
+def columns_sql() -> str:
+    return columns_template().replace("{tables}", ", ".join([PARAM_MARKER] * len(COLUMNS_TABLES)))
 
 
 # Ordered: bool before int and datetime before date (subclasses). The tag keeps 1, '1', True, 1.0 and Decimal 1 apart.
@@ -300,6 +319,8 @@ class PmSource:
                     cur.execute(reference_sql(table))
                     out.writerow(_names(cur))
                     counts[table] = _write_rows(out, _rows(cur))
+            with _guard("PM_EXTRACT_FAILED", COLUMNS_FILE), _csv_out(out_dir / f"{COLUMNS_FILE}.csv.gz") as out:
+                counts[COLUMNS_FILE] = self._write_columns(cur, out)
             return counts
 
     def snapshot(self, out_dir: Path) -> dict[str, int]:
@@ -328,6 +349,21 @@ class PmSource:
                     rows = _first_per_key(rows, _position(names, PRIMARY_KEY[table]), seen)
                 written += _write_rows(out, rows)
         return written
+
+    @staticmethod
+    def _write_columns(cur: Any, out: Any) -> int:
+        """Source schema rows of COLUMNS_TABLES; a table with no visible column (missing, or no SELECT permission:
+        INFORMATION_SCHEMA hides it) fails the file, so the staging database is never built from a partial schema."""
+        cur.execute(columns_sql(), COLUMNS_TABLES)
+        names = _names(cur)
+        rows = list(_rows(cur))  # schema rows only: a few thousand at most
+        table = _position(names, "TABLE_NAME")
+        found = {str(r[table]).casefold() for r in rows}
+        missing = [t for t in COLUMNS_TABLES if t.casefold() not in found]
+        if missing:
+            raise PmSourceError("PM_COLUMNS_INCOMPLETE", missing[0])
+        out.writerow(names)
+        return _write_rows(out, rows)
 
     @staticmethod
     def _snapshot_table(cur: Any, table: str, path: Path) -> int:

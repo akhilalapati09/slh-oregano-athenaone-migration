@@ -189,13 +189,63 @@ def test_extract_failure_leaves_no_partial_file_and_hides_driver_text(tmp_path):
     assert conn.cursor_obj.closed and conn.closed
 
 
+def _columns_rows(tables=None):
+    """INFORMATION_SCHEMA.COLUMNS-shaped rows: two columns per table, NULLs where SQL Server reports them."""
+    return [(t, name, pos, dtype, length, prec, scale, None, "YES")
+            for t in (tables or pm.COLUMNS_TABLES) for pos, name, dtype, length, prec, scale in (
+                (1, f"{t}Id", "int", None, 10, 0), (2, "Note", "varchar", 60, None, None))]
+
+
+def _reference_responder(sql, params):
+    if "INFORMATION_SCHEMA" in sql:
+        return pm.COLUMNS_HEADER, _columns_rows()
+    return ("Id", "Description"), [(1, "Obsolete"), (2, "Active")]
+
+
 def test_extract_reference_writes_whole_tables(tmp_path):
-    src, conn = _source(lambda sql, params: (("Id", "Description"), [(1, "Obsolete"), (2, "Active")]))
+    src, conn = _source(_reference_responder)
     counts = src.extract_reference(tmp_path)
-    assert counts == {t: 2 for t in pm.PM_REFERENCE}
+    assert counts == {**{t: 2 for t in pm.PM_REFERENCE}, "_columns": 2 * len(pm.COLUMNS_TABLES)}
     for sql, params in conn.cursor_obj.calls:
-        assert re.match(r"(SELECT|SET) ", sql) and not params
+        assert re.match(r"(SELECT|SET) ", sql)
+        assert not params or "INFORMATION_SCHEMA" in sql
     assert _read_gz(tmp_path / "MedLists.csv.gz") == [["Id", "Description"], ["1", "Obsolete"], ["2", "Active"]]
+
+
+def test_extract_reference_ships_the_source_schema_of_every_shipped_table(tmp_path):
+    src, conn = _source(_reference_responder)
+    src.extract_reference(tmp_path)
+    (sql, params), = [(s, p) for s, p in conn.cursor_obj.calls if "INFORMATION_SCHEMA" in s]
+    assert pm.COLUMNS_TABLES == pm.PM_TABLES + pm.PM_REFERENCE
+    assert tuple(params) == pm.COLUMNS_TABLES and sql.count(pm.PARAM_MARKER) == len(pm.COLUMNS_TABLES)
+    assert not any(f"'{t}'" in sql for t in pm.COLUMNS_TABLES)  # table names only bound, never in the text
+    rows = _read_gz(tmp_path / "_columns.csv.gz")
+    assert rows[0] == list(pm.COLUMNS_HEADER) == [
+        "TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH", "NUMERIC_PRECISION",
+        "NUMERIC_SCALE", "DATETIME_PRECISION", "IS_NULLABLE"]
+    assert rows[1] == ["PatientProfile", "PatientProfileId", "1", "int", "", "10", "0", "", "YES"]
+    assert rows[2] == ["PatientProfile", "Note", "2", "varchar", "60", "", "", "", "YES"]
+
+
+def test_extract_reference_fails_when_a_shipped_table_has_no_columns_visible(tmp_path):
+    def respond(sql, params):
+        if "INFORMATION_SCHEMA" in sql:  # no SELECT permission on Language: INFORMATION_SCHEMA hides it
+            return pm.COLUMNS_HEADER, _columns_rows(tuple(t for t in pm.COLUMNS_TABLES if t != "Language"))
+        return _reference_responder(sql, params)
+
+    src, _ = _source(respond)
+    with pytest.raises(PmSourceError) as info:
+        src.extract_reference(tmp_path)
+    assert info.value.code == "PM_COLUMNS_INCOMPLETE" and info.value.table == "Language"
+    assert not (tmp_path / "_columns.csv.gz").exists() and not list(tmp_path.glob("*.part"))
+
+
+def test_columns_statement_is_a_plain_select_on_information_schema():
+    sql = pm.columns_sql()
+    assert sql.startswith("SELECT ") and "%" not in sql.replace(pm.PARAM_MARKER, "")
+    assert not re.search(r"(?i)\b(INSERT|UPDATE|DELETE|CREATE|INTO|EXEC)\b|#|;|--", sql)
+    assert "FROM [INFORMATION_SCHEMA].[COLUMNS] c" in sql and "c.[TABLE_SCHEMA] = 'dbo'" in sql
+    assert sql.endswith("ORDER BY c.[TABLE_NAME], c.[ORDINAL_POSITION]")
 
 
 # ---------- list_patients ----------
@@ -385,7 +435,7 @@ def test_identifiers_must_be_plain():
 
 def test_generated_pm_sql_files_are_in_sync():
     files = build_pm_sql.outputs()
-    assert sorted(p.stem for p in files) == sorted(pm.PM_TABLES)
+    assert sorted(p.stem for p in files) == sorted([*pm.PM_TABLES, "_columns"])
     for path, text in files.items():
         assert path.exists() and path.read_text(encoding="utf-8") == text, f"{path.name} stale - run build_pm_sql.py"
         assert max(len(line) for line in text.splitlines()) <= 130, path.name
@@ -404,6 +454,9 @@ def test_generator_check_fails_on_drift(tmp_path, monkeypatch, capsys):
 
 
 def test_csv_text_is_utf8(tmp_path):
-    src, _ = _source(lambda sql, params: (("Id", "Name"), [(1, "Zoë")]))
+    def respond(sql, params):
+        return _reference_responder(sql, params) if "INFORMATION_SCHEMA" in sql else (("Id", "Name"), [(1, "Zoë")])
+
+    src, _ = _source(respond)
     src.extract_reference(tmp_path)
     assert gzip.decompress((tmp_path / "Language.csv.gz").read_bytes()).endswith("Zoë\n".encode("utf-8"))

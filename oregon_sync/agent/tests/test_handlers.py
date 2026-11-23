@@ -86,7 +86,7 @@ class FakePm:
 
     def extract_reference(self, out_dir: Path) -> dict[str, int]:
         self.calls.append("extract_reference")
-        return self._write(out_dir, PM_REFERENCE, ".csv.gz")
+        return self._write(out_dir, PM_REFERENCE + ("_columns",), ".csv.gz")
 
 
 class FakeEhr:
@@ -224,8 +224,10 @@ def test_extract_pm_reference_tables_on_request(tmp_path):
     result = _run("extract_pm", _ctx(tmp_path, pm=pm, uploader=uploader), batch_id="b0001", patient_profile_ids=[1],
                   include_reference=True)
     refs = [keys.part_key(CLIENT, RUN, "b0001", "pm", f"ref_{t}.csv.gz") for t in PM_REFERENCE]
-    assert uploader.uploaded_keys()[len(PM_TABLES):] == refs and pm.calls == ["extract:1", "extract_reference"]
-    assert result.counts["ref_DoctorFacility"] == 1 and len(result.artifacts) == len(PM_TABLES) + len(PM_REFERENCE)
+    schema = keys.part_key(CLIENT, RUN, "b0001", "pm", "ref__columns.csv.gz")  # the source schema of the shipped tables
+    assert uploader.uploaded_keys()[len(PM_TABLES):] == [*refs, schema] and pm.calls == ["extract:1", "extract_reference"]
+    assert result.counts["ref_DoctorFacility"] == 1 and result.counts["ref__columns"] == len(PM_REFERENCE) + 1
+    assert len(result.artifacts) == len(PM_TABLES) + len(PM_REFERENCE) + 1
 
 
 @pytest.mark.parametrize("params", [

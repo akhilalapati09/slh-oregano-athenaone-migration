@@ -148,7 +148,14 @@ def test_obsolete_patient_listed_with_flag(source):
 
 
 def test_extract_reference_ships_whole_tables(source, tmp_path):
-    assert source.extract_reference(tmp_path) == {t: (2 if t == "MedLists" else 1) for t in pm.PM_REFERENCE}
+    counts = source.extract_reference(tmp_path)
+    assert {t: n for t, n in counts.items() if t != "_columns"} == {t: (2 if t == "MedLists" else 1) for t in pm.PM_REFERENCE}
+    columns = _read(tmp_path / "_columns.csv.gz")
+    assert counts["_columns"] == len(columns) and {r["TABLE_NAME"] for r in columns} == set(pm.COLUMNS_TABLES)
+    procs = [r for r in columns if r["TABLE_NAME"] == "PatientVisitProcs"]
+    assert [(r["COLUMN_NAME"], r["DATA_TYPE"]) for r in procs][:4] == [
+        ("PatientVisitProcsId", "int"), ("PatientVisitId", "int"), ("CPTCode", "varchar"), ("TotalFee", "money")]
+    assert procs[2]["CHARACTER_MAXIMUM_LENGTH"] == "10" and procs[6]["DATA_TYPE"] == "varbinary"
 
 
 def test_snapshot_hash_changes_when_any_column_changes(source, db, tmp_path):
