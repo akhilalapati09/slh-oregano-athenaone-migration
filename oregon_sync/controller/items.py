@@ -22,6 +22,8 @@ STEPS = ("pm", "ehr", "attachments")
 STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
 PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
 LOAD_COUNT_FIELDS = ("landed", "loaded", "nulled")
+LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected")
+FAILED_IN = ("loading", "approval", "operator")   # why a run is failed: a stage, a rejected load, or fail-run
 MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id"}
 RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
 BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark")
@@ -42,7 +44,8 @@ class StateError(ValueError):
 class Run:
     """bootstrap: command id -> kind of each bootstrap command still outstanding; bootstrap_attempts: new-id sends per kind;
     bootstrap_sent_at / last_result_at: epoch seconds; pending_marks: mark name -> value committed when the run's load is done;
-    etl_run: the operator's ETL run (etl/run_etl.py) whose export the load is built from, set by `etl-done`."""
+    etl_run: the operator's ETL run (etl/run_etl.py) whose export the load is built from, set by `etl-done`;
+    failed_in: where a failed run failed (FAILED_IN; None for an extraction / bootstrap failure)."""
     run_id: str
     phase: str
     status: str
@@ -57,13 +60,15 @@ class Run:
     pending_marks: dict[str, str] = field(default_factory=dict)
     last_result_at: float = 0.0
     etl_run: int | None = None
+    failed_in: str | None = None
 
 
 @dataclass(frozen=True)
 class Batch:
     """steps/attempts/command_ids/sent_at are keyed by step name (pm | ehr | attachments); sent_at is epoch seconds.
-    Staging load (stage `loading`): loaded_at epoch seconds once loaded, load_attempts consecutive failed loads, load_counts
-    table -> {landed, loaded, nulled} of the batch's load (counts only; the run's totals are their sum)."""
+    Staging load (stage `loading`): loaded_at epoch seconds once loaded, load_attempts consecutive failed loads and
+    load_failed_at the time of the last one (backoff), load_counts table -> {landed, loaded, nulled} of the batch's load
+    (counts only; the run's totals are their sum)."""
     run_id: str
     batch_id: str
     patient_profile_ids: tuple[int, ...]
@@ -75,6 +80,7 @@ class Batch:
     loaded_at: float | None = None
     load_attempts: int = 0
     load_counts: dict[str, dict[str, int]] = field(default_factory=dict)
+    load_failed_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -94,6 +100,13 @@ class Load:
     approved_by: str | None
     approved_at: str | None
     version: int
+    run_id: str | None = None                                        # the run the load was built from
+    keys: dict[str, tuple[str, ...]] = field(default_factory=dict)  # file -> key columns of its hash manifest
+    duplicate_keys: dict[str, int] = field(default_factory=dict)    # file -> rows sharing a key with another row
+    balanced: bool | None = None                                     # reconciliation.json "balanced"
+    rejected_by: str | None = None
+    rejected_at: str | None = None
+    rejected_reason: str | None = None
 
 
 def bump(obj: _T) -> _T:
@@ -163,6 +176,8 @@ def validate_run(run: Run) -> None:
         raise StateError("BAD_MARK", f"pending marks must be in {list(RUN_MARKS)}")
     if run.etl_run is not None and (type(run.etl_run) is not int or run.etl_run <= 0):
         raise StateError("BAD_ETL_RUN", "etl_run must be a positive int")
+    if run.failed_in is not None and run.failed_in not in FAILED_IN:
+        raise StateError("BAD_FAILED_IN", f"failed_in must be one of {list(FAILED_IN)}")
 
 
 def _is_count(value: Any) -> bool:
@@ -180,6 +195,10 @@ def validate_batch(batch: Batch) -> None:
     if not _is_count(batch.load_attempts) or any(
             set(c) != set(LOAD_COUNT_FIELDS) or not all(map(_is_count, c.values())) for c in batch.load_counts.values()):
         raise StateError("BAD_LOAD_FIELDS", f"load_attempts >= 0, load_counts table -> {list(LOAD_COUNT_FIELDS)} counts")
+
+
+def validate_load(load: Load) -> None:
+    _check_in(load.status, LOAD_STATUSES, "load status")
 
 
 def validate_patient(patient: PatientState) -> None:
@@ -226,7 +245,7 @@ def run_to_item(run: Run) -> dict[str, Any]:
         "started_at": run.started_at, "version": run.version, "manifest_sha256": run.manifest_sha256,
         "bootstrap": run.bootstrap, "bootstrap_attempts": run.bootstrap_attempts, "bootstrap_done": list(run.bootstrap_done),
         "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
-        "etl_run": run.etl_run,
+        "etl_run": run.etl_run, "failed_in": run.failed_in,
     })
 
 
@@ -237,7 +256,7 @@ def item_to_run(item: dict[str, Any]) -> Run:
         a["run_id"], a["phase"], a["status"], a.get("load_id"), a["started_at"], a["version"], a.get("manifest_sha256"),
         a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
         float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
-        a.get("etl_run"),
+        a.get("etl_run"), a.get("failed_in"),
     )
 
 
@@ -246,18 +265,18 @@ def batch_to_item(batch: Batch) -> dict[str, Any]:
         "run_id": batch.run_id, "batch_id": batch.batch_id, "patient_profile_ids": list(batch.patient_profile_ids),
         "steps": batch.steps, "attempts": batch.attempts, "command_ids": batch.command_ids, "sent_at": batch.sent_at,
         "version": batch.version, "loaded_at": batch.loaded_at, "load_attempts": batch.load_attempts,
-        "load_counts": batch.load_counts,
+        "load_counts": batch.load_counts, "load_failed_at": batch.load_failed_at,
     })
 
 
 def item_to_batch(item: dict[str, Any]) -> Batch:
     """Items written before the staging-load fields existed load with their defaults."""
     a = _from_item(item)
-    loaded_at = a.get("loaded_at")
+    loaded_at, failed_at = a.get("loaded_at"), a.get("load_failed_at")
     return Batch(
         a["run_id"], a["batch_id"], tuple(a["patient_profile_ids"]), a["steps"], a["attempts"], a["command_ids"],
         {step: float(at) for step, at in a["sent_at"].items()}, a["version"], None if loaded_at is None else float(loaded_at),
-        a.get("load_attempts", 0), a.get("load_counts", {}),
+        a.get("load_attempts", 0), a.get("load_counts", {}), None if failed_at is None else float(failed_at),
     )
 
 
@@ -276,10 +295,16 @@ def item_to_patient(item: dict[str, Any]) -> PatientState:
 def load_to_item(load: Load) -> dict[str, Any]:
     return _to_item(load_key(load.load_id), {
         "load_id": load.load_id, "status": load.status, "files": load.files, "approved_by": load.approved_by,
-        "approved_at": load.approved_at, "version": load.version,
+        "approved_at": load.approved_at, "version": load.version, "run_id": load.run_id,
+        "keys": {name: list(columns) for name, columns in load.keys.items()}, "duplicate_keys": load.duplicate_keys,
+        "balanced": load.balanced, "rejected_by": load.rejected_by, "rejected_at": load.rejected_at,
+        "rejected_reason": load.rejected_reason,
     })
 
 
 def item_to_load(item: dict[str, Any]) -> Load:
+    """Items written before the fix-round fields existed load with their defaults."""
     a = _from_item(item)
-    return Load(a["load_id"], a["status"], a["files"], a.get("approved_by"), a.get("approved_at"), a["version"])
+    return Load(a["load_id"], a["status"], a["files"], a.get("approved_by"), a.get("approved_at"), a["version"],
+                a.get("run_id"), {name: tuple(cols) for name, cols in a.get("keys", {}).items()}, a.get("duplicate_keys", {}),
+                a.get("balanced"), a.get("rejected_by"), a.get("rejected_at"), a.get("rejected_reason"))

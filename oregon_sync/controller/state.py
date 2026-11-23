@@ -17,7 +17,7 @@ from botocore.exceptions import ClientError
 from oregon_sync.controller.items import (
     MARK_ATTRIBUTES, Batch, Load, PatientState, Run, StateError, batch_key, batch_to_item, item_to_batch, item_to_load,
     item_to_patient, item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item,
-    validate_batch, validate_patient, validate_run,
+    validate_batch, validate_load, validate_patient, validate_run,
 )
 
 BATCH_WRITE_LIMIT = 25
@@ -117,6 +117,7 @@ class StateStore:
         return item_to_load(item) if item else None
 
     def put_load(self, load: Load, expected_version: int | None) -> None:
+        validate_load(load)
         self._put_conditional(load_to_item(load), load_key(load.load_id), load.version, expected_version)
 
     def get_patient(self, patient_profile_id: int) -> PatientState | None:

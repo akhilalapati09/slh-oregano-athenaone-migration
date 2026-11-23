@@ -14,7 +14,7 @@ from oregon_sync.common import keys
 from oregon_sync.common.protocol import Artifact, Command, Result, encode
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.box import LoadCount
-from oregon_sync.controller.items import Load, Run, StateError, validate_batch, validate_run
+from oregon_sync.controller.items import Load, Run, StateError, validate_batch, validate_load, validate_run
 from oregon_sync.controller.state import StaleState
 
 CLIENT = "acme"
@@ -163,6 +163,7 @@ class FakeState:
         return self.loads.get(load_id)
 
     def put_load(self, load, expected_version):
+        validate_load(load)
         old = self.loads.get(load.load_id)
         self._guard("put_load", ("LOAD#" + load.load_id, "META"), old and old.version, load.version, expected_version)
         self.loads[load.load_id] = load

@@ -9,7 +9,7 @@ import pytest
 from oregon_sync.controller.items import (
     Batch, Load, PatientState, Run, StateError, batch_key, batch_to_item, bump, item_to_batch, item_to_load, item_to_patient,
     item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item, validate_batch,
-    validate_run,
+    validate_load, validate_run,
 )
 
 
@@ -166,3 +166,42 @@ def test_validate_batch_rejects_bad_load_fields(change):
     with pytest.raises(StateError) as err:
         validate_batch(dataclasses.replace(BATCH, **change))
     assert err.value.code == "BAD_LOAD_FIELDS"
+
+
+# ---- fix round 1: load backoff, why a run failed, the load's keys / balance / decision -------------------------------------
+
+def test_batch_load_failed_at_round_trip_and_default():
+    batch = dataclasses.replace(BATCH, load_attempts=1, load_failed_at=1700000300.0)
+    assert item_to_batch(batch_to_item(batch)) == batch and BATCH.load_failed_at is None
+    old = {k: v for k, v in batch_to_item(BATCH).items() if k != "load_failed_at"}
+    assert item_to_batch(old).load_failed_at is None
+
+
+@pytest.mark.parametrize("failed_in", ["loading", "approval", "operator"])
+def test_run_failed_in_round_trip(failed_in):
+    run = dataclasses.replace(RUN, status="failed", failed_in=failed_in)
+    assert item_to_run(run_to_item(run)) == run and RUN.failed_in is None
+
+
+def test_validate_run_rejects_an_unknown_failed_in():
+    with pytest.raises(StateError) as err:
+        validate_run(dataclasses.replace(RUN, status="failed", failed_in="somewhere"))
+    assert err.value.code == "BAD_FAILED_IN"
+
+
+def test_load_round_trip_with_keys_duplicates_balance_and_decision():
+    load = dataclasses.replace(
+        LOAD, status="rejected", run_id="r1", balanced=False,
+        keys={"a.csv": ("Client Record Number 1",), "b.csv": ("X", "Y")}, duplicate_keys={"a.csv": 0, "b.csv": 2},
+        rejected_by="reviewer-1", rejected_at="2026-01-02T00:00:00Z", rejected_reason="WRONG_ETL_RUN")
+    assert item_to_load(load_to_item(load)) == load
+    old = {k: v for k, v in load_to_item(LOAD).items() if k in {"pk", "sk", "load_id", "status", "files", "version"}}
+    loaded = item_to_load(old)
+    assert loaded == LOAD and (loaded.keys, loaded.duplicate_keys, loaded.balanced, loaded.run_id) == ({}, {}, None, None)
+
+
+def test_validate_load_rejects_an_unknown_status():
+    validate_load(dataclasses.replace(LOAD, status="rejected"))
+    with pytest.raises(StateError) as err:
+        validate_load(dataclasses.replace(LOAD, status="sent"))
+    assert err.value.code == "BAD_STATUS"
