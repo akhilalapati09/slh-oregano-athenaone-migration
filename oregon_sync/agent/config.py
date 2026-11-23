@@ -24,8 +24,8 @@ SECRET_KEY = re.compile(r"secret|password|key_id", re.IGNORECASE)
 SECRET_NAMES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD")
 REQUIRED = ("client", "region", "bucket", "command_queue_url", "result_queue_url", "pm_server", "pm_database", "pm_user",
             "ehr_tns_alias")
-OPTIONAL = ("attachments_root", "manifest_file", "window", "pm_port", "pm_allow_unencrypted", "pm_cafile", "work_dir",
-            "state_dir")
+OPTIONAL = ("attachments_root", "manifest_file", "window", "pm_port", "pm_allow_unencrypted", "pm_cafile", "work_dir")
+STATE_DIR_NAME = "oregon_sync"  # always %LOCALAPPDATA%\oregon_sync: 4_stop.cmd and the bundle scripts use it too
 DEFAULT_WINDOW = "19:00-06:00"
 DEFAULT_PM_PORT = 1433
 WINDOW = re.compile(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})")
@@ -68,9 +68,9 @@ class Secrets:
 
 
 def local_app_dir() -> Path:
-    """%LOCALAPPDATA%\\oregon_sync - the agent's state folder (journal, log, STOP file, secrets)."""
+    """%LOCALAPPDATA%\\oregon_sync - the agent's state folder (journal, log, lock, STOP file, secrets); not configurable."""
     base = os.environ.get("LOCALAPPDATA")
-    return (Path(base) if base else Path.home() / "AppData" / "Local") / "oregon_sync"
+    return (Path(base) if base else Path.home() / "AppData" / "Local") / STATE_DIR_NAME
 
 
 def default_secrets_path() -> Path:
@@ -135,6 +135,8 @@ def _read_json(path: Path) -> dict[str, Any]:
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         raise ConfigError("CONFIG_MISSING") from None
+    except (OSError, UnicodeDecodeError):  # a folder, no access, not UTF-8 (the decode error text quotes bytes)
+        raise ConfigError("CONFIG_UNREADABLE") from None
     try:
         raw = json.loads(text)
     except ValueError:
@@ -154,7 +156,7 @@ def load_config(path: Path) -> AgentConfig:
     for key in REQUIRED:
         if key not in raw:
             raise ConfigError("CONFIG_MISSING_KEY", key)
-    state_dir = _path(raw, "state_dir") or local_app_dir()
+    state_dir = local_app_dir()
     config = AgentConfig(
         client=_client(raw), region=_text(raw, "region"), bucket=_text(raw, "bucket"),
         command_queue_url=_text(raw, "command_queue_url"), result_queue_url=_text(raw, "result_queue_url"),
@@ -190,6 +192,8 @@ def load_secrets(path: Path) -> Secrets:
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         raise ConfigError("SECRETS_FILE_MISSING") from None
+    except (OSError, UnicodeDecodeError):
+        raise ConfigError("SECRETS_UNREADABLE") from None
     values: dict[str, str] = {}
     for number, line in enumerate(text.splitlines(), start=1):
         line = line.strip()
@@ -200,7 +204,7 @@ def load_secrets(path: Path) -> Secrets:
         if not sep or not name:
             raise ConfigError("SECRETS_BAD_LINE", f"line {number}")
         if name not in SECRET_NAMES:
-            raise ConfigError("SECRETS_UNKNOWN_KEY", name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "")
+            raise ConfigError("SECRETS_UNKNOWN_KEY", f"line {number}")  # the name could be a pasted secret fragment
         if name in values:
             raise ConfigError("SECRETS_DUPLICATE_KEY", name)
         values[name] = _unquote(value.strip())

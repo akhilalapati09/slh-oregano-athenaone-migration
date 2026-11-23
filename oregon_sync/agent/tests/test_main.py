@@ -23,11 +23,12 @@ SECRETS = {"AWS_ACCESS_KEY_ID": "AKIATESTPATIENT0001", "AWS_SECRET_ACCESS_KEY": 
 
 
 @pytest.fixture
-def files(tmp_path):
-    state = tmp_path / "state"
+def files(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    state = tmp_path / "local" / "oregon_sync"
     config = {"client": "acme", "region": "us-east-1", "bucket": "acme-sync", "command_queue_url": "https://sqs/1/cmd",
               "result_queue_url": "https://sqs/1/res", "pm_server": "pmhost", "pm_database": "PM", "pm_user": "reader",
-              "ehr_tns_alias": "test.world", "pm_allow_unencrypted": True, "state_dir": str(state),
+              "ehr_tns_alias": "test.world", "pm_allow_unencrypted": True,
               "work_dir": str(tmp_path / "work")}
     config_path = tmp_path / "agent_config.json"
     config_path.write_text(json.dumps(config), encoding="utf-8")
@@ -149,7 +150,7 @@ def test_check_secrets_error_names_key(files, monkeypatch, capsys):
 
 
 def test_run_refuses_to_start_when_stop_file_exists(files, monkeypatch, capsys):
-    files.state.mkdir()
+    files.state.mkdir(parents=True)
     (files.state / "STOP").touch()
     built = []
     _fake_runtime(monkeypatch, built=built)
@@ -220,3 +221,36 @@ def test_help_needs_no_database_drivers(capsys):
     with pytest.raises(SystemExit) as exit_:
         m.main(["--help"])
     assert exit_.value.code == 0 and "check" in capsys.readouterr().out
+
+
+# ---------- fix round 1: single instance, wiring failures ----------
+
+def test_single_instance_lock_refuses_a_second_holder_and_releases_on_close(tmp_path):
+    lock = tmp_path / "agent.lock"
+    with m.single_instance(lock):
+        with pytest.raises(m.AlreadyRunning):
+            with m.single_instance(lock):
+                pass
+    with m.single_instance(lock):  # released: can be taken again
+        pass
+
+
+def test_run_refuses_to_start_while_another_agent_holds_the_lock(files, monkeypatch, capsys):
+    built = []
+    _fake_runtime(monkeypatch, built=built)
+    files.state.mkdir(parents=True)
+    with m.single_instance(files.state / "agent.lock"):
+        code = m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)])
+    out = capsys.readouterr()
+    assert code == 1 and built == [] and len((out.out + out.err).strip().splitlines()) == 1
+    assert "already running" in out.err
+
+
+def test_run_wiring_failure_is_logged_by_class_and_exits_2(files, monkeypatch):
+    def broken(config, secrets):
+        raise ImportError("No module named 'pytds' TESTPATIENT")
+
+    monkeypatch.setattr(m, "build_runtime", broken)
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 2
+    log_text = (files.state / "agent.log").read_text(encoding="utf-8")
+    assert "agent_not_started code=ImportError" in log_text and "TESTPATIENT" not in log_text

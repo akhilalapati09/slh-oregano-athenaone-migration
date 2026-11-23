@@ -50,14 +50,15 @@ def test_config_loads_with_defaults(tmp_path, monkeypatch):
     assert config.attachments_root is None and config.manifest_file is None
 
 
-def test_config_optional_values_are_typed(tmp_path):
+def test_config_optional_values_are_typed(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
     config = cfg.load_config(_config(
         tmp_path, pm_port=14330, window="22:30-23:45", attachments_root=str(tmp_path / "drop"),
-        manifest_file=str(tmp_path / "drop" / "metadata.csv"), work_dir=str(tmp_path / "w"), state_dir=str(tmp_path / "s"),
+        manifest_file=str(tmp_path / "drop" / "metadata.csv"), work_dir=str(tmp_path / "w"),
         pm_cafile=str(tmp_path / "ca.pem"), pm_allow_unencrypted=None))
     assert config.pm_port == 14330 and config.window == (time(22, 30), time(23, 45))
     assert config.attachments_root == tmp_path / "drop" and config.manifest_file == tmp_path / "drop" / "metadata.csv"
-    assert config.work_dir == tmp_path / "w" and config.state_dir == tmp_path / "s"
+    assert config.work_dir == tmp_path / "w" and config.state_dir == tmp_path / "local" / "oregon_sync"
     assert config.pm_cafile == tmp_path / "ca.pem" and config.pm_allow_unencrypted is False
 
 
@@ -135,7 +136,7 @@ def test_secrets_file_loaded_values_never_printed(tmp_path, caplog, capsys):
     (_secrets_text(EHR_PASSWORD=""), "SECRETS_EMPTY_VALUE", "EHR_PASSWORD"),
     (_secrets_text(EHR_PASSWORD='""'), "SECRETS_EMPTY_VALUE", "EHR_PASSWORD"),
     ("\n".join(f"{k}={v}" for k, v in SECRET_VALUES.items() if k != "PM_PASSWORD"), "SECRETS_MISSING_KEY", "PM_PASSWORD"),
-    (_secrets_text() + "EXTRA_THING=TESTPATIENT\n", "SECRETS_UNKNOWN_KEY", "EXTRA_THING"),
+    (_secrets_text() + "TESTPATIENT_pw=x\n", "SECRETS_UNKNOWN_KEY", "line 5"),
     (_secrets_text() + "PM_PASSWORD=TESTPATIENT2\n", "SECRETS_DUPLICATE_KEY", "PM_PASSWORD"),
     (_secrets_text() + "TESTPATIENT-no-equals\n", "SECRETS_BAD_LINE", "line 5"),
 ])
@@ -143,7 +144,7 @@ def test_secrets_file_errors_name_the_key_only(tmp_path, text, code, key):
     with pytest.raises(ConfigError) as err:
         cfg.load_secrets(_secrets(tmp_path, text))
     assert (err.value.code, err.value.key) == (code, key)
-    assert not [v for v in [*SECRET_VALUES.values(), "TESTPATIENT"] if v in str(err.value)]
+    assert not [v for v in [*SECRET_VALUES.values(), "TESTPATIENT"] if v in str(err.value) + err.value.key]
 
 
 def test_secrets_file_missing(tmp_path):
@@ -164,3 +165,24 @@ def test_example_files_are_valid_and_hold_no_values():
 def test_default_secrets_path_is_in_local_appdata(tmp_path, monkeypatch):
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert cfg.default_secrets_path() == tmp_path / "oregon_sync" / ".env.config"
+
+
+def test_state_dir_is_not_configurable(tmp_path):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, state_dir=str(tmp_path / "s")))
+    assert (err.value.code, err.value.key) == ("CONFIG_UNKNOWN_KEY", "state_dir")
+
+
+def test_unreadable_config_and_secrets_are_typed(tmp_path):
+    (tmp_path / "dir.json").mkdir()
+    (tmp_path / "latin1.json").write_bytes(b'{"client": "caf\xe9"}')
+    for path in (tmp_path / "dir.json", tmp_path / "latin1.json"):
+        with pytest.raises(ConfigError) as err:
+            cfg.load_config(path)
+        assert err.value.code == "CONFIG_UNREADABLE"
+    (tmp_path / "secrets_dir").mkdir()
+    (tmp_path / "latin1.env").write_bytes(b"PM_PASSWORD=caf\xe9\n")
+    for path in (tmp_path / "secrets_dir", tmp_path / "latin1.env"):
+        with pytest.raises(ConfigError) as err:
+            cfg.load_secrets(path)
+        assert err.value.code == "SECRETS_UNREADABLE" and "caf" not in str(err.value)

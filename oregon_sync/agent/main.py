@@ -4,9 +4,10 @@
     pythonw -m oregon_sync.agent.main run --config agent_config.json   # long-poll SQS until %LOCALAPPDATA%\\oregon_sync\\STOP
 Options: --secrets FILE (default %LOCALAPPDATA%\\oregon_sync\\.env.config).
 
-run logs to <state_dir>\\agent.log (size-rotated) and prints nothing; it refuses to start while the STOP file exists (the
-operator deletes it before the next start). Exit codes: 0 normal stop / all checks pass, 1 a check failed / STOP present /
-the agent stopped on an unexpected error, 2 config or secrets error. build_runtime is the only place that builds AWS clients
+run logs to %LOCALAPPDATA%\\oregon_sync\\agent.log (size-rotated) and prints nothing; it refuses to start while the STOP
+file exists (the operator deletes it before the next start) or while another agent holds agent.lock there (one agent per
+user). Exit codes: 0 normal stop / all checks pass, 1 a check failed / STOP present / already running / the agent stopped on
+an unexpected error, 2 config or secrets error or the runtime could not be wired (e.g. a package is missing). build_runtime is the only place that builds AWS clients
 and database connections; python-tds and oracledb are imported lazily (only when a connection is opened)."""
 from __future__ import annotations
 
@@ -15,7 +16,8 @@ import importlib.util
 import logging
 import sys
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
@@ -41,6 +43,46 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 READ_ONLY_CODES = ("PM_WRITE_PERMISSION", "PM_PERMISSION_UNVERIFIED")
 CODED_ERRORS = (ConfigError, PmSourceError, EhrSourceError, UploadError)
 CHECKS = ("command_queue", "result_queue", "pm_read_only", "ehr_read", "work_dir")
+
+
+class AlreadyRunning(RuntimeError):
+    """Another agent process of this user holds the lock file."""
+
+
+def _lock(fh: Any) -> None:
+    """Exclusive non-blocking lock on the first byte of an open file; OSError if another handle holds it."""
+    if sys.platform == "win32":
+        import msvcrt
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock(fh: Any) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def single_instance(path: Path) -> Iterator[None]:
+    """Held for the life of `run`, so a second agent (started by hand or by the task) cannot share the journal and log."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a+b") as fh:
+        fh.seek(0)
+        try:
+            _lock(fh)
+        except OSError:
+            raise AlreadyRunning("agent.lock") from None
+        try:
+            yield
+        finally:
+            _unlock(fh)
 
 
 @dataclass
@@ -160,19 +202,24 @@ def _run(config_path: Path, secrets_path: Path) -> int:
     if stop_file.exists():
         print(f"Agent not started: delete {stop_file} first (it was created by 4_stop.cmd).", file=sys.stderr)
         return 1
-    handler = _setup_logging(config.state_dir)
     try:
-        return _serve(config, secrets, stop_file)
-    finally:
-        logging.getLogger().removeHandler(handler)
-        handler.close()
+        with single_instance(config.state_dir / "agent.lock"):
+            handler = _setup_logging(config.state_dir)
+            try:
+                return _serve(config, secrets, stop_file)
+            finally:
+                logging.getLogger().removeHandler(handler)
+                handler.close()
+    except AlreadyRunning:
+        print("Agent not started: another agent is already running for this user.", file=sys.stderr)
+        return 1
 
 
 def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path) -> int:
     try:
         runtime = build_runtime(config, secrets)
-    except ConfigError as exc:
-        log.error("agent_not_started code=%s", exc.code)
+    except Exception as exc:  # noqa: BLE001 - e.g. ImportError for a missing package; class name / code only
+        log.error("agent_not_started code=%s", error_code(exc))
         return 2
     log.info("agent_started client=%s", config.client)
     try:
@@ -185,6 +232,7 @@ def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path) -> int:
         return 1
     finally:
         runtime.close()
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="oregon_sync.agent.main", description=__doc__,
