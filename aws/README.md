@@ -105,7 +105,7 @@ DynamoDB. Everything holds PHI: all resources are tagged `DataClassification=PHI
 | `commands`, `results` | SQS queues: SSE, TLS-only policy, visibility 900 s, 4 days retention, DLQ (14 days) after 5 receives |
 | `state` | DynamoDB on-demand, keys `pk` / `sk`, PITR, SSE, deletion protection; **retained** when the stack is deleted |
 | `agent-policy` | Agent: take `commands`, send `results`, `s3:PutObject` + `AbortMultipartUpload` on `oregano/sync/*` |
-| `task-role`, `execution-role` | Controller (queues, table, S3 prefixes, box via SSM, its sa secret); Fargate pull/log |
+| `task-role`, `execution-role` | Controller (queues, table, S3 prefixes, box via SSM; no secret); Fargate pull/log |
 | `controller` | ECR repo (scan on push, keep 10), log group `/slh-migration/oregano-sync/controller` (90 d), task + service |
 
 The task is 1 vCPU / 2 GB, read-only root filesystem, non-root. The service runs at most one task: a deployment stops the old
@@ -116,8 +116,8 @@ service (`DesiredCount: 0`). Two task-role actions cannot be resource-scoped and
 `ssm:GetCommandInvocation`, `ec2:DescribeInstances`. The execution role also uses `*` for `ecr:GetAuthorizationToken`.
 
 **Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary` (`sync-boundary-policy.json`). It
-is account-wide for `slh-migration-*` resources (every client's sync prefixes, any `Workload=data-migration` instance,
-any `slh-migration-*` secret), so it guards against escalation to admin; it is not a per-client fence. The deployer may
+is account-wide for `slh-migration-*` resources (every client's sync prefixes, any `Workload=data-migration` instance;
+no secret), so it guards against escalation to admin; it is not a per-client fence. The deployer may
 create or change `slh-migration-*-sync-*` roles only with that boundary (an explicit Deny covers every other way to
 grant them rights, including names that also match the older EC2 role pattern), cannot remove it, and has no rights on
 the boundary policy itself.
@@ -145,10 +145,11 @@ aws cloudformation validate-template --template-body file://sync-stack.yaml --pr
 .\deploy.ps1 -Action sync-status -Client oregano        # outputs, queue depths, service desired/running
 .\deploy.ps1 -Action teardown-sync -Client oregano      # lists queue contents and images, asks to type the stack name
 ```
-`deploy-sync` only deploys the stack. On create it reads the box instance id and sa secret ARN from the box stack
-(`slh-migration-oregano-athenapm-to-athenaone`) unless `-BoxInstanceId` / `-BoxSaSecretArn` are given; later runs keep
-previous parameter values. It never pushes an image or starts the service. `validate-template` is read-only and was not run
-when the template was written: run it before the first deploy.
+`deploy-sync` only deploys the stack. On create it reads the box instance id from the box stack
+(`slh-migration-oregano-athenapm-to-athenaone`) unless `-BoxInstanceId` is given; later runs keep previous parameter values.
+The controller task gets no Secrets Manager access (the box reads its own sa password) and no port 1433 reach: it talks to
+the box only through SSM, so its security group needs outbound HTTPS only. It never pushes an image or starts the service.
+`validate-template` is read-only and was not run when the template was written: run it before the first deploy.
 
 `teardown-sync` deletes the queues (unprocessed messages are lost) and the ECR repository with its images. It refuses to run
 while `AgentPolicyArn` is still attached to the agent IAM user (the stack delete would fail at `iam:DeletePolicy` after the

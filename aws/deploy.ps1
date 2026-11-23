@@ -62,7 +62,6 @@ param(
   [ValidatePattern('^(sg-[0-9a-f]{8,17})?$')] [string]$SecurityGroupId,                                  # deploy-sync
   [ValidatePattern('^(i-[0-9a-f]{8,17})?$')] [string]$BoxInstanceId,          # deploy-sync; default: migration box stack
   [ValidatePattern('^[A-Za-z0-9 ._@"=-]*$')] [string]$Command,                 # sync-run: controller sub-command and args
-  [ValidatePattern('^(arn:aws:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+)?$')] [string]$BoxSaSecretArn,  # deploy-sync
   [ValidatePattern('^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$')] [string]$ImageTag,                         # deploy-sync
   [ValidateRange(1024, 65535)] [int]$LocalPort = 14333   # tunnel: localhost port for IntelliJ / DBeaver / SSMS
 )
@@ -316,11 +315,7 @@ switch ($Action) {
       foreach ($p in 'Owner', 'ExpiresOn', 'ClusterArn', 'SubnetIds', 'SecurityGroupId') {
         if (-not (Get-Variable $p -ValueOnly)) { throw "-$p is required when creating $SyncStack" }
       }
-      if (-not $BoxInstanceId -or -not $BoxSaSecretArn) {   # not passed: read them from the client's migration box stack
-        $box = Get-StackOutputs $Stack
-        if (-not $BoxInstanceId) { $BoxInstanceId = $box.InstanceId }
-        if (-not $BoxSaSecretArn) { $BoxSaSecretArn = $box.SaPasswordSecretArn }
-      }
+      if (-not $BoxInstanceId) { $BoxInstanceId = (Get-StackOutputs $Stack).InstanceId }   # default: the migration box stack
     }
     $tags = @()
     if ($Owner -and $ExpiresOn) {
@@ -331,7 +326,7 @@ switch ($Action) {
     # Only the stack: no image push, no service start (DesiredCount stays 0 until it is started on purpose).
     Invoke-Deploy $SyncStack 'sync-stack.yaml' @{
       Client = $Client; ClusterArn = $ClusterArn; SubnetIds = ($SubnetIds -join ','); SecurityGroupId = $SecurityGroupId
-      BoxInstanceId = $BoxInstanceId; BoxSaSecretArn = $BoxSaSecretArn; ImageTag = $ImageTag
+      BoxInstanceId = $BoxInstanceId; ImageTag = $ImageTag
       Owner = $Owner; ExpiresOn = $ExpiresOn } $tags
     Get-StackOutputs $SyncStack | Format-Table -AutoSize
     Write-Host 'Next: an AWS admin creates the agent IAM user and attaches AgentPolicyArn (README, Sync stack).'

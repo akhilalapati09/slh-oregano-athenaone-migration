@@ -143,9 +143,11 @@ def test_outputs_and_parameters_match_the_interface(template):
         "ServiceName", "LogGroupName",
     } <= set(template["Outputs"])
     assert {
-        "Client", "Bucket", "ClusterArn", "SubnetIds", "SecurityGroupId", "BoxInstanceId", "BoxSaSecretArn", "ImageTag",
+        "Client", "Bucket", "ClusterArn", "SubnetIds", "SecurityGroupId", "BoxInstanceId", "ImageTag",
         "Owner", "ExpiresOn",
     } <= set(template["Parameters"])
+    assert "BoxSaSecretArn" not in template["Parameters"]          # the box fetches its own sa password
+    assert "1433" not in template["Parameters"]["SecurityGroupId"]["Description"]   # the task reaches the box via SSM only
     assert template["Parameters"]["ImageTag"]["Default"] == "latest"
 
 
@@ -252,22 +254,22 @@ def test_task_role_ssm_limited_to_box(resources):
     }
 
 
-def test_task_role_ec2_start_stop_tag_conditioned(resources):
+def test_task_role_ec2_start_tag_conditioned(resources):
     by_action = _by_action(_task_role_policy(resources))
     instance = "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${BoxInstanceId}"
     tagged = {"StringEquals": {"aws:ResourceTag/Workload": "data-migration"}}
-    for action in ("ec2:StartInstances", "ec2:StopInstances"):
-        assert by_action[action] == [("Allow", [instance], tagged)]
+    assert by_action["ec2:StartInstances"] == [("Allow", [instance], tagged)]
     assert by_action["ec2:DescribeInstances"] == [("Allow", ["*"], None)]
-    assert {a for a in by_action if a.startswith("ec2:")} == {
-        "ec2:StartInstances", "ec2:StopInstances", "ec2:DescribeInstances",
-    }
+    assert {a for a in by_action if a.startswith("ec2:")} == {"ec2:StartInstances", "ec2:DescribeInstances"}   # never stops
 
 
-def test_task_role_secret_read_limited_to_box_secret(resources):
-    by_action = _by_action(_task_role_policy(resources))
-    assert by_action["secretsmanager:GetSecretValue"] == [("Allow", ["${BoxSaSecretArn}"], None)]
-    assert {a for a in by_action if a.startswith("secretsmanager:")} == {"secretsmanager:GetSecretValue"}
+def test_task_role_and_boundary_grant_no_secret_read(resources):
+    """The controller never calls Secrets Manager (the box reads its own sa password)."""
+    assert not {a for a in _by_action(_task_role_policy(resources)) if a.startswith("secretsmanager:")}
+    doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
+    assert not {a for s in doc["Statement"] for a in _actions(s) if a.startswith("secretsmanager:")}
+    assert not _boundary_allows("ec2:StopInstances") and not _boundary_allows("dynamodb:DeleteItem")
+    assert "BoxSaSecretArn" not in (AWS_DIR / "deploy.ps1").read_text(encoding="utf-8")
 
 
 def test_task_role_sqs_dynamodb_s3_scoped(resources):
@@ -278,8 +280,7 @@ def test_task_role_sqs_dynamodb_s3_scoped(resources):
     assert {a for a in by_action if a.startswith("sqs:")} == {
         "sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes",
     }
-    ddb = {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query",
-           "dynamodb:BatchWriteItem"}
+    ddb = _state_store_dynamodb_actions()                     # exactly what the StateStore calls, nothing more
     assert {a for a in by_action if a.startswith("dynamodb:")} == ddb
     for action in ddb:
         assert by_action[action] == [("Allow", ["${StateTable.Arn}"], None)]
@@ -376,8 +377,7 @@ def test_container_environment_has_references_only_no_secret_values(resources):
     assert env == {
         "SYNC_CLIENT": "${Client}", "SYNC_BUCKET": "${Bucket}", "SYNC_COMMAND_QUEUE_URL": "${CommandsQueue}",
         "SYNC_RESULT_QUEUE_URL": "${ResultsQueue}", "SYNC_STATE_TABLE": "${StateTable}",
-        "SYNC_BOX_INSTANCE_ID": "${BoxInstanceId}", "SYNC_BOX_SA_SECRET_ARN": "${BoxSaSecretArn}",
-        "AWS_REGION": "${AWS::Region}",
+        "SYNC_BOX_INSTANCE_ID": "${BoxInstanceId}", "AWS_REGION": "${AWS::Region}",
     }
     assert "Secrets" not in container
 

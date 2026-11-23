@@ -26,14 +26,10 @@ Parameters:
     Description: Private subnets for the controller task (outbound through NAT; no public IP is assigned).
   SecurityGroupId:
     Type: AWS::EC2::SecurityGroup::Id
-    Description: Security group for the controller task; needs outbound HTTPS and reach to the box's SQL Server (1433).
+    Description: Security group for the controller task; needs outbound HTTPS only (it reaches the box through SSM).
   BoxInstanceId:
     Type: AWS::EC2::Instance::Id
     Description: The migration box (stack slh-migration-<Client>-athenapm-to-athenaone, output InstanceId).
-  BoxSaSecretArn:
-    Type: String
-    AllowedPattern: '^arn:aws:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
-    Description: ARN of the box's sa password secret (output SaPasswordSecretArn). Only the ARN is passed to the task.
   ImageTag:
     Type: String
     Default: latest
@@ -242,8 +238,7 @@ Resources:
                 Resource: !GetAtt ResultsQueue.Arn
               - Sid: StateTableItems
                 Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query,
-                         dynamodb:BatchWriteItem]
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:BatchWriteItem]
                 Resource: !GetAtt StateTable.Arn
               - Sid: ObjectsInSyncAndAthenaLoads
                 Effect: Allow
@@ -280,9 +275,9 @@ Resources:
                 Effect: Allow
                 Action: ssm:DescribeInstanceInformation
                 Resource: '*'
-              - Sid: StartStopBoxOnly
+              - Sid: StartBoxOnly
                 Effect: Allow
-                Action: [ec2:StartInstances, ec2:StopInstances]
+                Action: ec2:StartInstances
                 Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${BoxInstanceId}'
                 Condition:
                   StringEquals: {aws:ResourceTag/Workload: data-migration}
@@ -291,10 +286,6 @@ Resources:
                 Effect: Allow
                 Action: ec2:DescribeInstances
                 Resource: '*'
-              - Sid: ReadBoxSaSecret
-                Effect: Allow
-                Action: secretsmanager:GetSecretValue
-                Resource: !Ref BoxSaSecretArn
       Tags:
         - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-task-role'}
         - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
@@ -419,7 +410,6 @@ Resources:
             - {Name: SYNC_RESULT_QUEUE_URL, Value: !Ref ResultsQueue}
             - {Name: SYNC_STATE_TABLE, Value: !Ref StateTable}
             - {Name: SYNC_BOX_INSTANCE_ID, Value: !Ref BoxInstanceId}
-            - {Name: SYNC_BOX_SA_SECRET_ARN, Value: !Ref BoxSaSecretArn}
             - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
           LogConfiguration:
             LogDriver: awslogs

@@ -152,9 +152,10 @@ aws cloudformation validate-template --template-body file://sync-stack.yaml --pr
              -ClusterArn <cluster-arn> -SubnetIds <subnet-a>,<subnet-b> -SecurityGroupId <sg-id>
 .\deploy.ps1 -Action sync-status -Client oregano        # outputs, queue depths, service desired/running
 ```
-On create, `deploy-sync` reads the box instance id and sa secret ARN from the box stack
-`slh-migration-oregano-athenapm-to-athenaone` unless `-BoxInstanceId` / `-BoxSaSecretArn` are given; later runs keep
-previous parameter values. It only deploys the stack.
+On create, `deploy-sync` reads the box instance id from the box stack
+`slh-migration-oregano-athenapm-to-athenaone` unless `-BoxInstanceId` is given; later runs keep previous parameter values.
+It only deploys the stack. The controller task has no Secrets Manager access (the box reads its own sa password) and needs
+outbound HTTPS only (it reaches the box through SSM, never on port 1433).
 
 **Created:** queues `slh-migration-oregano-sync-commands` / `-results` (+ `-dlq`, after 5 receives), DynamoDB table
 `slh-migration-oregano-sync-state` (PITR, deletion protection, retained on delete), the agent managed policy, the task and
@@ -752,9 +753,7 @@ Found while writing or updating this runbook (the code does not support what an 
   `clinical/EHR_S05_vitals_B.csv` / `clinical/EHR_S06_social_history_B.csv` are copied to `approved/` of the full load
   though they are not import files (ledger M5 minor).
 - **G-11** `teardown-sync` deletes the controller log group (HIPAA audit trail) - consider `Retain` (ledger 3.1 minor).
-- **G-13** Not confirmed: an Oracle 11g XE image for the docker tests and the dry run; the controller's
-  `SYNC_BOX_SA_SECRET_ARN` variable is set by the task definition but not read by the controller (the box reads its own
-  `restore.env`).
+- **G-13** Not confirmed: an Oracle 11g XE image for the docker tests and the dry run.
 - **G-14** The `ping` result's `free_gb` is not logged or shown anywhere (C-8).
 - **G-15** A full-snapshot delta re-extracts every listed patient: about the Phase 1 volume of PM/EHR reads, and as a
   delta it is not limited to the extraction window - start it at night.
