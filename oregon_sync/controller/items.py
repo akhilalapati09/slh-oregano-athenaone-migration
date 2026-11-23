@@ -23,8 +23,8 @@ STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
 PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
 LOAD_COUNT_FIELDS = ("landed", "loaded", "nulled")
 LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected", "empty")
-FAILED_IN = ("planning", "loading", "approval", "operator")   # where a run failed: delta planning, a stage, a rejected
-                                                              # load, or fail-run
+FAILED_IN = ("planning", "extracting", "loading", "approval", "operator")   # where a run failed: delta planning, a step
+                                                                            # failed, a stage, a rejected load, or fail-run
 MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id",
                    "sync_request": "state", "schedule": "state"}
 RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
@@ -52,7 +52,7 @@ class Run:
     """bootstrap: command id -> kind of each bootstrap command still outstanding; bootstrap_attempts: new-id sends per kind;
     bootstrap_sent_at / last_result_at: epoch seconds; pending_marks: mark name -> value committed when the run's load is done;
     etl_run: the operator's ETL run (etl/run_etl.py) whose export the load is built from, set by `etl-done`;
-    failed_in: where a failed run failed (FAILED_IN; None for an extraction / bootstrap failure); build_refused: the code
+    failed_in: where a failed run failed (FAILED_IN; None for a bootstrap failure); build_refused: the code
     of the last refused load build (cleared by etl-done and by a built load)."""
     run_id: str
     phase: str

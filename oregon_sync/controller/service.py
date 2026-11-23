@@ -327,8 +327,8 @@ class Controller:
 
     def _extract(self, run: Run, batches: list[Batch], now: float) -> None:
         failed = planner.any_failed(batches)
-        if failed:
-            self._set_status(run, "failed")
+        if failed:   # `resume` re-plans the failed steps; verified batches are kept
+            self._state.put_run(bump(replace(run, status="failed", failed_in="extracting")), run.version)
             log.error("run_failed run=%s steps=%s", run.run_id, ",".join(f"{b}/{s}" for b, s in failed))
             return
         if planner.all_verified(batches):

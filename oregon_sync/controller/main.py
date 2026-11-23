@@ -9,7 +9,7 @@
     python -m oregon_sync.controller.main resume-schedule --by "Ops Reviewer"                 # sync-now is still honoured
     python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer" [--allow-unbalanced]   # copy to approved/
     python -m oregon_sync.controller.main reject-load L001 --by "Ops Reviewer" --reason WRONG_ETL_RUN  # refuse a load
-    python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
+    python -m oregon_sync.controller.main resume [--run R]                                     # unavailable or failed
     python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
 Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
 SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE, SYNC_BOX_INSTANCE_ID and AWS_REGION; optional SYNC_INTERVAL_HOURS (delta cycle,
@@ -291,7 +291,8 @@ def _parser() -> argparse.ArgumentParser:
     reject.add_argument("load_id", help="e.g. L001")
     reject.add_argument("--by", required=True, help="1-64 characters [A-Za-z0-9 ._@-]")
     reject.add_argument("--reason", required=True, help="a code such as WRONG_ETL_RUN ([A-Za-z_][A-Za-z0-9_]{0,63})")
-    resume = commands.add_parser("resume", help="agent_unavailable run -> planning / extracting; failed in loading -> loading")
+    resume = commands.add_parser("resume",
+                                 help="agent_unavailable run -> planning / extracting; failed in extracting / loading -> there")
     resume.add_argument("--run", help="run id (default: the active run)")
     fail = commands.add_parser("fail-run", help="mark a run failed (e.g. a command the agent never finishes)")
     fail.add_argument("--run", help="run id (default: the active run)")

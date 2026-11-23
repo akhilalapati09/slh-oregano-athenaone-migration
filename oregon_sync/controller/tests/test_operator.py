@@ -567,3 +567,49 @@ def test_re_approving_a_delivered_run_s_load_writes_its_missing_marks(env):
     assert env.state.marks["last_load"] == "L001" and env.state.runs[run.run_id].status == "delivered"
     env.clock.t += 60                                         # a new run id
     assert env.controller().start_run(None, phase="delta").phase == "delta"     # no APPROVAL_IN_PROGRESS any more
+
+
+# ---- final review fix 2: resume a run that failed in extracting ------------------------------------------------------------
+
+def failed_extract(env):
+    env.agent.fail = {"extract_ehr": "QUERY_FAILED"}
+    ctl = bootstrap(env)
+    for _ in range(8):                                   # three attempts, each answered QUERY_FAILED, then the run fails
+        env.agent.answer()
+        ctl.tick()
+    run = run_of(env)
+    assert (run.status, run.failed_in) == ("failed", "extracting")
+    return ctl, run
+
+
+def test_resume_re_plans_the_failed_steps_of_a_run_that_failed_in_extracting(env):
+    ctl, run = failed_extract(env)
+    failed = env.state.batches(run.run_id)[0]
+    verified = dataclasses.replace(failed, batch_id="B0002", steps={"pm": "verified", "ehr": "verified"},
+                                   command_ids={"pm": "c-old-pm", "ehr": "c-old-ehr"})
+    env.state.batch_map[(run.run_id, "B0002")] = verified
+    env.clock.t += 60
+    stored = env.operator().resume(None)
+    assert (stored.status, stored.failed_in, stored.last_result_at) == ("extracting", None, env.clock.t)
+    replanned = env.state.batch_map[(run.run_id, failed.batch_id)]
+    assert replanned.steps == {"pm": "verified", "ehr": "planned"} and replanned.attempts["ehr"] == 0
+    assert "ehr" not in replanned.command_ids and replanned.command_ids["pm"] == failed.command_ids["pm"]
+    assert env.state.batch_map[(run.run_id, "B0002")] == verified
+    env.agent.fail = {}
+    old_ids = {c.command_id for c in env.queue.sent if c.kind == "extract_ehr"}
+    sent = len(env.queue.sent)
+    ctl.tick()
+    (ehr,) = env.queue.sent[sent:]
+    assert ehr.kind == "extract_ehr" and ehr.command_id not in old_ids
+    env.agent.answer()
+    ctl.tick()
+    assert run_of(env).status == "loading"
+
+
+def test_resume_refuses_a_run_failed_in_extracting_that_is_no_longer_active(env):
+    _, run = failed_extract(env)
+    env.state.active = "R20261124000000"
+    env.state.runs["R20261124000000"] = Run("R20261124000000", "migration", "planning", None, "2026-11-24T00:00:00Z", 0)
+    with pytest.raises(ControllerError) as err:
+        env.operator().resume(run.run_id)
+    assert err.value.code == "NOT_ACTIVE" and env.state.runs[run.run_id] == run

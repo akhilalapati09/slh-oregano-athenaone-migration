@@ -93,7 +93,7 @@ class Operator:
         if run.load_id is not None:
             lines.append(f"load_id={run.load_id}")
         if run.failed_in is not None:
-            lines.append(f"failed_in={run.failed_in}")   # loading: `resume` sends the run back to loading
+            lines.append(f"failed_in={run.failed_in}")   # loading / extracting: `resume` continues the run
         if run.build_refused is not None:
             lines.append(f"build_refused={run.build_refused}")   # fix the cause, then etl-done again
         if run.full_snapshot:
@@ -216,21 +216,17 @@ class Operator:
 
     def resume(self, run_id: str | None) -> Run:
         """An agent_unavailable run back to planning / extracting with a fresh silence clock (conditional put); the running
-        service picks it up on its next tick and re-sends the outstanding commands with their same ids. A run that failed
-        in loading goes back to loading with its unloaded batches' load attempts and backoff reset (every batch is still
-        verified: nothing is extracted again)."""
+        service picks it up on its next tick and re-sends the outstanding commands with their same ids. A failed run of
+        the active run resumes where it failed (Strategy registry keyed by failed_in, see _RESUME_FAILED)."""
         run = self._required_run(run_id)
         if run.status == "failed":
-            if run.failed_in != "loading":
+            resume_failed = self._RESUME_FAILED.get(run.failed_in or "")
+            if resume_failed is None:
                 raise ControllerError("NOT_RESUMABLE")
             if run.run_id != self._state.get_active_run_id():
                 raise ControllerError("NOT_ACTIVE")   # only the active run is moved on by the service
-            for batch in self._state.batches(run.run_id):
-                if batch.loaded_at is None and (batch.load_attempts or batch.load_failed_at is not None):
-                    self._state.put_batch(bump(replace(batch, load_attempts=0, load_failed_at=None)), batch.version)
-            stored = bump(replace(run, status="loading", failed_in=None))
-            self._state.put_run(stored, run.version)
-            log.info("run_resumed run=%s status=loading reason=operator", run.run_id)
+            stored = resume_failed(self, run)
+            log.info("run_resumed run=%s status=%s reason=operator failed_in=%s", run.run_id, stored.status, run.failed_in)
             return stored
         if run.status != "agent_unavailable":
             raise ControllerError("NOT_AGENT_UNAVAILABLE")
@@ -238,6 +234,33 @@ class Operator:
         self._state.put_run(stored, run.version)
         log.info("run_resumed run=%s status=%s reason=operator", run.run_id, stored.status)
         return stored
+
+    def _resume_loading(self, run: Run) -> Run:
+        """Back to loading with the unloaded batches' load attempts and backoff reset (every batch is still verified:
+        nothing is extracted again)."""
+        for batch in self._state.batches(run.run_id):
+            if batch.loaded_at is None and (batch.load_attempts or batch.load_failed_at is not None):
+                self._state.put_batch(bump(replace(batch, load_attempts=0, load_failed_at=None)), batch.version)
+        stored = bump(replace(run, status="loading", failed_in=None))
+        self._state.put_run(stored, run.version)
+        return stored
+
+    def _resume_extracting(self, run: Run) -> Run:
+        """Every failed step back to planned with no attempts and no command id (the service sends it with a new id);
+        verified and sent steps are untouched. The run goes back to extracting with a fresh silence clock."""
+        for batch in self._state.batches(run.run_id):
+            failed = [s for s, status in batch.steps.items() if status == "failed"]
+            if failed:
+                self._state.put_batch(bump(replace(
+                    batch, steps={**batch.steps, **{s: "planned" for s in failed}},
+                    attempts={**batch.attempts, **{s: 0 for s in failed}},
+                    command_ids={s: c for s, c in batch.command_ids.items() if s not in failed},
+                    sent_at={s: t for s, t in batch.sent_at.items() if s not in failed})), batch.version)
+        stored = bump(replace(run, status="extracting", failed_in=None, last_result_at=self._now()))
+        self._state.put_run(stored, run.version)
+        return stored
+
+    _RESUME_FAILED = {"loading": _resume_loading, "extracting": _resume_extracting}
 
     def sync_now(self, full_snapshot: bool = False) -> str:
         """Asks the service loop for a delta cycle now (the sync_request mark, cleared once the loop started that delta).

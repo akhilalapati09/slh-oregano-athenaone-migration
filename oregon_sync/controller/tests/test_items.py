@@ -177,7 +177,7 @@ def test_batch_load_failed_at_round_trip_and_default():
     assert item_to_batch(old).load_failed_at is None
 
 
-@pytest.mark.parametrize("failed_in", ["loading", "approval", "operator"])
+@pytest.mark.parametrize("failed_in", ["planning", "extracting", "loading", "approval", "operator"])
 def test_run_failed_in_round_trip(failed_in):
     run = dataclasses.replace(RUN, status="failed", failed_in=failed_in)
     assert item_to_run(run_to_item(run)) == run and RUN.failed_in is None
