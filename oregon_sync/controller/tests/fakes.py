@@ -2,6 +2,7 @@
 helpers shared by the controller tests. Synthetic data only."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import gzip
 import hashlib
@@ -95,6 +96,10 @@ class FakeObjects:
 
     def upload(self, path, key: str) -> None:
         self.data[key] = path.read_bytes()
+
+    @contextlib.contextmanager
+    def open(self, key: str):
+        yield io.BytesIO(self._get(key, "GetObject"))
 
     def head_object(self, Bucket: str, Key: str, ChecksumMode: str) -> dict:  # the S3 call verify_artifact makes
         assert Bucket == BUCKET
@@ -232,15 +237,37 @@ def patients_csv_gz(rows=PATIENTS, header=("patient_profile_id", "patient_id", "
     return gzip.compress(text.getvalue().encode("utf-8"), mtime=0)
 
 
+def snapshot_gz(rows) -> bytes:
+    """An agent snapshot file: (pk, patient_profile_id, row_hash) rows, sorted as the agent writes them."""
+    return patients_csv_gz(sorted(rows), ("pk", "patient_profile_id", "row_hash"))
+
+
+def row_digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 class FakeAgent:
     """Answers every command it has not answered yet: writes its files into the fake store (true size and sha256) and pushes
     the encoded result. `fail` maps a kind to the error code to answer with instead; commands whose kind is in `drop` are
-    swallowed without an answer (a poison command the agent never finishes)."""
+    swallowed without an answer (a poison command the agent never finishes). The PM snapshot is `snapshot` (table -> rows;
+    default: one PatientProfile row per patient); changed_ehr answers `changed_ehr` (PM PatientIds, inline or, with
+    changed_artifact, as changed_ehr_ids.csv.gz) and the watermark `ehr_mark`; extract_ehr writes `problems`
+    (pm id -> [(src_problem_id, code)]) when set, else one problem per patient."""
 
     def __init__(self, queue: FakeQueue, objects: FakeObjects, patients=PATIENTS, fail=None):
         self.queue, self.objects, self.patients, self.fail = queue, objects, patients, dict(fail or {})
         self.answered: set[str] = set()
         self.drop: set[str] = set()
+        self.snapshot: dict[str, list[tuple[int, int, str]]] | None = None
+        self.changed_ehr: list[str] = []
+        self.changed_artifact = False
+        self.ehr_mark = WATERMARK
+        self.problems: dict[str, list[tuple[str, str]]] | None = None
+
+    def snapshot_rows(self) -> dict[str, list[tuple[int, int, str]]]:
+        if self.snapshot is not None:
+            return self.snapshot
+        return {"PatientProfile": [(p, p, row_digest(f"{p}{pm}")) for p, pm, _ in self.patients]}
 
     def result(self, cmd: Command) -> Result:
         if cmd.kind in self.fail:
@@ -252,13 +279,24 @@ class FakeAgent:
             key = keys.part_key(CLIENT, cmd.run_id, "run", "control", "patients.csv.gz")
             artifacts.append(self.objects.put(key, patients_csv_gz(self.patients)))
         elif cmd.kind == "snapshot_pm":
-            artifacts.append(self.objects.put(keys.snapshot_key(CLIENT, cmd.run_id, "patient"), b"synthetic snapshot"))
+            for table, rows in sorted(self.snapshot_rows().items()):
+                artifacts.append(self.objects.put(keys.snapshot_key(CLIENT, cmd.run_id, table), snapshot_gz(rows)))
         elif cmd.kind == "snapshot_ehr_mark":
             data = {"ehr_watermark": WATERMARK}
+        elif cmd.kind == "changed_ehr":
+            data = {"ehr_watermark": self.ehr_mark}
+            if self.changed_artifact:
+                key = keys.part_key(CLIENT, cmd.run_id, "run", "control", "changed_ehr_ids.csv.gz")
+                artifacts.append(self.objects.put(key, patients_csv_gz([(i,) for i in self.changed_ehr], ("pm_patient_id",))))
+                data["pm_patient_ids_artifact"] = True
+            else:
+                data["pm_patient_ids"] = list(self.changed_ehr)
         elif cmd.kind == "extract_ehr":   # one patient-level EHR output (a row per patient) and one lookup output
             batch_id = cmd.params["batch_id"]
-            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", f"{batch_id}-{pm_id}")
-                        for pm_id in cmd.params["pm_patient_ids"]]
+            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", src_id)
+                        for pm_id in cmd.params["pm_patient_ids"]
+                        for src_id, _code in (self.problems.get(pm_id, []) if self.problems is not None
+                                              else [(f"{batch_id}-{pm_id}", "")])]
             for name, header, rows in (
                     ("EHR_S01_problems", EHR_PROBLEMS_HEADER, problems),
                     ("EHR_S05_vitals_B", ("HDID", "NAME"), [("1", "WEIGHT")])):

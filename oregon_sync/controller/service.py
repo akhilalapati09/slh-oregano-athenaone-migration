@@ -9,18 +9,19 @@ Ordering (restart-safe at any line): persist -> send, persist -> delete. A Stale
 for redelivery. Logs carry ids, counts, codes and exception class names only."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_result
 from oregon_sync.controller import marks, planner, results
-from oregon_sync.controller.bootstrap import Bootstrap, Outcome, bootstrap_command
-from oregon_sync.controller.items import BOOTSTRAP_KINDS, Batch, Load, PatientState, Run, bump, resumed, utc_iso
+from oregon_sync.controller.bootstrap import Bootstrap, Outcome
+from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, Load, PatientState, Run, bump, resumed, utc_iso
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.verify import verify_artifact
@@ -31,7 +32,10 @@ MAX_MESSAGES = 10
 WAIT_S = 20
 AGENT_SILENT_S = 7200
 WORKING = ("planning", "extracting")
-TERMINAL = ("delivered", "empty", "failed", "awaiting_approval")  # a run that produced its load no longer owns the agent
+# A run in progress owns the agent and the staging database: no other run may start. agent_unavailable is in progress (it
+# waits for the agent or the operator's resume / fail-run); awaiting_approval too (the next delta's baseline would be
+# ambiguous until the load is approved or rejected). Finished: delivered, empty, failed.
+IN_PROGRESS = ("planning", "extracting", "agent_unavailable", "loading", "building", "awaiting_approval")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -63,6 +67,8 @@ class ObjectStore(Protocol):
     def download(self, key: str, path: Path) -> None: ...   # streamed to a local file (the load builder)
 
     def upload(self, path: Path, key: str) -> None: ...
+
+    def open(self, key: str) -> contextlib.AbstractContextManager[BinaryIO]: ...   # streamed reads (snapshots, manifests)
 
 
 class StateStorePort(Protocol):
@@ -118,28 +124,33 @@ class Controller:
 
     # ---- start-run --------------------------------------------------------------------------------------------------------
 
-    def start_run(self, manifest_sha256: str | None) -> Run:
+    def start_run(self, manifest_sha256: str | None, phase: str = "migration") -> Run:
         """A new migration run owning the agent. Refused with MIGRATION_DONE once a migration load was approved (the
         migration_done mark, written by approve-load), MIGRATION_AWAITING_APPROVAL while a migration run's load waits for
         the operator (approve-load or reject-load first), and RUN_ACTIVE while the active run is not terminal. A migration
         run that failed - in loading, by fail-run, or with a rejected load - can be followed by a new one: no patient's load
-        history is written before an approval."""
+        history is written before an approval. A delta run (phase="delta") needs an approved migration (NO_MIGRATION) and
+        no run in progress (RUN_ACTIVE); its start time is stored as the delta_started mark (the scheduler's interval)."""
         if manifest_sha256 is not None and not _SHA256.fullmatch(manifest_sha256):
             raise ControllerError("BAD_MANIFEST_SHA256")
         active_id = self._state.get_active_run_id()
         active = self._state.get_run(active_id) if active_id is not None else None
-        if self._state.get_mark("migration_done") is not None or (
+        if phase == "delta":
+            if self._state.get_mark("migration_done") is None:
+                raise ControllerError("NO_MIGRATION")
+        elif self._state.get_mark("migration_done") is not None or (
                 active is not None and active.phase == "migration" and active.status == "delivered"):
             raise ControllerError("MIGRATION_DONE")   # delivered: approve-load's marks may still be missing after a crash
-        if active is not None and active.phase == "migration" and active.status == "awaiting_approval":
+        elif active is not None and active.phase == "migration" and active.status == "awaiting_approval":
             raise ControllerError("MIGRATION_AWAITING_APPROVAL")
-        if active is not None and active.status not in TERMINAL:
+        if active is not None and active.status in IN_PROGRESS:
             raise ControllerError("RUN_ACTIVE")
         now = self._now()
-        commands = {self._new_id(): kind for kind in BOOTSTRAP_KINDS}
+        kinds = PHASE_BOOTSTRAP[phase]
+        commands = {self._new_id(): kind for kind in kinds}
         run_id = "R" + datetime.fromtimestamp(now, UTC).strftime("%Y%m%d%H%M%S")
-        run = Run(run_id, "migration", "planning", None, utc_iso(now), 0, manifest_sha256, commands,
-                  {kind: 1 for kind in BOOTSTRAP_KINDS}, (), now, {}, now)
+        run = Run(run_id, phase, "planning", None, utc_iso(now), 0, manifest_sha256, commands,
+                  {kind: 1 for kind in kinds}, (), now, {}, now)
         try:
             self._state.put_run(run, None)
         except StaleState:
@@ -149,8 +160,11 @@ class Controller:
         except StaleState:
             log.warning("run_orphaned run=%s reason=concurrent_start_run", run_id)  # never active, nothing sent: inert
             raise ControllerError("RUN_ACTIVE") from None
+        if phase == "delta":
+            started = self._state.get_mark("delta_started")
+            self._state.set_mark("delta_started", utc_iso(now), started)
         for command_id, kind in commands.items():
-            self._queue.send(bootstrap_command(run_id, command_id, kind, now))
+            self._queue.send(self._bootstrap.command(run, command_id, kind, now))
         log.info("run_started run=%s phase=%s attachments=%s", run_id, run.phase, manifest_sha256 is not None)
         return run
 
@@ -216,6 +230,8 @@ class Controller:
             for batch in outcome.batches:  # batches before the run: a crash in between is repaired by the redelivery
                 self._state.put_batch(batch, None if batch.version == 0 else batch.version - 1)
             stored = bump(outcome.run)
+            if stored.status == "empty":   # a delta that touched nothing: no load, no approval - its marks move now
+                marks.commit_run_marks(self._state, stored, None)
             self._state.put_run(stored, run.version)
         except StaleState as exc:
             log.warning("stale_state key=%s kind=%s action=keep_message", exc.key[0], result.kind)
@@ -263,7 +279,7 @@ class Controller:
         """Same ids again (the agent's journal answers a finished command from its journal): repairs a lost or unsent command."""
         self._state.put_run(bump(replace(run, bootstrap_sent_at=now)), run.version)
         for command_id, kind in sorted(run.bootstrap.items()):
-            self._queue.send(bootstrap_command(run.run_id, command_id, kind, now))
+            self._queue.send(self._bootstrap.command(run, command_id, kind, now))
         log.info("bootstrap_resent run=%s commands=%d", run.run_id, len(run.bootstrap))
 
     def _extract(self, run: Run, batches: list[Batch], now: float) -> None:

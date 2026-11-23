@@ -1,6 +1,6 @@
 """Command line of the Oregon sync controller (one ECS Fargate task at a time; the image's default command is `run`).
 
-    python -m oregon_sync.controller.main start-run --phase migration [--manifest-sha256 X]   # bootstrap a new run
+    python -m oregon_sync.controller.main start-run --phase migration|delta [--manifest-sha256 X]   # bootstrap a run
     python -m oregon_sync.controller.main run                                                  # the service loop
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
     python -m oregon_sync.controller.main etl-done --etl-run 7 [--run R]                      # the ETL export is in S3
@@ -17,6 +17,7 @@ build_app is the only place that builds AWS clients."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import logging
 import os
 import signal
@@ -24,10 +25,10 @@ import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from oregon_sync.common.protocol import Command, encode
 from oregon_sync.controller import stages
@@ -119,6 +120,15 @@ class S3Objects:
     def copy(self, source_key: str, dest_key: str) -> None:
         self._s3.copy_object(Bucket=self._bucket, Key=dest_key, CopySource={"Bucket": self._bucket, "Key": source_key})
 
+    @contextlib.contextmanager
+    def open(self, key: str) -> Iterator[BinaryIO]:
+        """The object's body as a binary stream (read as it is consumed), closed on exit."""
+        body = self._s3.get_object(Bucket=self._bucket, Key=key)["Body"]
+        try:
+            yield body
+        finally:
+            body.close()
+
     def download(self, key: str, path: Path) -> None:
         """Streams the object to a local file in DOWNLOAD_CHUNK pieces (never the whole body in memory)."""
         body = self._s3.get_object(Bucket=self._bucket, Key=key)["Body"]
@@ -176,8 +186,8 @@ def _run(app: App, args: argparse.Namespace) -> int:
 
 
 def _start_run(app: App, args: argparse.Namespace) -> int:
-    run = app.controller.start_run(args.manifest_sha256)
-    print(f"started run={run.run_id}")
+    run = app.controller.start_run(args.manifest_sha256, args.phase)
+    print(f"started run={run.run_id} phase={run.phase}")
     return 0
 
 
@@ -267,9 +277,6 @@ def _setup_logging() -> logging.Handler:
 def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None,
          wire: Callable[[Settings], App] = build_app) -> int:
     args = _parser().parse_args(argv)
-    if args.command == "start-run" and args.phase == "delta":
-        print("start-run refused: phase delta is not available yet", file=sys.stderr)  # M6
-        return 2
     handler = _setup_logging()
     try:
         return _dispatch(args, os.environ if environ is None else environ, wire)

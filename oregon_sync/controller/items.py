@@ -22,11 +22,17 @@ STEPS = ("pm", "ehr", "attachments")
 STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
 PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
 LOAD_COUNT_FIELDS = ("landed", "loaded", "nulled")
-LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected")
+LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected", "empty")
 FAILED_IN = ("loading", "approval", "operator")   # why a run is failed: a stage, a rejected load, or fail-run
-MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id"}
+MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id",
+                   "delta_started": "at", "sync_request": "state"}
 RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
-BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark")
+PHASE_BOOTSTRAP = {  # the bootstrap commands a run of each phase sends (changed_ehr returns the delta's watermark)
+    "migration": ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark"),
+    "delta": ("ping", "list_patients", "snapshot_pm", "changed_ehr"),
+}
+BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark", "changed_ehr")
+TOUCHED_COUNTS = ("patients", "from_pm", "from_ehr", "both", "new", "unknown_ehr_ids", "invalid_ehr_ids")
 
 _ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SER = TypeSerializer()
@@ -63,6 +69,8 @@ class Run:
     etl_run: int | None = None
     failed_in: str | None = None
     build_refused: str | None = None
+    snapshot_tables: tuple[str, ...] = ()                   # delta: the tables of this run's PM snapshot
+    touched: dict[str, int] = field(default_factory=dict)   # delta: TOUCHED_COUNTS (counts only)
 
 
 @dataclass(frozen=True)
@@ -119,7 +127,7 @@ def bump(obj: _T) -> _T:
 def resumed(run: Run, now: float) -> Run:
     """An agent_unavailable run back at what it was doing (planning until every bootstrap kind is done, else extracting) with
     a fresh silence clock; its outstanding command ids are kept, so same-id re-sends and the agent's journal stay idempotent."""
-    status = "extracting" if set(BOOTSTRAP_KINDS) <= set(run.bootstrap_done) else "planning"
+    status = "extracting" if set(PHASE_BOOTSTRAP[run.phase]) <= set(run.bootstrap_done) else "planning"
     return replace(run, status=status, last_result_at=now)
 
 
@@ -180,6 +188,8 @@ def validate_run(run: Run) -> None:
         raise StateError("BAD_ETL_RUN", "etl_run must be a positive int")
     if run.failed_in is not None and run.failed_in not in FAILED_IN:
         raise StateError("BAD_FAILED_IN", f"failed_in must be one of {list(FAILED_IN)}")
+    if not set(run.touched) <= set(TOUCHED_COUNTS) or not all(map(_is_count, run.touched.values())):
+        raise StateError("BAD_TOUCHED", f"touched counts must be in {list(TOUCHED_COUNTS)}")
 
 
 def _is_count(value: Any) -> bool:
@@ -248,6 +258,7 @@ def run_to_item(run: Run) -> dict[str, Any]:
         "bootstrap": run.bootstrap, "bootstrap_attempts": run.bootstrap_attempts, "bootstrap_done": list(run.bootstrap_done),
         "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
         "etl_run": run.etl_run, "failed_in": run.failed_in, "build_refused": run.build_refused,
+        "snapshot_tables": list(run.snapshot_tables), "touched": run.touched,
     })
 
 
@@ -258,7 +269,8 @@ def item_to_run(item: dict[str, Any]) -> Run:
         a["run_id"], a["phase"], a["status"], a.get("load_id"), a["started_at"], a["version"], a.get("manifest_sha256"),
         a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
         float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
-        a.get("etl_run"), a.get("failed_in"), a.get("build_refused"),
+        a.get("etl_run"), a.get("failed_in"), a.get("build_refused"), tuple(a.get("snapshot_tables", ())),
+        a.get("touched", {}),
     )
 
 

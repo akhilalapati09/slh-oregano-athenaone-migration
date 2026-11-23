@@ -93,7 +93,7 @@ def test_help_lists_the_sub_commands(capsys):
 
 def test_start_run_prints_run_id(fakes, capsys):
     assert cli(fakes, "start-run", "--phase", "migration", "--manifest-sha256", "ef" * 32) == 0
-    assert capsys.readouterr().out.strip() == "started run=R20261123120000"
+    assert capsys.readouterr().out.strip() == "started run=R20261123120000 phase=migration"
     assert fakes.state.runs["R20261123120000"].manifest_sha256 == "ef" * 32
     assert len(fakes.queue.sent) == 4
 
@@ -112,9 +112,13 @@ def test_start_run_refused_after_migration_done_exits_2_one_line(fakes, capsys):
     assert capsys.readouterr().err.strip().splitlines() == ["start-run refused: MIGRATION_DONE"]
 
 
-def test_start_run_delta_not_available_yet(capsys):
-    assert m.main(["start-run", "--phase", "delta"], environ=ENV, wire=lambda s: pytest.fail("must not wire")) == 2
-    assert capsys.readouterr().err.strip().splitlines() == ["start-run refused: phase delta is not available yet"]
+def test_start_run_delta_needs_an_approved_migration(fakes, capsys):
+    assert cli(fakes, "start-run", "--phase", "delta") == 2
+    assert capsys.readouterr().err.strip().splitlines() == ["start-run refused: NO_MIGRATION"]
+    fakes.state.marks.update({"migration_done": "R20261101000000", "ehr": "2026-11-01T00:00:00"})
+    assert cli(fakes, "start-run", "--phase", "delta") == 0
+    assert capsys.readouterr().out.strip() == "started run=R20261123120000 phase=delta"
+    assert [c.kind for c in fakes.queue.sent] == ["ping", "list_patients", "snapshot_pm", "changed_ehr"]
 
 
 def test_status_prints_counts_only(fakes, capsys):

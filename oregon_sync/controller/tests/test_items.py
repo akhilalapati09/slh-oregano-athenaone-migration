@@ -71,7 +71,7 @@ def test_run_whole_second_times_come_back_as_float():
     ({"bootstrap": {"c-1": "extract_pm"}}, "BAD_KIND"),
     ({"bootstrap": {"c 1": "ping"}}, "BAD_KEY"),
     ({"bootstrap_attempts": {"mail": 1}}, "BAD_KIND"),
-    ({"bootstrap_done": ("ping", "changed_ehr")}, "BAD_KIND"),
+    ({"bootstrap_done": ("ping", "changed_patients")}, "BAD_KIND"),
     ({"pending_marks": {"box": "x"}}, "BAD_MARK"),
     ({"pending_marks": {"migration_done": "r1"}}, "BAD_MARK"),
 ])
@@ -205,3 +205,12 @@ def test_validate_load_rejects_an_unknown_status():
     with pytest.raises(StateError) as err:
         validate_load(dataclasses.replace(LOAD, status="sent"))
     assert err.value.code == "BAD_STATUS"
+
+
+def test_delta_run_fields_round_trip_and_validate():
+    run = dataclasses.replace(RUN, phase="delta", snapshot_tables=("Appointments", "PatientProfile"),
+                              touched={"patients": 3, "from_pm": 2, "new": 1}, bootstrap_done=("changed_ehr",))
+    assert item_to_run(run_to_item(run)) == run and (RUN.snapshot_tables, RUN.touched) == ((), {})
+    with pytest.raises(StateError) as err:
+        validate_run(dataclasses.replace(run, touched={"patient_ids": 1}))
+    assert err.value.code == "BAD_TOUCHED"
