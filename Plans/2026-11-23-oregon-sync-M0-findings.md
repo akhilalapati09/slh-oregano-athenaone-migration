@@ -16,13 +16,14 @@ client machine; each row says who runs what, where, and what to paste back (coun
 ## 2. PM change-detection columns (Step 2) - script ready, run PENDING
 
 Script: `sql/tools/pm_change_columns.sql` (T-SQL, SELECT only, counts and metadata only).
+It creates nothing in the source: no table, temp table or table variable, and no write statement of any kind.
 The 11 tables were checked against `etl/sql/10_src_views.sql` and match the plan: PatientProfile, PatientRace, Guarantor,
 Employer, PatientContacts, PatientRelationship, PatientInsurance, Appointments, PatientVisit, PatientVisitDiags, PatientVisitProcs
 (the other tables in that file - MedLists, DoctorFacility, InsuranceCarriers, ApptType, Language - are lookups, not in scope).
 
 | PENDING | Who / where | Paste back |
 |---|---|---|
-| Run `pm_change_columns.sql` against `athenapm_oregano` (restored copy) | User, monitor app SQL tab on the box | The 4 result sets as text or screenshot: database name, table presence (Y/N), candidate columns (table, column, type, nullable), row_count and null_count per candidate |
+| Run `pm_change_columns.sql` against `athenapm_oregano` (restored copy) | User, monitor app SQL tab on the box | The 4 result sets as text or screenshot: database name, tables found (expect 11 rows), candidate columns (table, column, type, nullable), row_count and null_count per candidate |
 
 Decision rule to apply to the result: a column is a trustworthy change column only if it is a date/time or rowversion type and
 has 0 NULLs (or an explained NULL count). Tables without one, or with unreliable ones, use the row-fingerprint diff (plan D4).
@@ -31,7 +32,7 @@ Trustworthy change column per table: PENDING (no table decided yet).
 
 ## 3. EHR appointment link (Step 3) - script ready, run PENDING
 
-Script: `sql/tools/ehr_appt_link_probe.sql` (Oracle 11g, counts and format masks only).
+Script: `sql/tools/ehr_appt_link_probe.sql` (Oracle 11g, counts and format masks only). SELECT statements only; it creates nothing in the source.
 
 Known now, from the data dictionary (`etl/meta/emr_dictionary/columns.csv`):
 - `ML.APPT` has **no column named like a PM appointment id**. Its columns relevant to linking are `PID`, `APPTDATE`,
