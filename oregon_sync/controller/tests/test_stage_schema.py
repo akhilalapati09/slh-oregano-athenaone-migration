@@ -235,6 +235,18 @@ def test_ehr_header_rejects_collisions_and_empty_names(header):
     assert info.value.code == "STAGE_BAD_IDENTIFIER"
 
 
+def test_ehr_patient_column_is_the_pm_patient_id_of_every_per_patient_query():
+    """The signed-off EHR queries name the PM PatientId 'Client Record Number 1'; the two lookup queries (no patient data)
+    have no such column - their tables are replaced by the batch stamp instead."""
+    from ehr_bridge import clinical_extract
+    pack = Path(ss.__file__).resolve().parents[2] / "sql" / "oregon_migration_queries" / "3_ehr_extract"
+    jobs = clinical_extract.query_jobs(clinical_extract.segment_files(pack, []))
+    assert ss.ehr_identifier("Client Record Number 1") == ss.EHR_PATIENT_COLUMN
+    with_patient = {j["key"] for j in jobs if re.search(r'pm_patient_id\s+AS "Client Record Number 1"', j["sql"])}
+    assert with_patient == {j["key"] for j in jobs if j["per_patient"]}
+    assert {j["key"] for j in jobs} - with_patient == {"EHR_S05_vitals_B", "EHR_S06_social_history_B"}
+
+
 def test_ehr_table_name_is_the_lower_cased_file_stem():
     assert ss.ehr_table("EHR_S05_vitals_A") == "ehr_s05_vitals_a"
 

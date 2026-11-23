@@ -3,11 +3,13 @@
    python etl/run_etl.py oregano                  # full run
    python etl/run_etl.py oregano --from-step 30   # re-run processing onward (e.g. after a crosswalk change)
    python etl/run_etl.py oregano --no-export      # build and check everything, write no files
+   python etl/run_etl.py oregano --src-db oregano_stage        # read the sync staging database instead of the restore
    python etl/run_etl.py oregano --upload-ehr-mrn <file.csv>   # validate + upload the EHR MRN crosswalk (then run from 22)
 
-Each step's SQL is sent to the box through SSM and executed by sqlcmd against the working database; the restored
-source database is only read. Progress, row counts, rule statistics, data-quality and reconciliation are stored in
-etl.* and printed here - counts and rule names only, never patient data.
+Each step's SQL is sent to the box through SSM and executed by sqlcmd against the working database; the source
+database (the restored copy, or with --src-db the sync staging database) is only read. Progress, row counts, rule
+statistics, data-quality and reconciliation are stored in etl.* and printed here - counts and rule names only, never
+patient data.
 """
 from __future__ import annotations
 
@@ -59,6 +61,7 @@ RAW_FILES = [  # INPUT as read from PM, before any rule: compare with the output
     ("src.visit_proc", "raw/encounter_procedure.csv"), ("src.provider", "raw/provider.csv")]
 ALL_APPOINTMENTS_FROM = "1900-01-01"   # cut-off that keeps every appointment (past + future)
 SQLCMD ="/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -I"
+DB_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 # Box-side converter: sqlcmd output (unit-separated, NULL for empty) -> RFC 4180 CSV. Quotes only values that need it
@@ -93,6 +96,22 @@ def raw_select(view: str) -> str:
             f"WHERE c.object_id = OBJECT_ID('{view}'));\nEXEC (N'SELECT ' + @cols + N' FROM {view};');")
 
 
+def src_db_name(value: str) -> str:
+    """--src-db: a plain database name (it is written into every step's SQL as $(SRC_DB))."""
+    if not DB_NAME.fullmatch(value):
+        raise argparse.ArgumentTypeError("a plain database name: letters, digits and _, not starting with a digit")
+    return value
+
+
+def step_vars(cfg: dict, src_db: str | None, from_date: str, xw_blocking: bool, today: str) -> dict[str, str]:
+    """The sqlcmd variables given to every step; src_db None = the client's restored source database."""
+    return {"WORK_DB": cfg["work_db"], "SRC_DB": cfg["src_db"] if src_db is None else src_db_name(src_db), "RUN_ID": "0",
+            "RECORD_CATEGORY": cfg["record_category"], "FROM_DATE": from_date,
+            "EHR_RECORD_CATEGORY": cfg["ehr_record_category"],
+            "XW_BLOCKING": "1" if xw_blocking else "0",
+            "TODAY": today}                                  # future appointments = on/after the run date
+
+
 def scrub(text: str) -> str:
     """Error text may quote a data value (e.g. 'Truncated value: ...'); drop quoted values before printing/storing."""
     text = re.sub(r"(Truncated value|value)\s*'[^']*'", r"\1 '<hidden>'", text)
@@ -100,16 +119,12 @@ def scrub(text: str) -> str:
 
 
 class Runner:
-    def __init__(self, client: str, from_date: str, xw_blocking: bool) -> None:
+    def __init__(self, client: str, from_date: str, xw_blocking: bool, src_db: str | None = None) -> None:
         self.cfg, self.client = CLIENTS[client], client
+        self.vars = step_vars(self.cfg, src_db, from_date, xw_blocking, time.strftime("%Y-%m-%d"))
         self.aws = mm.AwsFacade()
         outputs, _ = self.aws.stack(self.cfg["stack"])
         self.iid = outputs["InstanceId"]
-        self.vars = {"WORK_DB": self.cfg["work_db"], "SRC_DB": self.cfg["src_db"], "RUN_ID": "0",
-                     "RECORD_CATEGORY": self.cfg["record_category"], "FROM_DATE": from_date,
-                     "EHR_RECORD_CATEGORY": self.cfg["ehr_record_category"],
-                     "XW_BLOCKING": "1" if xw_blocking else "0",
-                     "TODAY": time.strftime("%Y-%m-%d")}           # future appointments = on/after the run date
 
     # --- box execution
     def sql(self, body: str, db: str | None = None, wait_s: int = 900, unit_sep: bool = False,
@@ -272,7 +287,7 @@ class Runner:
         rc, out = self.sql(f"SET NOCOUNT ON; INSERT etl.run (client, note) OUTPUT inserted.run_id "
                            f"VALUES ('{self.client}', 'from step {from_step}{'' if export else ', no export'}');", wait_s=60)
         self.vars["RUN_ID"] = re.findall(r"^\s*(\d+)\s*$", out, re.M)[-1]
-        print(f"run {self.vars['RUN_ID']} on {self.iid}  ({self.cfg['src_db']} -> {self.cfg['work_db']})")
+        print(f"run {self.vars['RUN_ID']} on {self.iid}  ({self.vars['SRC_DB']} -> {self.cfg['work_db']})")
         for num, name, _f, db in STEPS:
             if num == "00" or num < from_step or (name == "55_export" and not export):
                 continue
@@ -395,12 +410,15 @@ def main() -> int:
     ap.add_argument("--from-date", default=ALL_APPOINTMENTS_FROM,
                     help="only appointments on/after this date (YYYY-MM-DD); default: all appointments, past + future")
     ap.add_argument("--go-live", action="store_true", help="unmapped crosswalk values become blocking")
+    ap.add_argument("--src-db", metavar="NAME", type=src_db_name,
+                    help="source database to read (default: the client's src_db, e.g. athenapm_oregano; "
+                         "oregano_stage = the sync staging database)")
     ap.add_argument("--upload-ehr-mrn", metavar="CSV", type=Path,
                     help="validate + upload the EHR MRN crosswalk export (sql/tools/ehr_mrn_export.sql), then exit")
     a = ap.parse_args()
     if a.upload_ehr_mrn:
         return upload_ehr_mrn(a.client, a.upload_ehr_mrn)
-    return Runner(a.client, a.from_date, a.go_live).run(a.from_step.zfill(2), not a.no_export)
+    return Runner(a.client, a.from_date, a.go_live, a.src_db).run(a.from_step.zfill(2), not a.no_export)
 
 
 if __name__ == "__main__":

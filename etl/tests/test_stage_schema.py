@@ -4,8 +4,11 @@ no SQL Server, no AWS. (Columns are not checked here: the staging columns come f
 each run, _columns.csv.gz, which is not in the repo.)   python -m pytest etl/tests/test_stage_schema.py -q"""
 from __future__ import annotations
 
+import argparse
 import re
 from pathlib import Path
+
+import pytest
 
 from oregon_sync.agent.sources import pm
 from oregon_sync.controller import stage_schema
@@ -73,3 +76,48 @@ def test_stage_init_bookkeeping_columns_are_the_ones_the_loader_writes():
 
 def test_stage_init_lines_fit():
     assert max(len(line) for line in init_sql().splitlines()) <= 130
+
+
+# ---------- run_etl.py --src-db ----------
+
+def _run_etl(monkeypatch):
+    monkeypatch.syspath_prepend(str(ETL.parent / "aws" / "monitor"))
+    monkeypatch.syspath_prepend(str(ETL))
+    import run_etl
+    return run_etl
+
+
+def test_src_db_override_passed_to_every_step(monkeypatch):
+    run_etl = _run_etl(monkeypatch)
+    cfg = run_etl.CLIENTS["oregano"]
+    variables = run_etl.step_vars(cfg, "oregano_stage", "1900-01-01", False, "2026-11-23")
+    assert variables == {"WORK_DB": cfg["work_db"], "SRC_DB": "oregano_stage", "RUN_ID": "0",
+                         "RECORD_CATEGORY": cfg["record_category"], "FROM_DATE": "1900-01-01",
+                         "EHR_RECORD_CATEGORY": cfg["ehr_record_category"], "XW_BLOCKING": "0", "TODAY": "2026-11-23"}
+    assert run_etl.step_vars(cfg, None, "1900-01-01", True, "2026-11-23")["SRC_DB"] == cfg["src_db"] == "athenapm_oregano"
+
+    class FakeAws:  # every step's SQL goes through Runner.sql, which hands all variables to sqlcmd
+        scripts: list[str] = []
+
+        def run(self, iid, script, wait_s, comment):
+            self.scripts.append(script)
+            return "@@RC=0\n", ""
+
+    runner = object.__new__(run_etl.Runner)
+    runner.cfg, runner.client, runner.iid, runner.aws, runner.vars = cfg, "oregano", "i-0", FakeAws(), variables
+    for _num, name, file, db in run_etl.STEPS:
+        if file:
+            assert runner.sql(runner.step_sql(name), db=db) == (0, "")
+    assert len(FakeAws.scripts) == sum(1 for step in run_etl.STEPS if step[2])
+    assert all('-v WORK_DB="oregano_migration" -v SRC_DB="oregano_stage" ' in s for s in FakeAws.scripts)
+
+
+@pytest.mark.parametrize("value", ["oregano_stage", "athenapm_oregano", "_x1"])
+def test_src_db_name_accepts_plain_database_names(monkeypatch, value):
+    assert _run_etl(monkeypatch).src_db_name(value) == value
+
+
+@pytest.mark.parametrize("value", ["", "1db", "db name", "db;DROP", 'db"', "$(x)", "db]"])
+def test_src_db_name_refuses_anything_else(monkeypatch, value):
+    with pytest.raises(argparse.ArgumentTypeError):
+        _run_etl(monkeypatch).src_db_name(value)
