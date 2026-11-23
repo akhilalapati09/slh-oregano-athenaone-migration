@@ -45,18 +45,22 @@ SELECT * FROM (
 -- B1. Signed notes of the last 12 months (top-level, not addenda) against APPT on the same patient + same day.
 --     "any" counts every APPT row of that patient/day; "live" ignores canceled ones (APPTSTATUS = 2).
 --     by_docid = the note's SDID is stored in some APPT.DOCID (direct key, independent of patient/date).
+--     Index-friendly: CLINICALDATE / APPTDATE are compared as bare columns, and the DOCID link is one DISTINCT scan of APPT
+--     joined once, not a lookup per note. (B1 and B2 each build the same note list; 11g cannot share it between statements.)
 WITH notes AS (
-  SELECT d.SDID, d.PID, d.DOCTYPE, TRUNC(DATE '1960-01-01' + d.CLINICALDATE / 86400000000) AS note_day
+  SELECT d.SDID, d.PID, TRUNC(DATE '1960-01-01' + d.CLINICALDATE / 86400000000) AS note_day
     FROM ML.DOCUMENT d
    WHERE d.STATUS = 'S' AND NVL(d.XID, 1E35) = 1E35
-     AND d.CLINICALDATE BETWEEN 0 AND 3153600000000000
-     AND DATE '1960-01-01' + d.CLINICALDATE / 86400000000 >= ADD_MONTHS(TRUNC(SYSDATE), -12)),
+     AND d.CLINICALDATE >= (ADD_MONTHS(TRUNC(SYSDATE), -12) - DATE '1960-01-01') * 86400000000
+     AND d.CLINICALDATE <= 3153600000000000),
 appt_day AS (
   SELECT a.PID, TRUNC(a.APPTDATE) AS appt_day, COUNT(*) AS appts,
          SUM(CASE WHEN NVL(a.APPTSTATUS, 0) = 2 THEN 0 ELSE 1 END) AS live_appts
     FROM ML.APPT a
    WHERE a.APPTDATE >= ADD_MONTHS(TRUNC(SYSDATE), -13)
-   GROUP BY a.PID, TRUNC(a.APPTDATE))
+   GROUP BY a.PID, TRUNC(a.APPTDATE)),
+doc_link AS (
+  SELECT DISTINCT a.DOCID FROM ML.APPT a WHERE a.DOCID <> 0)
 SELECT COUNT(*) AS signed_notes,
        SUM(CASE WHEN NVL(ad.appts, 0) = 0 THEN 1 ELSE 0 END) AS any_0_appts,
        SUM(CASE WHEN ad.appts = 1 THEN 1 ELSE 0 END) AS any_exactly_1_appt,
@@ -66,28 +70,37 @@ SELECT COUNT(*) AS signed_notes,
        SUM(CASE WHEN ad.live_appts = 1 THEN 1 ELSE 0 END) AS live_exactly_1_appt,
        SUM(CASE WHEN ad.live_appts > 1 THEN 1 ELSE 0 END) AS live_2plus_appts,
        ROUND(100 * SUM(CASE WHEN ad.live_appts = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS live_exactly_1_pct,
-       SUM(CASE WHEN EXISTS (SELECT 1 FROM ML.APPT a WHERE a.DOCID = n.SDID) THEN 1 ELSE 0 END) AS by_docid
+       SUM(CASE WHEN dl.DOCID IS NOT NULL THEN 1 ELSE 0 END) AS by_docid
   FROM notes n
-  LEFT JOIN appt_day ad ON ad.PID = n.PID AND ad.appt_day = n.note_day;
+  LEFT JOIN appt_day ad ON ad.PID = n.PID AND ad.appt_day = n.note_day
+  LEFT JOIN doc_link dl ON dl.DOCID = n.SDID;
 
 -- B2. The same split by document type (top 15 types by volume; type names are not patient data). Visit-type documents
 --     (Office Visit, Telehealth, ...) are the ones that should meet an appointment; lab reports and letters should not.
+WITH notes AS (
+  SELECT d.SDID, d.PID, d.DOCTYPE, TRUNC(DATE '1960-01-01' + d.CLINICALDATE / 86400000000) AS note_day
+    FROM ML.DOCUMENT d
+   WHERE d.STATUS = 'S' AND NVL(d.XID, 1E35) = 1E35
+     AND d.CLINICALDATE >= (ADD_MONTHS(TRUNC(SYSDATE), -12) - DATE '1960-01-01') * 86400000000
+     AND d.CLINICALDATE <= 3153600000000000),
+appt_day AS (
+  SELECT a.PID, TRUNC(a.APPTDATE) AS appt_day,
+         SUM(CASE WHEN NVL(a.APPTSTATUS, 0) = 2 THEN 0 ELSE 1 END) AS live_appts
+    FROM ML.APPT a
+   WHERE a.APPTDATE >= ADD_MONTHS(TRUNC(SYSDATE), -13)
+   GROUP BY a.PID, TRUNC(a.APPTDATE)),
+doc_link AS (
+  SELECT DISTINCT a.DOCID FROM ML.APPT a WHERE a.DOCID <> 0)
 SELECT * FROM (
   SELECT NVL(dt.DESCRIPTION, '<type ' || n.DOCTYPE || '>') AS doc_type, COUNT(*) AS signed_notes,
          SUM(CASE WHEN ad.live_appts = 1 THEN 1 ELSE 0 END) AS live_exactly_1_appt,
          SUM(CASE WHEN ad.live_appts > 1 THEN 1 ELSE 0 END) AS live_2plus_appts,
          SUM(CASE WHEN NVL(ad.live_appts, 0) = 0 THEN 1 ELSE 0 END) AS live_0_appts,
          ROUND(100 * SUM(CASE WHEN ad.live_appts = 1 THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0), 1) AS live_exactly_1_pct,
-         SUM(CASE WHEN EXISTS (SELECT 1 FROM ML.APPT a WHERE a.DOCID = n.SDID) THEN 1 ELSE 0 END) AS by_docid
-    FROM (SELECT d.SDID, d.PID, d.DOCTYPE, TRUNC(DATE '1960-01-01' + d.CLINICALDATE / 86400000000) AS note_day
-            FROM ML.DOCUMENT d
-           WHERE d.STATUS = 'S' AND NVL(d.XID, 1E35) = 1E35
-             AND d.CLINICALDATE BETWEEN 0 AND 3153600000000000
-             AND DATE '1960-01-01' + d.CLINICALDATE / 86400000000 >= ADD_MONTHS(TRUNC(SYSDATE), -12)) n
-    LEFT JOIN (SELECT a.PID, TRUNC(a.APPTDATE) AS appt_day,
-                      SUM(CASE WHEN NVL(a.APPTSTATUS, 0) = 2 THEN 0 ELSE 1 END) AS live_appts
-                 FROM ML.APPT a WHERE a.APPTDATE >= ADD_MONTHS(TRUNC(SYSDATE), -13)
-                GROUP BY a.PID, TRUNC(a.APPTDATE)) ad ON ad.PID = n.PID AND ad.appt_day = n.note_day
+         SUM(CASE WHEN dl.DOCID IS NOT NULL THEN 1 ELSE 0 END) AS by_docid
+    FROM notes n
+    LEFT JOIN appt_day ad ON ad.PID = n.PID AND ad.appt_day = n.note_day
+    LEFT JOIN doc_link dl ON dl.DOCID = n.SDID
     LEFT JOIN ML.DOCTYPES dt ON dt.DTID = n.DOCTYPE
    GROUP BY dt.DESCRIPTION, n.DOCTYPE
    ORDER BY COUNT(*) DESC)

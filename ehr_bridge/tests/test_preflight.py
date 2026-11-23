@@ -65,46 +65,110 @@ def test_render_counts_statuses():
     assert "Summary: 1 pass, 1 warn, 1 fail" in out and "== B" in out
 
 
-READ_ONLY_ROWS = [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0)]
+def all_zero_rows():
+    return [(k, 0) for k in pf.PM_PERM_KEYS]
+
+
+def test_pm_perm_keys_cover_database_and_every_table_for_each_permission():
+    assert pf.PM_PERM_KEYS[:3] == ("INSERT", "UPDATE", "DELETE")
+    assert len(pf.PM_PERM_KEYS) == 3 + 3 * len(pf.PM_TABLES)
+    assert "dbo.Appointments:UPDATE" in pf.PM_PERM_KEYS
 
 
 def test_pm_write_perm_status_read_only_when_every_permission_is_zero():
-    assert pf.pm_write_perm_status(READ_ONLY_ROWS) == "READ_ONLY"
+    assert pf.pm_write_perm_status(all_zero_rows()) == "READ_ONLY"
 
 
-@pytest.mark.parametrize("rows,expected", [
-    ([("INSERT", 1), ("UPDATE", 0), ("DELETE", 0)], "CAN_WRITE(INSERT)"),
-    ([("INSERT", 0), ("UPDATE", 1), ("DELETE", 1)], "CAN_WRITE(UPDATE,DELETE)"),
-    ([("INSERT", 1), ("UPDATE", 1), ("DELETE", 1)], "CAN_WRITE(INSERT,UPDATE,DELETE)"),
-    ([("INSERT", 1), ("UPDATE", None), ("DELETE", 0)], "CAN_WRITE(INSERT)"),
+@pytest.mark.parametrize("granted,expected", [
+    (["INSERT"], "CAN_WRITE(INSERT)"),
+    (["UPDATE", "DELETE"], "CAN_WRITE(UPDATE,DELETE)"),
+    (["dbo.Guarantor:DELETE"], "CAN_WRITE(dbo.Guarantor:DELETE)"),
+    (["INSERT", "dbo.PatientVisit:UPDATE"], "CAN_WRITE(INSERT,dbo.PatientVisit:UPDATE)"),
 ])
-def test_pm_write_perm_status_names_every_granted_permission(rows, expected):
+def test_pm_write_perm_status_names_every_granted_permission_including_single_table_grants(granted, expected):
+    rows = [(k, 1 if k in granted else 0) for k in pf.PM_PERM_KEYS]
     assert pf.pm_write_perm_status(rows) == expected
+
+
+def test_pm_write_perm_status_grant_wins_over_null_rows():
+    rows = [(k, None if k == "UPDATE" else 0) for k in pf.PM_PERM_KEYS]
+    rows[0] = ("INSERT", 1)
+    assert pf.pm_write_perm_status(rows) == "CAN_WRITE(INSERT)"
+
+
+def _without(key):
+    return [r for r in all_zero_rows() if r[0] != key]
+
+
+def _with(key, value):
+    return [(k, value if k == key else v) for k, v in all_zero_rows()]
 
 
 @pytest.mark.parametrize("rows", [
     [],
     None,
-    [("INSERT", 0)],
-    [("INSERT", 0), ("UPDATE", 0)],
-    [("INSERT", 0), ("UPDATE", 0), ("DELETE", None)],
-    [("INSERT", 0), ("UPDATE", 0), ("DELETE", "0")],
-    [("INSERT", 0), ("UPDATE", 0), ("DELETE", False)],
-    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 2)],
-    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0), ("DELETE", 0)],
-    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0), ("ALTER", 0)],
-    [("INSERT", 0), ("UPDATE", 0), ("TRUNCATE", 0)],
-    [None, None, None],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0)],  # database-scope only: table-level grants unchecked
+    _without("INSERT"),
+    _without("dbo.PatientProfile:INSERT"),
+    _without("dbo.PatientVisitProcs:DELETE"),
+    _with("DELETE", None),
+    _with("dbo.Employer:UPDATE", None),
+    _with("DELETE", "0"),
+    _with("DELETE", False),
+    _with("dbo.Employer:UPDATE", 2),
+    all_zero_rows() + [("DELETE", 0)],
+    all_zero_rows() + [("ALTER", 0)],
+    [("TRUNCATE" if k == "DELETE" else k, v) for k, v in all_zero_rows()],
+    [None] * len(pf.PM_PERM_KEYS),
 ])
 def test_pm_write_perm_status_never_reports_read_only_for_incomplete_or_odd_rows(rows):
     assert pf.pm_write_perm_status(rows) == "UNVERIFIED"
 
 
-def test_pm_perm_sql_asks_for_insert_update_and_delete_on_the_database():
-    sql = pf.PM_PERM_SQL.upper()
+def test_pm_perm_sql_checks_database_and_each_table_object():
+    sql = pf.PM_PERM_SQL
+    assert sql.lstrip().upper().startswith("SELECT")
     for perm in ("INSERT", "UPDATE", "DELETE"):
-        assert f"HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{perm}')" in sql
-    assert sql.lstrip().startswith("SELECT")
+        assert f"SELECT '{perm}', HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{perm}')" in sql
+        for t in pf.PM_TABLES:
+            assert f"SELECT 'dbo.{t}:{perm}', HAS_PERMS_BY_NAME('dbo.{t}', 'OBJECT', '{perm}')" in sql
+    assert sql.count("SELECT") == len(pf.PM_PERM_KEYS)
+
+
+def test_pm_perm_sql_builder_rejects_non_identifier_table_names():
+    with pytest.raises(ValueError):
+        pf.pm_perm_sql(("Bad'; DROP TABLE x;--",))
+
+
+def test_scrub_short_hides_a_secret_that_straddles_the_cut():
+    text = "login failed for pw: Sup3rSecret!x trailing detail"
+    cut = text.index("Sup3r") + 4  # a naive text[:cut] would leave "Sup3" - and scrub-after-cut would miss the secret
+    out = pf.scrub_short(text, "Sup3rSecret!x", cut)
+    assert "Sup3" not in out and "Secret" not in out
+    assert out == "login failed for pw: ****"
+
+
+def test_scrub_short_truncates_to_the_limit():
+    assert pf.scrub_short("a" * 50, "", 10) == "a" * 10
+
+
+@pytest.mark.parametrize("cafile,openssl,expected", [
+    ("ca.pem", True, "ENCRYPTED"),
+    (None, True, "UNENCRYPTED"),
+    (None, False, "UNENCRYPTED"),
+    ("ca.pem", False, "UNAVAILABLE"),
+])
+def test_pm_encryption_status(cafile, openssl, expected):
+    assert pf.pm_encryption_status(cafile, openssl) == expected
+
+
+@pytest.mark.parametrize("status,allow,expected", [
+    ("ENCRYPTED", False, True), ("ENCRYPTED", True, True),
+    ("UNENCRYPTED", False, False), ("UNENCRYPTED", True, True),
+    ("UNAVAILABLE", False, False), ("UNAVAILABLE", True, False),
+])
+def test_pm_may_login_only_unencrypted_with_explicit_flag(status, allow, expected):
+    assert pf.pm_may_login(status, allow) is expected
 
 
 def test_pm_tables_are_the_eleven_etl_source_tables():

@@ -53,19 +53,46 @@ by document type in B2), with `APPT.DOCID` as the direct EHR-side tie; (3) other
 
 ## 4. Preflight `--pm` (Step 4) - built and unit-tested, live run PENDING
 
-`ehr_bridge/preflight.py --pm` checks, on ONA0067: TCP to the PM server (10 s timeout), login (15 s timeout, password prompted
-with `getpass`, never on the command line or in the report), that INSERT, UPDATE and DELETE on the database are each 0
-(`HAS_PERMS_BY_NAME`), and a 1-row read of each of the 11 tables (Y/N). Output is PASS/FAIL lines only. Anything other than a clean
-0/0/0 (missing, NULL, unexpected result) is reported as a FAIL, never as read-only. Driver: `python-tds==1.17.1`
-(pure Python, `py3-none-any` wheel, no dependencies), pinned in `ehr_bridge/requirements.txt`.
+`ehr_bridge/preflight.py --pm` checks, on ONA0067: TCP to the PM server (10 s timeout); the login-encryption state (printed
+before the password prompt); login (15 s; password prompted with `getpass`, never on the command line or in the report); then, on
+a session set to READ COMMITTED with `LOCK_TIMEOUT` 30 s (queries time out at 60 s, so a read blocked by a PM writer fails with
+SQL error 1222 and the session survives); then a 1-row read of each of the 11 tables (Y/N). Output is PASS/FAIL lines only.
+
+What the write-permission line proves: `HAS_PERMS_BY_NAME` returns the login's effective INSERT, UPDATE and DELETE permission
+at database scope and, separately, on each of the 11 tables (this catches grants on the `dbo` schema or on a single table, which
+the database-scope answer alone misses). It reports PASS only when all 36 answers come back as 0. Any 1 is a FAIL naming the
+permission; a missing or NULL answer is a FAIL (UNVERIFIED), never "read-only". It covers the 11 tables the ETL reads and these
+three permissions only; it does not prove the login lacks other rights (e.g. EXECUTE on procedures that write, ALTER, or
+membership of `db_owner` through a path the function does not reflect) - ask the client's DBA for the login's role list if that
+matters.
+
+Driver: `python-tds==1.17.1` (pure Python, `py3-none-any` wheel, no dependencies), pinned in `ehr_bridge/requirements.txt`.
+
+### PM login encryption - PENDING user decision (required before any live `--pm` run)
+
+Read from the python-tds 1.17.1 source (wheel unpacked, not installed): `pytds/__init__.py` lines 235-248,
+`pytds/tls.py` lines 7-12 and 144-153, `pytds/tds_session.py` lines 1286-1318.
+- TLS is switched on only when `cafile` is passed to `connect`, and it needs `pyOpenSSL`. `pyOpenSSL` is NOT a declared
+  dependency of python-tds (the wheel has no `Requires-Dist`) and is not in our requirements. With `cafile` but no `pyOpenSSL`,
+  `connect` raises ValueError.
+- Without `cafile` the client advertises "encryption not supported": the login packet goes unencrypted (the password is only
+  obfuscated by TDS) and so does all traffic. If the server requires encryption (`ENCRYPT_REQ`) the connect fails with
+  "Client does not have encryption enabled but it is required by server".
+- With `cafile` the whole connection is encrypted (`ENCRYPT_ON`) and the server certificate is verified against that CA file with
+  host-name validation on by default. Mandatory TLS = always pass `cafile`. (`enc_login_only` would encrypt only the login; not used.)
+- Options: (1) TLS with the client's CA file (`--pm-cafile`): needs `pyOpenSSL` pinned and a CA PEM from the client's DBA.
+  (2) Unencrypted (`--pm-allow-unencrypted`): works only if the server does not force encryption; the password and every
+  query/result cross the network readable. Recommendation: option 1, since the data is PHI and the path goes over the VPN to a
+  client server; use option 2 only if the user accepts it for a test run inside the RDP/VPN. Preflight now prints the state before
+  the password prompt and refuses to log in unencrypted unless `--pm-allow-unencrypted` is given.
 
 | PENDING | Who / where | Paste back |
 |---|---|---|
-| `py -m pip install --user -r requirements.txt` then `python preflight.py --skip-db --pm --pm-server <server> --pm-database <database> --pm-user <login>` | User, ONA0067 (needs the PM server details from section 1) | The saved report text (it contains no patient data) |
+| `py -m pip install --user -r requirements.txt` then `python preflight.py --skip-db --pm --pm-server <server> --pm-database <database> --pm-user <login> [--pm-cafile <ca.pem> or --pm-allow-unencrypted]` (after the encryption decision above) | User, ONA0067 (needs the PM server details from section 1) | The saved report text (it contains no patient data) |
 
 ## 5. Gates
 
 - M2 depends on 1(a): satisfied.
-- M2 also needs the PM connection details (section 1) and a green `--pm` run.
+- M2 also needs the PM connection details (section 1), the encryption decision (section 4) and a green `--pm` run.
 - M5 depends on Step 3 results (section 3).
 - Step 5: stop here and show this note to the user.

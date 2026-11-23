@@ -17,6 +17,7 @@ Run on ONA0067 (password is prompted, never on the command line):
     python preflight.py --skip-db                 # everything except the database part
     python preflight.py --out \\\\tsclient\\C\\Users\\lovin\\Akhil\\Jobs\\Oregano\\Exports
     python preflight.py --skip-db --pm --pm-server <server> --pm-database <database> --pm-user <read-only login> [--pm-port 1433]
+                                      [--pm-cafile ca.pem | --pm-allow-unencrypted]
 The report (same text as the screen) is written to %TEMP% or --out. Exit code 1 if any check FAILs.
 """
 from __future__ import annotations
@@ -25,6 +26,7 @@ import argparse
 import ctypes
 import datetime
 import getpass
+import importlib.util
 import json
 import os
 import platform
@@ -47,8 +49,10 @@ PM_TABLES = ("PatientProfile", "PatientRace", "Guarantor", "Employer", "PatientC
              "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
 PM_PORT = 1433
 PM_LOGIN_TIMEOUT = 15
+PM_LOCK_TIMEOUT_MS = 30000  # a blocked read gives up with SQL error 1222 after 30 s ...
+PM_QUERY_TIMEOUT = 60       # ... well before the 60 s socket timeout, so the session survives and later tables are still tried
+PM_SESSION_SQL = f"SET TRANSACTION ISOLATION LEVEL READ COMMITTED; SET LOCK_TIMEOUT {PM_LOCK_TIMEOUT_MS}"
 PM_WRITE_PERMS = ("INSERT", "UPDATE", "DELETE")
-PM_PERM_SQL = " UNION ALL ".join(f"SELECT '{p}', HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{p}')" for p in PM_WRITE_PERMS)
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 HOSTS = ("sqs.us-east-1.amazonaws.com", "s3.us-east-1.amazonaws.com", "pypi.org", "files.pythonhosted.org")
 API_URLS = {"SQS": "https://sqs.us-east-1.amazonaws.com/", "S3": "https://s3.us-east-1.amazonaws.com/"}
@@ -153,18 +157,55 @@ def parse_db_output(text: str) -> list[Result]:
     return out
 
 
+def pm_perm_keys(tables: tuple[str, ...]) -> tuple[str, ...]:
+    """Result keys of the permission query: database scope first, then dbo.<table>:<perm> for every table."""
+    return PM_WRITE_PERMS + tuple(f"dbo.{t}:{p}" for t in tables for p in PM_WRITE_PERMS)
+
+
+def pm_perm_sql(tables: tuple[str, ...]) -> str:
+    """One SELECT (key, 0/1/NULL) per key: the database-scope check plus each table, so grants on the dbo schema or on a
+    single table (which the database-scope answer misses) are seen. Table names are spliced in, so only identifiers pass."""
+    if not all(IDENTIFIER.fullmatch(t) for t in tables):
+        raise ValueError("table name is not a plain identifier")
+    parts = [f"SELECT '{p}', HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{p}')" for p in PM_WRITE_PERMS]
+    parts += [f"SELECT 'dbo.{t}:{p}', HAS_PERMS_BY_NAME('dbo.{t}', 'OBJECT', '{p}')" for t in tables for p in PM_WRITE_PERMS]
+    return " UNION ALL ".join(parts)
+
+
+PM_PERM_KEYS = pm_perm_keys(PM_TABLES)
+PM_PERM_SQL = pm_perm_sql(PM_TABLES)
+
+
 def pm_write_perm_status(rows) -> str:
-    """READ_ONLY only when INSERT, UPDATE and DELETE each came back exactly once as the integer 0.
-    CAN_WRITE(<perms>) when any came back 1; anything else (missing, NULL, duplicate, unexpected) is UNVERIFIED."""
+    """READ_ONLY only when every key in PM_PERM_KEYS came back exactly once as the integer 0.
+    CAN_WRITE(<keys>) when any came back 1; anything else (missing, NULL, duplicate, unexpected) is UNVERIFIED."""
     rows = list(rows or ())
     if not all(isinstance(r, tuple) and len(r) == 2 for r in rows):
         return "UNVERIFIED"
     found = dict(rows)
-    granted = [p for p in PM_WRITE_PERMS if type(found.get(p)) is int and found[p] == 1]
+    granted = [k for k in PM_PERM_KEYS if type(found.get(k)) is int and found[k] == 1]
     if granted:
         return f"CAN_WRITE({','.join(granted)})"
-    clean = len(rows) == len(PM_WRITE_PERMS) and all(type(found.get(p)) is int and found[p] == 0 for p in PM_WRITE_PERMS)
+    clean = len(rows) == len(PM_PERM_KEYS) and all(type(found.get(k)) is int and found[k] == 0 for k in PM_PERM_KEYS)
     return "READ_ONLY" if clean else "UNVERIFIED"
+
+
+def scrub_short(text: str, secret: str, limit: int) -> str:
+    """scrub first, then cut: truncating first could split the secret so it no longer matches."""
+    return scrub(text, secret)[:limit]
+
+
+def pm_encryption_status(cafile: str | None, openssl_available: bool) -> str:
+    """python-tds encrypts only when given a CA file AND pyOpenSSL is importable; otherwise the login is sent unencrypted
+    (password only obfuscated) unless the server insists on TLS, in which case the connect fails."""
+    if not cafile:
+        return "UNENCRYPTED"
+    return "ENCRYPTED" if openssl_available else "UNAVAILABLE"
+
+
+def pm_may_login(status: str, allow_unencrypted: bool) -> bool:
+    """Encrypted always; unencrypted only with the explicit flag; UNAVAILABLE (CA file given, no pyOpenSSL) never."""
+    return status == "ENCRYPTED" or (status == "UNENCRYPTED" and allow_unencrypted)
 
 
 def pm_read_statements(tables: tuple[str, ...]) -> list[tuple[str, str]]:
@@ -265,8 +306,9 @@ def check_database(user: str) -> list[Result]:
     return results
 
 
-def check_pm(server: str, port: int, database: str, user: str) -> list[Result]:
-    """PM SQL Server: TCP, login, write permissions, 1-row read of each table. Y/N and codes only - never row data."""
+def check_pm(server: str, port: int, database: str, user: str, cafile: str | None, allow_unencrypted: bool) -> list[Result]:
+    """PM SQL Server: TCP, login, write permissions, 1-row read of each table. Y/N and codes only - never row data.
+    Timeouts: TCP 10 s, login 15 s, query/socket 60 s, lock wait 30 s (so a blocked read errors out, not the connection)."""
     try:
         socket.create_connection((server, port), timeout=TIMEOUT).close()
     except OSError as e:
@@ -276,20 +318,30 @@ def check_pm(server: str, port: int, database: str, user: str) -> list[Result]:
         import pytds  # pure-Python SQL Server driver, only needed for --pm
     except ImportError:
         return res + [Result("PM database", "login", FAIL, "python-tds missing - py -m pip install --user -r requirements.txt")]
+    enc = pm_encryption_status(cafile, importlib.util.find_spec("OpenSSL") is not None)
+    detail = {"ENCRYPTED": "TLS with the given CA file", "UNENCRYPTED": "login NOT encrypted (no --pm-cafile)",
+              "UNAVAILABLE": "--pm-cafile given but pyOpenSSL is not installed"}[enc]
+    line = Result("PM database", "login encryption", PASS if enc == "ENCRYPTED" else FAIL, f"{enc} - {detail}")
+    print(f"  [{line.status}] {line.check}: {line.detail}")
+    res.append(line)
+    if not pm_may_login(enc, allow_unencrypted):
+        return res + [Result("PM database", "login", FAIL, "not attempted - fix encryption or pass --pm-allow-unencrypted")]
     password = getpass.getpass(f"Read-only password for {user}@{database} (not shown, not saved): ")
     try:
-        conn = pytds.connect(server, database, user, password, port=port, login_timeout=PM_LOGIN_TIMEOUT, timeout=TIMEOUT,
-                             autocommit=True)
+        conn = pytds.connect(server, database, user, password, port=port, login_timeout=PM_LOGIN_TIMEOUT,
+                             timeout=PM_QUERY_TIMEOUT, autocommit=True, cafile=cafile)
     except Exception as e:  # driver raises several error types; report the class and a scrubbed short message
-        return res + [Result("PM database", "login", FAIL, scrub(f"{type(e).__name__}: {str(e)[:120]}", password))]
+        return res + [Result("PM database", "login", FAIL, f"{type(e).__name__}: {scrub_short(str(e), password, 120)}")]
     with conn, conn.cursor() as cur:
         res.append(Result("PM database", "login", PASS, f"connected to {database}"))
+        cur.execute(PM_SESSION_SQL)
         try:
             cur.execute(PM_PERM_SQL)
             status = pm_write_perm_status([tuple(r) for r in cur.fetchall()])
         except Exception as e:
             status = f"UNVERIFIED ({type(e).__name__})"
-        res.append(Result("PM database", "login has no write permission", PASS if status == "READ_ONLY" else FAIL, status))
+        res.append(Result("PM database", "login has no write permission (database + 11 tables)",
+                          PASS if status == "READ_ONLY" else FAIL, status))
         for table, sql in pm_read_statements(PM_TABLES):
             try:
                 cur.execute(sql)
@@ -297,7 +349,7 @@ def check_pm(server: str, port: int, database: str, user: str) -> list[Result]:
                 res.append(Result("PM database", f"read dbo.{table}", PASS, "Y"))
             except Exception as e:
                 res.append(Result("PM database", f"read dbo.{table}", FAIL,
-                                  scrub(f"N - {type(e).__name__}: {str(e)[:100]}", password)))
+                                  f"N - {type(e).__name__}: {scrub_short(str(e), password, 100)}"))
     return res
 
 
@@ -325,6 +377,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--pm-port", type=int, default=PM_PORT, help=f"PM SQL Server TCP port (default {PM_PORT})")
     ap.add_argument("--pm-database", help="PM database name")
     ap.add_argument("--pm-user", help="PM read-only login name (the password is prompted)")
+    ap.add_argument("--pm-cafile", help="PEM file of trusted CAs; turns TLS on for the PM login (needs pyOpenSSL)")
+    ap.add_argument("--pm-allow-unencrypted", action="store_true",
+                    help="allow the PM login without TLS (password only obfuscated on the wire) - needs the user's decision")
     ap.add_argument("--out", default=tempfile.gettempdir(), help="folder for the report file")
     args = ap.parse_args(argv)
     if args.pm and not (args.pm_server and args.pm_database and args.pm_user):
@@ -339,7 +394,8 @@ def main(argv: list[str] | None = None) -> int:
     if not args.skip_db:
         results += check_database(args.user)
     if args.pm:
-        results += check_pm(args.pm_server, args.pm_port, args.pm_database, args.pm_user)
+        results += check_pm(args.pm_server, args.pm_port, args.pm_database, args.pm_user, args.pm_cafile,
+                            args.pm_allow_unencrypted)
 
     report = render(results)
     print("\n" + report)
