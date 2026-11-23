@@ -294,7 +294,10 @@
         "dynamodb:DescribeTimeToLive",
         "dynamodb:TagResource",
         "dynamodb:UntagResource",
-        "dynamodb:ListTagsOfResource"
+        "dynamodb:ListTagsOfResource",
+        "dynamodb:DescribeContributorInsights",
+        "dynamodb:DescribeKinesisStreamingDestination",
+        "dynamodb:GetResourcePolicy"
       ],
       "Resource": "arn:aws:dynamodb:us-east-1:366218099789:table/slh-migration-*"
     },
@@ -321,26 +324,52 @@
         "iam:GetPolicy",
         "iam:CreatePolicyVersion",
         "iam:DeletePolicyVersion",
-        "iam:ListPolicyVersions"
+        "iam:ListPolicyVersions",
+        "iam:GetPolicyVersion",
+        "iam:ListEntitiesForPolicy"
       ],
-      "Resource": "arn:aws:iam::366218099789:policy/slh-migration-*"
+      "Resource": "arn:aws:iam::366218099789:policy/slh-migration-*-sync-*"
     },
     {
       "Sid": "SyncIamRolesByName",
       "Effect": "Allow",
       "Action": [
-        "iam:CreateRole",
         "iam:DeleteRole",
         "iam:GetRole",
         "iam:UpdateRole",
         "iam:UpdateRoleDescription",
         "iam:TagRole",
         "iam:UntagRole",
-        "iam:PutRolePolicy",
-        "iam:DeleteRolePolicy",
         "iam:GetRolePolicy",
         "iam:ListRolePolicies",
-        "iam:ListAttachedRolePolicies"
+        "iam:ListAttachedRolePolicies",
+        "iam:ListInstanceProfilesForRole"
+      ],
+      "Resource": "arn:aws:iam::366218099789:role/slh-migration-*-sync-*"
+    },
+    {
+      "Sid": "SyncIamRolesBounded",
+      "Effect": "Allow",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::366218099789:role/slh-migration-*-sync-*",
+      "Condition": {
+        "StringEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::366218099789:policy/slh-migration-sync-boundary"
+        }
+      }
+    },
+    {
+      "Sid": "SyncDenyBoundaryChange",
+      "Effect": "Deny",
+      "Action": [
+        "iam:PutRolePermissionsBoundary",
+        "iam:DeleteRolePermissionsBoundary"
       ],
       "Resource": "arn:aws:iam::366218099789:role/slh-migration-*-sync-*"
     },
@@ -362,6 +391,7 @@
         "ecr:CreateRepository",
         "ecr:DeleteRepository",
         "ecr:DescribeRepositories",
+        "ecr:GetRepositoryPolicy",
         "ecr:PutImageScanningConfiguration",
         "ecr:PutImageTagMutability",
         "ecr:PutLifecyclePolicy",
@@ -382,7 +412,6 @@
       "Action": [
         "logs:CreateLogGroup",
         "logs:DeleteLogGroup",
-        "logs:DescribeLogGroups",
         "logs:PutRetentionPolicy",
         "logs:DeleteRetentionPolicy",
         "logs:TagResource",
@@ -391,6 +420,12 @@
         "logs:ListTagsLogGroup"
       ],
       "Resource": "arn:aws:logs:us-east-1:366218099789:log-group:/slh-migration/*"
+    },
+    {
+      "Sid": "SyncLogGroupsDescribe",
+      "Effect": "Allow",
+      "Action": "logs:DescribeLogGroups",
+      "Resource": "arn:aws:logs:us-east-1:366218099789:log-group:*"
     },
     {
       "Sid": "SyncEcsServicesInClusters",

@@ -1,0 +1,120 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "SyncQueues",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:SendMessage",
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:366218099789:slh-migration-*"
+    },
+    {
+      "Sid": "SyncStateTableItems",
+      "Effect": "Allow",
+      "Action": [
+        "dynamodb:GetItem",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "dynamodb:DeleteItem",
+        "dynamodb:Query"
+      ],
+      "Resource": "arn:aws:dynamodb:us-east-1:366218099789:table/slh-migration-*"
+    },
+    {
+      "Sid": "SyncBucketObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-migration-files-366218099789-us-east-1/*/sync/*",
+        "arn:aws:s3:::slh-migration-files-366218099789-us-east-1/*/athena-loads/*"
+      ]
+    },
+    {
+      "Sid": "SyncBucketList",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::slh-migration-files-366218099789-us-east-1",
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "*/sync/*",
+            "*/athena-loads/*"
+          ]
+        }
+      }
+    },
+    {
+      "Sid": "SyncRunShellOnMigrationInstances",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ec2:us-east-1:366218099789:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "ssm:resourceTag/Workload": "data-migration"
+        }
+      }
+    },
+    {
+      "Sid": "SyncRunShellDocument",
+      "Effect": "Allow",
+      "Action": "ssm:SendCommand",
+      "Resource": "arn:aws:ssm:us-east-1::document/AWS-RunShellScript"
+    },
+    {
+      "Sid": "SyncStartStopMigrationInstances",
+      "Effect": "Allow",
+      "Action": [
+        "ec2:StartInstances",
+        "ec2:StopInstances"
+      ],
+      "Resource": "arn:aws:ec2:us-east-1:366218099789:instance/*",
+      "Condition": {
+        "StringEquals": {
+          "aws:ResourceTag/Workload": "data-migration"
+        }
+      }
+    },
+    {
+      "Sid": "SyncNotScopable",
+      "Effect": "Allow",
+      "Action": [
+        "ssm:GetCommandInvocation",
+        "ec2:DescribeInstances",
+        "ecr:GetAuthorizationToken"
+      ],
+      "Resource": "*"
+    },
+    {
+      "Sid": "SyncReadMigrationSecrets",
+      "Effect": "Allow",
+      "Action": "secretsmanager:GetSecretValue",
+      "Resource": "arn:aws:secretsmanager:us-east-1:366218099789:secret:slh-migration-*"
+    },
+    {
+      "Sid": "SyncPullImages",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchCheckLayerAvailability"
+      ],
+      "Resource": "arn:aws:ecr:us-east-1:366218099789:repository/slh-migration-*"
+    },
+    {
+      "Sid": "SyncWriteLogs",
+      "Effect": "Allow",
+      "Action": [
+        "logs:CreateLogStream",
+        "logs:PutLogEvents"
+      ],
+      "Resource": "arn:aws:logs:us-east-1:366218099789:log-group:/slh-migration/*"
+    }
+  ]
+}

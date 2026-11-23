@@ -39,6 +39,11 @@ Parameters:
     Default: latest
     AllowedPattern: '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
     Description: Tag of the controller image in the ECR repository.
+  PermissionsBoundaryArn:
+    Type: String
+    Default: arn:aws:iam::366218099789:policy/slh-migration-sync-boundary
+    AllowedPattern: '^arn:aws:iam::\d{12}:policy/.+$'
+    Description: Permissions boundary for both roles. Created by an AWS admin from aws/sync-boundary-policy.json before deploy.
   Owner:
     Type: String
     MinLength: 1
@@ -214,6 +219,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub 'slh-migration-${Client}-sync-task-role'
+      PermissionsBoundary: !Ref PermissionsBoundaryArn
       Description: !Sub 'Sync controller for ${Client} - own queues, state table, S3 prefixes and the migration box only.'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -294,6 +300,7 @@ Resources:
     Type: AWS::IAM::Role
     Properties:
       RoleName: !Sub 'slh-migration-${Client}-sync-execution-role'
+      PermissionsBoundary: !Ref PermissionsBoundaryArn
       Description: !Sub 'Fargate agent for the ${Client} sync controller - pull its image and write its logs only.'
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
@@ -429,6 +436,13 @@ Resources:
       TaskDefinition: !Ref TaskDefinition
       DesiredCount: 0          # started on purpose, after the image is pushed: aws ecs update-service --desired-count 1
       LaunchType: FARGATE
+      # One controller only: stop the old task before starting the new one (two would race on the results queue and state).
+      DeploymentConfiguration:
+        MaximumPercent: 100
+        MinimumHealthyPercent: 0
+        DeploymentCircuitBreaker: {Enable: true, Rollback: true}
+      PropagateTags: SERVICE
+      EnableECSManagedTags: true
       NetworkConfiguration:
         AwsvpcConfiguration:
           AssignPublicIp: DISABLED

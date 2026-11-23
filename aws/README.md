@@ -99,23 +99,34 @@ DynamoDB. Everything holds PHI: all resources are tagged `DataClassification=PHI
 `Application=oregon-migration-sync`, plus `Owner` / `ExpiresOn`.
 
 **Created by the stack** (names `slh-migration-oregano-sync-<component>`):
+
 | Component | Resource |
 |---|---|
-| `commands`, `results` | SQS queues: SSE, TLS-only policy, visibility 900 s, retention 4 days, DLQ (`…-dlq`, 14 days) after 5 receives |
+| `commands`, `results` | SQS queues: SSE, TLS-only policy, visibility 900 s, 4 days retention, DLQ (14 days) after 5 receives |
 | `state` | DynamoDB on-demand, keys `pk` / `sk`, PITR, SSE, deletion protection; **retained** when the stack is deleted |
-| `agent-policy` | IAM managed policy for the agent: receive/delete/change-visibility/get-attributes on `commands`, send on `results`, `s3:PutObject` + `s3:AbortMultipartUpload` on `<bucket>/oregano/sync/*`. No read, list or delete |
-| `task-role`, `execution-role` | Controller roles (own queues, table, `oregano/sync/*` and `oregano/athena-loads/*`, the box via SSM, the box's sa secret) and the Fargate pull/log role |
-| `controller` | ECR repository (scan on push, keep 10 images), log group `/slh-migration/oregano-sync/controller` (90 days), Fargate task definition (1 vCPU / 2 GB, read-only root filesystem, non-root) and service |
+| `agent-policy` | Agent: take `commands`, send `results`, `s3:PutObject` + `AbortMultipartUpload` on `oregano/sync/*` |
+| `task-role`, `execution-role` | Controller (queues, table, S3 prefixes, box via SSM, its sa secret); Fargate pull/log |
+| `controller` | ECR repo (scan on push, keep 10), log group `/slh-migration/oregano-sync/controller` (90 d), task + service |
+
+The task is 1 vCPU / 2 GB, read-only root filesystem, non-root. The service runs at most one task: a deployment stops the old
+controller before starting the new one (`MaximumPercent 100`, `MinimumHealthyPercent 0`, circuit breaker with rollback).
 
 **Not created**: the agent's IAM user and access key (an admin does that by hand), the controller image, and a running
 service (`DesiredCount: 0`). Two task-role actions cannot be resource-scoped and use `*` (commented in the template):
 `ssm:GetCommandInvocation`, `ec2:DescribeInstances`. The execution role also uses `*` for `ecr:GetAuthorizationToken`.
 
+**Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary` (`sync-boundary-policy.json`): even if
+the deployer is misused, a role it creates cannot be given more than the sync task needs. The deployer may create or change
+`slh-migration-*-sync-*` roles only with that boundary, cannot remove it, and has no rights on the boundary policy itself.
+
 ### Admin steps (AWS administrator, once)
-1. Apply the new `Sync*` statements of `deployer-policy.json` to the policy of `slh-migration-deployer`.
-2. After the stack is deployed, read `AgentPolicyArn` from its outputs (`-Action sync-status`).
-3. Create IAM user `slh-migration-oregano-sync-agent` (no console access), attach `AgentPolicyArn` and nothing else.
-4. Create one access key for that user and hand it to the operator for the agent's `.env.config`. Never commit it, paste it
+1. Create the boundary managed policy `slh-migration-sync-boundary` from `aws/sync-boundary-policy.json`
+   (`aws iam create-policy --policy-name slh-migration-sync-boundary --policy-document file://sync-boundary-policy.json`).
+   Do this BEFORE applying the deployer additions. The deployer is not allowed to create or edit it.
+2. Apply the new `Sync*` statements of `deployer-policy.json` to the policy of `slh-migration-deployer`.
+3. After the stack is deployed, read `AgentPolicyArn` from its outputs (`-Action sync-status`).
+4. Create IAM user `slh-migration-oregano-sync-agent` (no console access), attach `AgentPolicyArn` and nothing else.
+5. Create one access key for that user and hand it to the operator for the agent's `.env.config`. Never commit it, paste it
    in chat or e-mail it.
 
 ### Deploy / status / teardown
@@ -130,15 +141,25 @@ aws cloudformation validate-template --template-body file://sync-stack.yaml --pr
 (`slh-migration-oregano-athenapm-to-athenaone`) unless `-BoxInstanceId` / `-BoxSaSecretArn` are given; later runs keep
 previous parameter values. It never pushes an image or starts the service. `validate-template` is read-only and was not run
 when the template was written: run it before the first deploy.
-`teardown-sync` deletes the queues (unprocessed messages are lost) and the ECR repository with its images. The state table
-stays (deletion protection and `DeletionPolicy: Retain`); delete it by hand only when the data is no longer needed.
+
+`teardown-sync` deletes the queues (unprocessed messages are lost) and the ECR repository with its images. It refuses to run
+while `AgentPolicyArn` is still attached to the agent IAM user (the stack delete would fail at `iam:DeletePolicy` after the
+queues and images were already gone): an AWS admin must first detach the policy from `slh-migration-oregano-sync-agent`
+(and delete the user and its access key when the migration is over).
+
+The state table stays after a teardown (deletion protection and `DeletionPolicy: Retain`), so a fresh `deploy-sync` fails
+with "already exists". Either bring the table back into the new stack with a CloudFormation resource import (keeps the
+data), or have an admin delete the table (turn off deletion protection first) once the state is confirmed unneeded.
 
 ### Deployer policy additions (`Sync*` statements)
-All scoped to `slh-migration-*` names: SQS queues, DynamoDB tables, IAM policies, ECR repositories, log groups
-`/slh-migration/*`, ECS services and task definitions. IAM roles are limited to `role/slh-migration-*-sync-*`, and
-`iam:PassRole` to those roles with `iam:PassedToService = ecs-tasks.amazonaws.com`. ECS actions that support it
+Scoped to `slh-migration-*` names: SQS queues, DynamoDB tables, ECR repositories, log groups `/slh-migration/*`, ECS services
+and task definitions. IAM managed policies are limited to `policy/slh-migration-*-sync-*` (this cannot match the boundary,
+named `slh-migration-sync-boundary`), IAM roles to `role/slh-migration-*-sync-*` (create, put/delete/attach/detach policy
+only with `iam:PermissionsBoundary` = the boundary ARN; an explicit Deny on changing or removing it), and `iam:PassRole` to
+those roles with `iam:PassedToService = ecs-tasks.amazonaws.com`. ECS actions that support it
 (`CreateService|UpdateService|DeleteService|DescribeServices|RunTask|DescribeTasks`) carry an `ecs:cluster` condition
 (any cluster in the account; tighten to the controller's cluster ARN if wanted). `RegisterTaskDefinition`,
-`DeregisterTaskDefinition` and `DescribeTaskDefinition` do not support resource-level permissions, so they use `*`.
-`kms:CreateGrant|DescribeKey` is allowed on `*` only via `dynamodb.us-east-1.amazonaws.com` (the table uses the AWS-managed key).
+`DeregisterTaskDefinition` and `DescribeTaskDefinition` do not support resource-level permissions, so they use `*`, as does
+`logs:DescribeLogGroups` (a list call, own statement `SyncLogGroupsDescribe`). `kms:CreateGrant|DescribeKey` is allowed on
+`*` only via `dynamodb.us-east-1.amazonaws.com` (the table uses the AWS-managed key).
 Pushing the controller image needs ECR push permissions and `ecr:GetAuthorizationToken`, which are not in these statements.

@@ -2,6 +2,7 @@
 
 No AWS calls: the template is parsed locally (CloudFormation short tags become plain dicts) and asserted on.
 """
+import fnmatch
 import json
 import re
 from pathlib import Path
@@ -403,11 +404,14 @@ _ACCT_REGION = f"{REGION}:{ACCOUNT}"
 _ALLOWED_RESOURCE = re.compile(
     rf"arn:aws:(sqs:{_ACCT_REGION}:slh-migration-\*"
     rf"|dynamodb:{_ACCT_REGION}:table/slh-migration-\*"
-    rf"|iam::{ACCOUNT}:(policy/slh-migration-\*|role/slh-migration-\*-sync-\*)"
+    rf"|iam::{ACCOUNT}:(policy/slh-migration-\*-sync-\*|role/slh-migration-\*-sync-\*)"
     rf"|ecr:{_ACCT_REGION}:repository/slh-migration-\*"
     rf"|logs:{_ACCT_REGION}:log-group:/slh-migration/\*"
     rf"|ecs:{_ACCT_REGION}:(service/\*/slh-migration-\*|task-definition/slh-migration-\*:\*))"
 )
+_LOG_GROUPS_ANY = f"arn:aws:logs:{_ACCT_REGION}:log-group:*"
+BOUNDARY_ARN = f"arn:aws:iam::{ACCOUNT}:policy/slh-migration-sync-boundary"
+BOUNDARY_JSON = AWS_DIR / "sync-boundary-policy.json"
 _ECS_TASK_ARN = f"arn:aws:ecs:{_ACCT_REGION}:task/*/*"
 _ECS_UNSCOPABLE = {"ecs:RegisterTaskDefinition", "ecs:DeregisterTaskDefinition", "ecs:DescribeTaskDefinition"}
 
@@ -418,14 +422,20 @@ def _sync_statements(deployer):
     return stmts
 
 
+def _allow_statements(deployer):
+    return [s for s in _sync_statements(deployer) if s["Effect"] == "Allow"]
+
+
 def test_deployer_additions_only_on_slh_migration_names(deployer):
-    for stmt in _sync_statements(deployer):
+    for stmt in _allow_statements(deployer):
         assert stmt["Effect"] == "Allow"
         assert all("*" not in a.split(":", 1)[1] for a in _actions(stmt)), stmt["Sid"]
         resources = stmt["Resource"] if isinstance(stmt["Resource"], list) else [stmt["Resource"]]
         for resource in resources:
             if resource == "*":
                 assert set(_actions(stmt)) <= _ECS_UNSCOPABLE or "kms:ViaService" in json.dumps(stmt["Condition"]), stmt["Sid"]
+            elif resource == _LOG_GROUPS_ANY:
+                assert stmt["Sid"] == "SyncLogGroupsDescribe" and _actions(stmt) == ["logs:DescribeLogGroups"]
             elif resource == _ECS_TASK_ARN:
                 assert "ecs:cluster" in json.dumps(stmt["Condition"]), stmt["Sid"]
             else:
@@ -433,7 +443,7 @@ def test_deployer_additions_only_on_slh_migration_names(deployer):
 
 
 def test_deployer_covers_the_brief_actions(deployer):
-    granted = {a for s in _sync_statements(deployer) for a in _actions(s)}
+    granted = {a for s in _allow_statements(deployer) for a in _actions(s)}
     brief = {
         "sqs:CreateQueue", "sqs:DeleteQueue", "sqs:SetQueueAttributes", "sqs:GetQueueAttributes", "sqs:TagQueue",
         "dynamodb:CreateTable", "dynamodb:DeleteTable", "dynamodb:DescribeTable", "dynamodb:UpdateTable",
@@ -449,14 +459,14 @@ def test_deployer_covers_the_brief_actions(deployer):
 
 
 def test_deployer_pass_role_only_to_ecs_tasks(deployer):
-    (stmt,) = [s for s in _sync_statements(deployer) if "iam:PassRole" in _actions(s)]
+    (stmt,) = [s for s in _allow_statements(deployer) if "iam:PassRole" in _actions(s)]
     assert _actions(stmt) == ["iam:PassRole"]
     assert stmt["Resource"] == f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
     assert stmt["Condition"] == {"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}}
 
 
 def test_deployer_ecs_unscoped_actions_are_only_task_definitions(deployer):
-    star = [s for s in _sync_statements(deployer) if s["Resource"] == "*" and any(a.startswith("ecs:") for a in _actions(s))]
+    star = [s for s in _allow_statements(deployer) if s["Resource"] == "*" and any(a.startswith("ecs:") for a in _actions(s))]
     assert {a for s in star for a in _actions(s)} == _ECS_UNSCOPABLE
 
 
@@ -464,3 +474,109 @@ def test_deployer_policy_is_valid_and_existing_statements_are_untouched(deployer
     sids = [s["Sid"] for s in deployer["Statement"]]
     assert len(sids) == len(set(sids))
     assert {"CloudFormationMigrationStacksOnly", "SharedBucketObjects", "Leftovers"} <= set(sids)
+
+
+def test_deployer_describe_log_groups_is_its_own_account_level_statement(deployer):
+    by_sid = {s["Sid"]: s for s in _sync_statements(deployer)}
+    assert by_sid["SyncLogGroupsDescribe"]["Resource"] == _LOG_GROUPS_ANY
+    assert _actions(by_sid["SyncLogGroupsDescribe"]) == ["logs:DescribeLogGroups"]
+    assert "logs:DescribeLogGroups" not in _actions(by_sid["SyncLogGroups"])
+
+
+def test_deployer_has_read_only_handler_permissions(deployer):
+    granted = {a: s["Resource"] for s in _allow_statements(deployer) for a in _actions(s)}
+    for action in ("dynamodb:DescribeContributorInsights", "dynamodb:DescribeKinesisStreamingDestination",
+                   "dynamodb:GetResourcePolicy"):
+        assert granted[action] == f"arn:aws:dynamodb:{_ACCT_REGION}:table/slh-migration-*"
+    assert granted["ecr:GetRepositoryPolicy"] == f"arn:aws:ecr:{_ACCT_REGION}:repository/slh-migration-*"
+    for action in ("iam:GetPolicyVersion", "iam:ListEntitiesForPolicy"):
+        assert granted[action] == f"arn:aws:iam::{ACCOUNT}:policy/slh-migration-*-sync-*"
+    assert granted["iam:ListInstanceProfilesForRole"] == f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
+
+
+# ---------------------------------------------------------------- permissions boundary (privilege escalation guard)
+_BOUNDED_ROLE_ACTIONS = {
+    "iam:CreateRole", "iam:PutRolePolicy", "iam:DeleteRolePolicy", "iam:AttachRolePolicy", "iam:DetachRolePolicy",
+}
+
+
+def test_deployer_cannot_create_unbounded_roles(deployer):
+    bounded = {"StringEquals": {"iam:PermissionsBoundary": BOUNDARY_ARN}}
+    role_arn = f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
+    seen = set()
+    for stmt in _allow_statements(deployer):
+        actions = set(_actions(stmt))
+        if actions & _BOUNDED_ROLE_ACTIONS:
+            assert actions <= _BOUNDED_ROLE_ACTIONS, stmt["Sid"]
+            assert stmt["Resource"] == role_arn and stmt["Condition"] == bounded, stmt["Sid"]
+            seen |= actions
+    assert {"iam:CreateRole", "iam:PutRolePolicy"} <= seen
+    granted = {a for s in _allow_statements(deployer) for a in _actions(s)}
+    assert "iam:UpdateAssumeRolePolicy" not in granted
+    assert not granted & {"iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary", "iam:CreateUser"}
+    (deny,) = [s for s in _sync_statements(deployer) if s["Effect"] == "Deny"]
+    assert set(_actions(deny)) == {"iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary"}
+    assert deny["Resource"] == role_arn
+
+
+def test_deployer_cannot_touch_the_boundary_policy(deployer):
+    for stmt in _allow_statements(deployer):
+        if not any(fnmatch.fnmatchcase(a, "iam:*Policy*") for a in _actions(stmt)):
+            continue
+        resources = stmt["Resource"] if isinstance(stmt["Resource"], list) else [stmt["Resource"]]
+        assert not any(fnmatch.fnmatchcase(BOUNDARY_ARN, r) for r in resources), stmt["Sid"]
+
+
+def test_roles_have_permissions_boundary(resources, template):
+    assert template["Parameters"]["PermissionsBoundaryArn"]["Default"] == BOUNDARY_ARN
+    for name in ("TaskRole", "ExecutionRole"):
+        role = _one(resources, "AWS::IAM::Role", name)
+        assert role["Properties"]["PermissionsBoundary"] == {"Ref": "PermissionsBoundaryArn"}
+
+
+def test_boundary_policy_is_valid_and_not_wildcard():
+    doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
+    for stmt in doc["Statement"]:
+        assert stmt["Effect"] == "Allow"
+        for action in _actions(stmt):
+            assert "*" not in action and not action.startswith("iam:"), action
+
+
+def test_boundary_covers_every_task_and_execution_role_action(resources):
+    doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
+    allowed = {a for s in doc["Statement"] for a in _actions(s)}
+    used = {a for d in (_task_role_policy(resources), _execution_role_policy(resources))
+            for s in _statements(d) for a in _actions(s)}
+    assert used <= allowed, used - allowed
+
+
+# ---------------------------------------------------------------- service rollout and tag propagation
+def test_service_never_runs_two_controllers(resources):
+    config = _one(resources, "AWS::ECS::Service")["Properties"]["DeploymentConfiguration"]
+    assert config["MaximumPercent"] == 100 and config["MinimumHealthyPercent"] == 0
+    assert config["DeploymentCircuitBreaker"] == {"Enable": True, "Rollback": True}
+
+
+def test_service_propagates_tags_to_tasks(resources):
+    service = _one(resources, "AWS::ECS::Service")["Properties"]
+    assert service["PropagateTags"] == "SERVICE"
+    assert service["EnableECSManagedTags"] is True
+
+
+# ---------------------------------------------------------------- deploy.ps1 / README guards
+def test_teardown_sync_refuses_while_agent_policy_attached():
+    text = (AWS_DIR / "deploy.ps1").read_text(encoding="utf-8")
+    body = text[text.index("'teardown-sync' {"):text.index("  'teardown' {")]
+    assert "list-entities-for-policy" in body and "AgentPolicyArn" in body
+    assert body.index("list-entities-for-policy") < body.index("Read-Host")
+
+
+def test_queue_depth_only_treats_missing_queue_as_not_found():
+    text = (AWS_DIR / "deploy.ps1").read_text(encoding="utf-8")
+    body = text[text.index("function Get-QueueDepth"):text.index("function Get-SyncQueueNames")]
+    assert "NonExistentQueue" in body and "throw" in body
+
+
+def test_readme_lines_within_130_characters():
+    for number, line in enumerate((AWS_DIR / "README.md").read_text(encoding="utf-8").splitlines(), 1):
+        assert len(line) <= 130, f"README.md:{number} is {len(line)} characters"

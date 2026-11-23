@@ -167,13 +167,18 @@ function Get-SharedBucket { (Get-StackOutputs $SharedStack).BucketName }
 
 # Read-only: approximate message counts of one sync queue, or a note if the queue does not exist.
 function Get-QueueDepth([string]$queueName) {
-  try {
-    $url = (Invoke-Aws sqs get-queue-url --queue-name $queueName).QueueUrl
-    $a = (Invoke-Aws sqs get-queue-attributes --queue-url $url --attribute-names ApproximateNumberOfMessages `
-            ApproximateNumberOfMessagesNotVisible).Attributes
-    return "{0,-45} waiting={1} in-flight={2}" -f $queueName, $a.ApproximateNumberOfMessages,
-           $a.ApproximateNumberOfMessagesNotVisible
-  } catch { return "{0,-45} (not found)" -f $queueName }
+  $ErrorActionPreference = 'Continue'      # function scope: read the CLI's stderr instead of stopping on it
+  $text = (& aws sqs get-queue-url --queue-name $queueName @common --output json 2>&1 | Out-String)
+  if ($LASTEXITCODE -ne 0) {
+    # Only "queue does not exist" is a normal answer; AccessDenied, throttling etc. must stop the caller.
+    if ($text -match 'NonExistentQueue|does not exist') { return "{0,-45} (not found)" -f $queueName }
+    throw "get-queue-url $queueName failed: $text"
+  }
+  $url = ($text | ConvertFrom-Json).QueueUrl
+  $a = (Invoke-Aws sqs get-queue-attributes --queue-url $url --attribute-names ApproximateNumberOfMessages `
+          ApproximateNumberOfMessagesNotVisible).Attributes
+  return "{0,-45} waiting={1} in-flight={2}" -f $queueName, $a.ApproximateNumberOfMessages,
+         $a.ApproximateNumberOfMessagesNotVisible
 }
 
 function Get-SyncQueueNames {
@@ -341,6 +346,13 @@ switch ($Action) {
 
   'teardown-sync' {
     $o = Get-StackOutputs $SyncStack
+    # An attached agent policy makes the stack delete fail at iam:DeletePolicy AFTER the queues and images are gone.
+    $e = Invoke-Aws iam list-entities-for-policy --policy-arn $o.AgentPolicyArn
+    $attached = @($e.PolicyUsers.UserName) + @($e.PolicyGroups.GroupName) + @($e.PolicyRoles.RoleName) | Where-Object { $_ }
+    if ($attached) {
+      throw "Nothing deleted: $($o.AgentPolicyArn) is still attached to $($attached -join ', '). " +
+            'An AWS admin must detach the policy from the agent IAM user first.'
+    }
     Write-Warning "Deletes $SyncStack : the queues below (unprocessed messages are LOST), the ECR repository and ALL its images,"
     Write-Warning 'the ECS service and task definition, the roles, the agent policy and the log group.'
     Get-SyncQueueNames | ForEach-Object { Get-QueueDepth $_ }
