@@ -176,3 +176,21 @@ Pushing the controller image needs ECR push permissions and `ecr:GetAuthorizatio
 The older EC2 statements of the deployer policy (`IamRoleAndProfileByNamePattern` with `iam:PassRole` to EC2,
 `ec2:RunInstances`, `ssm:SendCommand`) were not changed by this work and remain a path by which the deployer identity could
 obtain broader rights. Giving them the same boundary treatment is a follow-up for the account admin.
+
+### Operating the controller (commands never run - check them before the first use)
+The deployer profile may read the controller's logs, push its image and run one-off controller commands
+(`deployer-policy.json`: `SyncLogRead`, `SyncEcrLogin`, `SyncEcrPushImage`, `SyncEcsRunTaskInClusters`).
+
+```
+# controller sub-commands (status, start-run, etl-done, sync-now, approve-load, ...) run as one-off tasks of the
+# service's task definition with a command override; prints the task ARN and the log command
+.\deploy.ps1 -Action sync-run -Client oregano -Command "status"
+.\deploy.ps1 -Action sync-run -Client oregano -Command 'approve-load L001 --by "Ops Reviewer"'
+# read the service's log (and a one-off task's: --log-stream-names controller/controller/<task id>)
+aws logs tail /slh-migration/oregano-sync/controller --since 1h --follow --profile slh-migration-deployer
+# build and push the controller image (repository: output EcrRepositoryUri of -Action sync-status)
+aws ecr get-login-password --profile slh-migration-deployer |
+  docker login --username AWS --password-stdin <account>.dkr.ecr.us-east-1.amazonaws.com
+docker build -f oregon_sync/controller/Dockerfile -t <EcrRepositoryUri>:<tag> .
+docker push <EcrRepositoryUri>:<tag>
+```

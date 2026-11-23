@@ -439,6 +439,40 @@
       "Resource": "arn:aws:logs:us-east-1:366218099789:log-group:/slh-migration/*"
     },
     {
+      "Sid": "SyncLogRead",
+      "Effect": "Allow",
+      "Action": [
+        "logs:GetLogEvents",
+        "logs:FilterLogEvents",
+        "logs:DescribeLogStreams"
+      ],
+      "Resource": [
+        "arn:aws:logs:us-east-1:366218099789:log-group:/slh-migration/*",
+        "arn:aws:logs:us-east-1:366218099789:log-group:/slh-migration/*:log-stream:*"
+      ]
+    },
+    {
+      "Sid": "SyncEcrLogin",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*"
+    },
+    {
+      "Sid": "SyncEcrPushImage",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:InitiateLayerUpload",
+        "ecr:UploadLayerPart",
+        "ecr:CompleteLayerUpload",
+        "ecr:PutImage",
+        "ecr:BatchGetImage",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:DescribeImages"
+      ],
+      "Resource": "arn:aws:ecr:us-east-1:366218099789:repository/slh-migration-*"
+    },
+    {
       "Sid": "SyncLogGroupsDescribe",
       "Effect": "Allow",
       "Action": "logs:DescribeLogGroups",

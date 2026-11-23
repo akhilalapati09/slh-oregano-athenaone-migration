@@ -24,6 +24,8 @@
   .\deploy.ps1 -Action deploy-sync   -Client oregano -Owner "<team>" -ExpiresOn 2027-01-31 `
                                      -ClusterArn <ecs cluster arn> -SubnetIds subnet-a,subnet-b -SecurityGroupId sg-x
   .\deploy.ps1 -Action sync-status   -Client oregano
+  .\deploy.ps1 -Action sync-run      -Client oregano -Command "status"                  # a controller sub-command as a
+  .\deploy.ps1 -Action sync-run      -Client oregano -Command 'approve-load L001 --by "Ops Reviewer"'   # one-off task
   .\deploy.ps1 -Action teardown-sync -Client oregano                                    # confirms first
 
 .NOTES
@@ -34,7 +36,8 @@
 param(
   [Parameter(Mandatory)]
   [ValidateSet('create-bucket', 'upload', 'list-files', 'deploy', 'status', 'restore', 'shell', 'tunnel', 'password',
-               'tune-down', 'stop', 'start', 'leftovers', 'teardown', 'deploy-sync', 'sync-status', 'teardown-sync')]
+               'tune-down', 'stop', 'start', 'leftovers', 'teardown', 'deploy-sync', 'sync-status', 'sync-run',
+               'teardown-sync')]
   [string]$Action,
   [ValidatePattern('^[a-z0-9]{2,10}$')] [string]$Client,
   [string]$ClientName,
@@ -58,6 +61,7 @@ param(
   [ValidatePattern('^(subnet-[0-9a-f]{8,17})?$')] [string[]]$SubnetIds,                                  # deploy-sync
   [ValidatePattern('^(sg-[0-9a-f]{8,17})?$')] [string]$SecurityGroupId,                                  # deploy-sync
   [ValidatePattern('^(i-[0-9a-f]{8,17})?$')] [string]$BoxInstanceId,          # deploy-sync; default: migration box stack
+  [ValidatePattern('^[A-Za-z0-9 ._@"=-]*$')] [string]$Command,                 # sync-run: controller sub-command and args
   [ValidatePattern('^(arn:aws:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+)?$')] [string]$BoxSaSecretArn,  # deploy-sync
   [ValidatePattern('^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$')] [string]$ImageTag,                         # deploy-sync
   [ValidateRange(1024, 65535)] [int]$LocalPort = 14333   # tunnel: localhost port for IntelliJ / DBeaver / SSMS
@@ -186,7 +190,7 @@ function Get-SyncQueueNames {
 }
 
 $clientActions = 'upload', 'list-files', 'deploy', 'status', 'restore', 'shell', 'password', 'tune-down', 'stop', 'start',
-                 'teardown', 'deploy-sync', 'sync-status', 'teardown-sync'
+                 'teardown', 'deploy-sync', 'sync-status', 'sync-run', 'teardown-sync'
 if ($Action -in $clientActions -and -not $Client) { throw "-Client <code> is required for -Action $Action" }
 $Stack = "slh-migration-$Client-$SourceSystem-to-$TargetSystem"
 $Project = "slh-$Client-$SourceSystem-to-$TargetSystem-migration"
@@ -342,6 +346,35 @@ switch ($Action) {
     $svc = (Invoke-Aws ecs describe-services --cluster $cluster --services $o.ServiceName).services[0]
     "service {0}: desired={1} running={2} pending={3}" -f $svc.serviceName, $svc.desiredCount, $svc.runningCount,
       $svc.pendingCount
+  }
+
+  'sync-run' {
+    # A controller sub-command (status, etl-done, approve-load, ...) as a one-off task of the service's task definition,
+    # in the service's network configuration, with a command override. Prints the task ARN and how to read its log.
+    if (-not $Command) { throw '-Command "<sub-command and arguments>" is required, e.g. -Command "status"' }
+    $tokens = @([regex]::Matches($Command, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
+    $o = Get-StackOutputs $SyncStack
+    $cluster = ((Invoke-Aws cloudformation describe-stacks --stack-name $SyncStack).Stacks[0].Parameters |
+                Where-Object ParameterKey -eq 'ClusterArn').ParameterValue
+    $svc = (Invoke-Aws ecs describe-services --cluster $cluster --services $o.ServiceName).services[0]
+    $work = Join-Path ([IO.Path]::GetTempPath()) "sync-run-$([guid]::NewGuid())"
+    New-Item -ItemType Directory -Path $work | Out-Null
+    try {
+      $net = Join-Path $work 'network.json'
+      $over = Join-Path $work 'overrides.json'
+      $svc.networkConfiguration | ConvertTo-Json -Depth 5 | Set-Content -Encoding ascii $net
+      @{ containerOverrides = @(@{ name = 'controller'; command = $tokens }) } | ConvertTo-Json -Depth 5 |
+        Set-Content -Encoding ascii $over
+      $task = (Invoke-Aws ecs run-task --cluster $cluster --task-definition $svc.taskDefinition --launch-type FARGATE `
+               --network-configuration "file://$net" --overrides "file://$over").tasks[0]
+    } finally {
+      Remove-Item -Recurse -Force $work
+    }
+    $taskId = ($task.taskArn -split '/')[-1]
+    "task $($task.taskArn)"
+    "log (the sub-command's output; counts and codes only):"
+    "  aws logs tail $($o.LogGroupName) --log-stream-names controller/controller/$taskId --follow " +
+      "--profile $AwsProfile --region $Region"
   }
 
   'teardown-sync' {

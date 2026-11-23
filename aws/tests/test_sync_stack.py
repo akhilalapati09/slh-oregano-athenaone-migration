@@ -412,7 +412,7 @@ _ALLOWED_RESOURCE = re.compile(
     rf"|dynamodb:{_ACCT_REGION}:table/slh-migration-\*"
     rf"|iam::{ACCOUNT}:(policy/slh-migration-\*-sync-\*|role/slh-migration-\*-sync-\*)"
     rf"|ecr:{_ACCT_REGION}:repository/slh-migration-\*"
-    rf"|logs:{_ACCT_REGION}:log-group:/slh-migration/\*"
+    rf"|logs:{_ACCT_REGION}:log-group:/slh-migration/\*(:log-stream:\*)?"
     rf"|ecs:{_ACCT_REGION}:(service/\*/slh-migration-\*|task-definition/slh-migration-\*:\*))"
 )
 _LOG_GROUPS_ANY = f"arn:aws:logs:{_ACCT_REGION}:log-group:*"
@@ -440,7 +440,8 @@ def test_deployer_additions_only_on_slh_migration_names(deployer):
         resources = stmt["Resource"] if isinstance(stmt["Resource"], list) else [stmt["Resource"]]
         for resource in resources:
             if resource == "*":
-                assert set(_actions(stmt)) <= _ECS_UNSCOPABLE or "kms:ViaService" in json.dumps(stmt["Condition"]), stmt["Sid"]
+                assert (set(_actions(stmt)) <= _ECS_UNSCOPABLE | {"ecr:GetAuthorizationToken"}
+                        or "kms:ViaService" in json.dumps(stmt["Condition"])), stmt["Sid"]
             elif resource == _LOG_GROUPS_ANY:
                 assert stmt["Sid"] == "SyncLogGroupsDescribe" and _actions(stmt) == ["logs:DescribeLogGroups"]
             elif resource == _ECS_TASK_ARN:
@@ -742,3 +743,55 @@ def test_queue_depth_only_treats_missing_queue_as_not_found():
 def test_readme_lines_within_130_characters():
     for number, line in enumerate((AWS_DIR / "README.md").read_text(encoding="utf-8").splitlines(), 1):
         assert len(line) <= 130, f"README.md:{number} is {len(line)} characters"
+
+
+
+# ---------------------------------------------------------------- follow-up F3: operating the controller
+_SYNC_LOG_GROUP = f"arn:aws:logs:{_ACCT_REGION}:log-group:/slh-migration/oregano-sync/controller"
+_SYNC_REPOSITORY = f"arn:aws:ecr:{_ACCT_REGION}:repository/slh-migration-oregano-sync-controller"
+
+
+def _deployer_allows(deployer, action, resource):
+    return any(stmt["Effect"] == "Allow" and action in _actions(stmt)
+               and any(fnmatch.fnmatchcase(resource, r) for r in _list(stmt["Resource"])) for stmt in deployer["Statement"])
+
+
+def test_deployer_can_read_the_controller_logs(deployer):
+    stream = _SYNC_LOG_GROUP + ":log-stream:controller/controller/0123456789abcdef"
+    for action in ("logs:GetLogEvents", "logs:FilterLogEvents", "logs:DescribeLogStreams"):
+        assert _deployer_allows(deployer, action, _SYNC_LOG_GROUP) or _deployer_allows(deployer, action, stream), action
+    assert _deployer_allows(deployer, "logs:GetLogEvents", stream)
+    assert not _deployer_allows(deployer, "logs:GetLogEvents", f"arn:aws:logs:{_ACCT_REGION}:log-group:/other/app")
+
+
+def test_deployer_can_push_the_controller_image(deployer):
+    assert _deployer_allows(deployer, "ecr:GetAuthorizationToken", "*")
+    for action in ("ecr:BatchCheckLayerAvailability", "ecr:InitiateLayerUpload", "ecr:UploadLayerPart",
+                   "ecr:CompleteLayerUpload", "ecr:PutImage", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer",
+                   "ecr:DescribeImages"):
+        assert _deployer_allows(deployer, action, _SYNC_REPOSITORY), action
+        assert not _deployer_allows(deployer, action, f"arn:aws:ecr:{_ACCT_REGION}:repository/other"), action
+
+
+def test_deployer_can_run_one_off_controller_commands(deployer):
+    assert _deployer_allows(deployer, "ecs:RunTask",
+                            f"arn:aws:ecs:{_ACCT_REGION}:task-definition/slh-migration-oregano-sync-controller:7")
+    assert _deployer_allows(deployer, "iam:PassRole", f"arn:aws:iam::{ACCOUNT}:role/slh-migration-oregano-sync-task-role")
+    assert _deployer_allows(deployer, "ecs:DescribeServices",
+                            f"arn:aws:ecs:{_ACCT_REGION}:service/cluster-a/slh-migration-oregano-sync-controller")
+
+
+def test_deploy_ps1_runs_a_controller_sub_command_as_a_one_off_task():
+    text = (AWS_DIR / "deploy.ps1").read_text(encoding="utf-8")
+    assert "'sync-run'" in text.split("[ValidateSet(", 1)[1].split(")]", 1)[0]
+    body = text[text.index("  'sync-run' {"):text.index("  'teardown-sync' {")]
+    for needed in ("ecs run-task", "--overrides", "containerOverrides", "--network-configuration", "describe-services",
+                   "logs tail"):
+        assert needed in body, needed
+
+
+def test_readme_documents_logs_image_push_and_one_off_commands_as_never_run():
+    text = (AWS_DIR / "README.md").read_text(encoding="utf-8")
+    section = text[text.index("### Operating the controller"):]
+    for needed in ("aws logs tail", "ecr get-login-password", "docker push", "-Action sync-run", "never run"):
+        assert needed in section, needed
