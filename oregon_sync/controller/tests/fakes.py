@@ -84,6 +84,12 @@ class FakeObjects:
         self.copies.append((source_key, dest_key))
         self.data[dest_key] = self.data[source_key]
 
+    def download(self, key: str, path) -> None:
+        path.write_bytes(self.data[key])
+
+    def upload(self, path, key: str) -> None:
+        self.data[key] = path.read_bytes()
+
     def head_object(self, Bucket: str, Key: str, ChecksumMode: str) -> dict:  # the S3 call verify_artifact makes
         assert Bucket == BUCKET
         if Key not in self.data:
@@ -106,6 +112,7 @@ class FakeState:
         self.stale_on: set[str] = set()
         self.crash_on: set[str] = set()
         self.batch_puts = 0
+        self.load_counter = 0
 
     def _guard(self, op: str, key: tuple[str, str], stored: int | None, version: int, expected: int | None) -> None:
         if op in self.crash_on:
@@ -158,6 +165,10 @@ class FakeState:
         old = self.loads.get(load.load_id)
         self._guard("put_load", ("LOAD#" + load.load_id, "META"), old and old.version, load.version, expected_version)
         self.loads[load.load_id] = load
+
+    def next_load_id(self):
+        self.load_counter += 1
+        return f"L{self.load_counter:03d}"
 
     def get_active_run_id(self):
         return self.active

@@ -17,6 +17,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
+from oregon_sync.controller import loads
 from oregon_sync.controller.box import BoxError, LoadCount
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Run, bump
 
@@ -82,6 +83,41 @@ class LoadingStage:
         return run if len(pending) > 1 else replace(run, status="building")
 
 
+class BuildingStage:
+    """Waits (logged once per run) until the operator's etl-done stored run.etl_run; then returns the run with a load id
+    from the state store's counter (stored by the controller BEFORE any file is written, so a re-run reuses it); then
+    builds the load and returns the run awaiting_approval. A LoadError (e.g. EXPORT_FILE_MISSING) is logged once and the
+    build is not retried for that ETL run: the operator fixes it and runs etl-done again (a newer ETL run)."""
+
+    def __init__(self, ctx: StageContext):
+        self._ctx = ctx
+        self._waiting: str | None = None                    # run id already logged as waiting for etl-done
+        self._refused: tuple[str, str, int] | None = None   # (run id, load id, ETL run) whose build was refused
+
+    def __call__(self, run: Run) -> Run:
+        ctx = self._ctx
+        if run.etl_run is None:
+            if self._waiting != run.run_id:
+                ctx.log.info("stage_waiting run=%s for=etl-done", run.run_id)
+                self._waiting = run.run_id
+            return run
+        if run.load_id is None:
+            load_id = ctx.state.next_load_id()
+            ctx.log.info("load_id_assigned run=%s load=%s", run.run_id, load_id)
+            return replace(run, load_id=load_id)
+        attempt = (run.run_id, run.load_id, run.etl_run)
+        if self._refused == attempt:
+            return run
+        try:
+            loads.build_full_load(ctx, run)
+        except loads.LoadError as exc:
+            ctx.log.error("load_refused run=%s load=%s etl_run=%d code=%s file=%s", run.run_id, run.load_id, run.etl_run,
+                          exc.code, exc.file)
+            self._refused = attempt
+            return run
+        return replace(run, status="awaiting_approval")
+
+
 def registry(ctx: StageContext) -> dict[str, Callable[[Run], Run]]:
     """The stages main.py registers with the controller."""
-    return {"loading": LoadingStage(ctx)}
+    return {"loading": LoadingStage(ctx), "building": BuildingStage(ctx)}

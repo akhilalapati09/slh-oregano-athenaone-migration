@@ -662,7 +662,8 @@ def _boundary_allows(action, resource=None):
 
 
 def test_task_role_and_boundary_allow_every_box_call(resources):
-    used = {f"ssm:{_camel(m)}" for m in _client_calls(BOX_PY, "_ssm")} | {f"ec2:{_camel(m)}" for m in _client_calls(BOX_PY, "_ec2")}
+    used = ({f"ssm:{_camel(m)}" for m in _client_calls(BOX_PY, "_ssm")}
+            | {f"ec2:{_camel(m)}" for m in _client_calls(BOX_PY, "_ec2")})
     assert used == {"ssm:SendCommand", "ssm:GetCommandInvocation", "ssm:DescribeInstanceInformation",
                     "ec2:DescribeInstances", "ec2:StartInstances"}   # the scan works
     by_action = _by_action(_task_role_policy(resources))

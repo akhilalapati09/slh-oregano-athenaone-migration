@@ -11,6 +11,7 @@ import pytest
 from oregon_sync.controller import stages
 from oregon_sync.controller.box import BoxError
 from oregon_sync.controller.items import Batch, Run
+from oregon_sync.controller.tests import test_loads
 from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, FakeBox
 
 RUN_ID = "R20261123120000"
@@ -104,3 +105,70 @@ def test_loading_through_the_controller_reaches_building(env, ctx, box):
     ctl.tick()
     ctl.tick()
     assert env.state.runs[RUN_ID].status == "building" and len(box.loads) == 2
+
+
+# ---- stage building -----------------------------------------------------------------------------------------------------------
+
+def building_run(env, etl_run=None, load_id=None) -> Run:
+    run = Run(RUN_ID, "migration", "building", load_id, "2026-11-23T12:00:00Z", 9, pending_marks={"pm": RUN_ID},
+              etl_run=etl_run)
+    env.state.runs[RUN_ID] = run
+    env.state.active = RUN_ID
+    return run
+
+
+def test_building_waits_for_etl_done_and_logs_it_once(env, ctx, caplog):
+    run = building_run(env)
+    stage = stages.BuildingStage(ctx)
+    with caplog.at_level("INFO", logger="test.stages"):
+        assert stage(run) == run and stage(run) == run and stage(run) == run
+    assert caplog.text.count("stage_waiting run=R20261123120000 for=etl-done") == 1
+    assert env.state.load_counter == 0 and env.objects.data == {}
+
+
+def test_building_takes_the_load_id_once_before_any_file_is_written(env, ctx):
+    test_loads.put_export(env)
+    test_loads.put_batches(env)
+    run = building_run(env, etl_run=7)
+    stage = stages.BuildingStage(ctx)
+    with_id = stage(run)
+    assert with_id == dataclasses.replace(run, load_id="L001") and env.state.load_counter == 1
+    assert env.objects.keys(f"{CLIENT}/athena-loads/") == []                # the controller stores the id first
+    built = stage(with_id)
+    assert built == dataclasses.replace(with_id, status="awaiting_approval") and env.state.load_counter == 1
+    assert env.state.loads["L001"].status == "awaiting_approval"
+
+
+def test_building_refuses_a_missing_export_and_waits_for_a_newer_etl_run(env, ctx, caplog):
+    test_loads.put_export(env, skip=("clientrecordnumber",))
+    test_loads.put_batches(env)
+    run = building_run(env, etl_run=7, load_id="L001")
+    stage = stages.BuildingStage(ctx)
+    downloads = []
+    real = env.objects.download
+    env.objects.download = lambda key, path: (downloads.append(key), real(key, path))
+    with caplog.at_level("INFO", logger="test.stages"):
+        assert stage(run) == run and stage(run) == run                      # refused once, not retried every tick
+    assert caplog.text.count("load_refused run=R20261123120000 load=L001 etl_run=7 code=EXPORT_FILE_MISSING "
+                             "file=clientrecordnumber.csv") == 1
+    assert env.state.loads == {} and downloads == []
+    test_loads.put_export(env)                                               # the operator re-exports as ETL run 8
+    for key in [k for k in env.objects.data if k.startswith(f"{CLIENT}/extracts/run_7/")]:
+        env.objects.data[key.replace("run_7", "run_8")] = env.objects.data[key]
+    assert stage(dataclasses.replace(run, etl_run=8)).status == "awaiting_approval"
+
+
+def test_building_through_the_controller_commits_marks_only_with_the_built_load(env, ctx):
+    test_loads.put_export(env)
+    test_loads.put_batches(env)
+    building_run(env)
+    ctl = env.controller(stages.registry(ctx))
+    ctl.tick()
+    assert env.state.runs[RUN_ID].status == "building" and env.state.marks == {}
+    env.state.runs[RUN_ID] = dataclasses.replace(env.state.runs[RUN_ID], etl_run=7)
+    ctl.tick()                                                               # the load id is stored
+    assert env.state.runs[RUN_ID].load_id == "L001" and "pm" not in env.state.marks and env.state.loads == {}
+    ctl.tick()                                                               # built
+    run = env.state.runs[RUN_ID]
+    assert run.status == "awaiting_approval" and env.state.loads["L001"].status == "awaiting_approval"
+    assert env.state.marks == {"pm": RUN_ID, "migration_done": RUN_ID}
