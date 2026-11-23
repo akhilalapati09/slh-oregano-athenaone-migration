@@ -279,10 +279,16 @@ class _Population:
     def scan(self, name: str, path: Path) -> None:
         crn = name == "clientrecordnumber"
         rows = csv_rows(path, name)
+        try:
+            self._scan(name, crn, rows)
+        finally:
+            rows.close()   # the file is closed before the load folder is removed, also on a refusal
+
+    def _scan(self, name: str, crn: bool, rows: Iterator[list[str]]) -> None:
         header = next(rows)
         category_column = CRN_CATEGORY if crn else DEMOGRAPHICS_CATEGORY
-        if PATIENT_KEYS[name] not in header or (crn and category_column not in header):
-            raise LoadError("KEY_COLUMN_MISSING", name)
+        if PATIENT_KEYS[name] not in header or (name != "patientinsurance" and category_column not in header):
+            raise LoadError("KEY_COLUMN_MISSING", name)   # demographicsmatch's category drives the clientrecordnumber check
         key = header.index(PATIENT_KEYS[name])
         category = header.index(category_column) if category_column in header else None
         counts = {"in_run": 0, "not_in_run": 0} | ({"other_category": 0} if crn else {})
@@ -369,7 +375,7 @@ def _balanced(recon: dict) -> bool:
     staging = all(t["landed"] == t["loaded"] for t in recon["staging"].values())
     people = recon["population"]
     population = (all(f["not_in_run"] == 0 for f in people["files"].values())
-                  and people["exported"] + people["excluded"] == people["patients"])
+                  and people["exported"] + people["excluded"] == people["patients"] and people["exported"] > 0)
     return files and clinical and documents and staging and population
 
 

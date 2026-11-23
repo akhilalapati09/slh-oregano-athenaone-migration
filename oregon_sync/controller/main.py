@@ -292,7 +292,7 @@ def _dispatch(args: argparse.Namespace, environ: Mapping[str, str], wire: Callab
     try:
         return COMMANDS[args.command](app, args)
     except ControllerError as exc:
-        print(f"{args.command} refused: {exc.code}", file=sys.stderr)
+        print(f"{args.command} refused: {exc.code}" + (f" {exc.detail}" if exc.detail else ""), file=sys.stderr)
         return 2
     except Exception as exc:  # noqa: BLE001 - logged by class name only (messages can quote data)
         log.error("command_failed command=%s code=%s", args.command, type(exc).__name__)

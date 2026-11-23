@@ -160,6 +160,12 @@ def test_etl_done_cli(fakes, capsys):
     assert capsys.readouterr().err.strip() == "etl-done refused: BAD_ETL_RUN"
 
 
+def test_a_refusal_with_a_detail_prints_it(fakes, capsys):
+    fakes.state.loads["L005"] = Load("L005", "awaiting_approval", {"gone.csv": 1}, None, None, 0, balanced=True)
+    assert cli(fakes, "approve-load", "L005", "--by", "Ops Reviewer") == 2
+    assert capsys.readouterr().err.strip() == "approve-load refused: LOAD_FILE_MISSING gone.csv"
+
+
 def test_reject_load_cli(fakes, capsys):
     fakes.state.runs["R20261123120000"] = Run("R20261123120000", "migration", "awaiting_approval", "L004",
                                               "2026-11-23T12:00:00Z", 3)

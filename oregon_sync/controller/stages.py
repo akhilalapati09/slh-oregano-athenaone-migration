@@ -35,6 +35,7 @@ BUILD_RETRY_S = (60, 300, 900)  # wait after the 1st / 2nd / every later transie
 TRANSIENT_CODES = frozenset({
     "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "ExpiredToken", "ExpiredTokenException",
     "RequestExpired", "Throttling", "ThrottlingException", "RequestThrottled", "RequestLimitExceeded",
+    "ProvisionedThroughputExceededException", "TransactionConflictException",   # DynamoDB throttles inside a build
 })
 CONNECTION_ERRORS = (ConnectionError, TimeoutError, bexc.ConnectionError, bexc.HTTPClientError)
 LOAD_FAULTS = (BoxError, bexc.ClientError, bexc.BotoCoreError, ConnectionError, TimeoutError)
@@ -94,6 +95,8 @@ class LoadingStage:
         if not pending:
             return replace(run, status="building")
         batch = pending[0]
+        if batch.load_attempts >= MAX_LOAD_ATTEMPTS:   # killed after the last failed attempt, before the run write
+            return replace(run, status="failed", failed_in="loading")
         if batch.load_failed_at is not None and ctx.now() < batch.load_failed_at + LOAD_BACKOFF_S[batch.load_attempts - 1]:
             return run
         try:
@@ -121,15 +124,15 @@ class BuildingStage:
     """Waits (logged once per run) until the operator's etl-done stored run.etl_run; then returns the run with a load id
     from the state store's counter (stored by the controller BEFORE any file is written, so a re-run reuses it); then
     builds the load and returns the run awaiting_approval. A transient AWS / network error is retried on a later tick after
-    BUILD_RETRY_S; a LoadError (e.g. EXPORT_FILE_MISSING) or a permanent AWS / local I/O error refuses the build, logged
-    once, not retried for that stored run: the operator fixes the cause and runs etl-done again (the same or a newer ETL
-    run - etl-done always stores a new run version)."""
+    BUILD_RETRY_S; a LoadError (e.g. EXPORT_FILE_MISSING) or a permanent AWS / local I/O error refuses the build: logged
+    once and stored on the run (build_refused, shown by `status`), not retried until the operator fixes the cause and runs
+    etl-done again (the same or a newer ETL run), which clears it. A load already rejected (reject-load killed after the
+    load write) fails the run in approval."""
 
     def __init__(self, ctx: StageContext):
         self._ctx = ctx
         self._waiting: str | None = None                       # run id already logged as waiting for etl-done
-        self._refused: tuple | None = None                     # (run id, load id, ETL run, run version) refused
-        self._retry: tuple[tuple, int, float] | None = None    # (that attempt, transient failures, not before)
+        self._retry: tuple[tuple, int, float] | None = None    # (attempt, transient failures, not before)
 
     def __call__(self, run: Run) -> Run:
         ctx = self._ctx
@@ -142,16 +145,16 @@ class BuildingStage:
             load_id = ctx.state.next_load_id()
             ctx.log.info("load_id_assigned run=%s load=%s", run.run_id, load_id)
             return replace(run, load_id=load_id)
-        attempt = (run.run_id, run.load_id, run.etl_run, run.version)
-        if self._refused == attempt:
+        if run.build_refused is not None:
             return run
+        attempt = (run.run_id, run.load_id, run.etl_run, run.version)
         failures = 0
         if self._retry is not None and self._retry[0] == attempt:
             failures = self._retry[1]
             if ctx.now() < self._retry[2]:
                 return run
         try:
-            loads.build_full_load(ctx, run)
+            load = loads.build_full_load(ctx, run)
         except loads.LoadError as exc:
             return self._refuse(run, attempt, exc.code, exc.file)
         except (bexc.ClientError, bexc.BotoCoreError, OSError) as exc:
@@ -163,13 +166,15 @@ class BuildingStage:
                             fault_code(exc), failures + 1, wait)
             return run
         self._retry = None
+        if load.status == "rejected":
+            return replace(run, status="failed", failed_in="approval")
         return replace(run, status="awaiting_approval")
 
     def _refuse(self, run: Run, attempt: tuple, code: str, file: str) -> Run:
         self._ctx.log.error("load_refused run=%s load=%s etl_run=%d code=%s file=%s", run.run_id, run.load_id, run.etl_run,
                             code, file)
-        self._refused, self._retry = attempt, None
-        return run
+        self._retry = None
+        return replace(run, build_refused=code)
 
 
 def registry(ctx: StageContext) -> dict[str, Callable[[Run], Run]]:

@@ -45,7 +45,8 @@ class Run:
     """bootstrap: command id -> kind of each bootstrap command still outstanding; bootstrap_attempts: new-id sends per kind;
     bootstrap_sent_at / last_result_at: epoch seconds; pending_marks: mark name -> value committed when the run's load is done;
     etl_run: the operator's ETL run (etl/run_etl.py) whose export the load is built from, set by `etl-done`;
-    failed_in: where a failed run failed (FAILED_IN; None for an extraction / bootstrap failure)."""
+    failed_in: where a failed run failed (FAILED_IN; None for an extraction / bootstrap failure); build_refused: the code
+    of the last refused load build (cleared by etl-done and by a built load)."""
     run_id: str
     phase: str
     status: str
@@ -61,6 +62,7 @@ class Run:
     last_result_at: float = 0.0
     etl_run: int | None = None
     failed_in: str | None = None
+    build_refused: str | None = None
 
 
 @dataclass(frozen=True)
@@ -245,7 +247,7 @@ def run_to_item(run: Run) -> dict[str, Any]:
         "started_at": run.started_at, "version": run.version, "manifest_sha256": run.manifest_sha256,
         "bootstrap": run.bootstrap, "bootstrap_attempts": run.bootstrap_attempts, "bootstrap_done": list(run.bootstrap_done),
         "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
-        "etl_run": run.etl_run, "failed_in": run.failed_in,
+        "etl_run": run.etl_run, "failed_in": run.failed_in, "build_refused": run.build_refused,
     })
 
 
@@ -256,7 +258,7 @@ def item_to_run(item: dict[str, Any]) -> Run:
         a["run_id"], a["phase"], a["status"], a.get("load_id"), a["started_at"], a["version"], a.get("manifest_sha256"),
         a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
         float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
-        a.get("etl_run"), a.get("failed_in"),
+        a.get("etl_run"), a.get("failed_in"), a.get("build_refused"),
     )
 
 

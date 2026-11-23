@@ -33,11 +33,12 @@ FINISHED = ("failed", "delivered", "empty")
 
 
 class ControllerError(RuntimeError):
-    """A refused operator request; carries a stable code only."""
+    """A refused operator request; carries a stable code and, at most, a file name as detail."""
 
-    def __init__(self, code: str):
-        super().__init__(code)
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code} {detail}".strip())
         self.code = code
+        self.detail = detail
 
 
 class Operator:
@@ -86,6 +87,8 @@ class Operator:
             lines.append(f"load_id={run.load_id}")
         if run.failed_in is not None:
             lines.append(f"failed_in={run.failed_in}")   # loading: `resume` sends the run back to loading
+        if run.build_refused is not None:
+            lines.append(f"build_refused={run.build_refused}")   # fix the cause, then etl-done again
         return lines
 
     def etl_done(self, etl_run: int, run_id: str | None) -> Run:
@@ -100,7 +103,7 @@ class Operator:
         marker = loads.export_prefix(self._client, etl_run) + loads.EXPORT_CHECK_FILE
         if marker not in self._objects.keys(marker):
             raise ControllerError("ETL_EXPORT_MISSING")
-        stored = bump(replace(run, etl_run=etl_run))
+        stored = bump(replace(run, etl_run=etl_run, build_refused=None))
         self._state.put_run(stored, run.version)
         log.info("etl_done run=%s etl_run=%d", run.run_id, etl_run)
         return stored
@@ -116,12 +119,19 @@ class Operator:
         return load
 
     def approve_load(self, load_id: str, by: str, allow_unbalanced: bool = False) -> int:
-        """Delivers a load, in four retry-safe steps: (1) server-side copies of exactly the athena files recorded on the load
-        (load.files; never _hashes/, _state/, the reconciliation or a stale key of an interrupted build) into its approved/
-        folder; (2) the load approved; (3) its run delivered; (4) the run's marks (pending pm / ehr, last_load = this load,
-        migration_done for a migration run - marks.commit_run_marks). Each step is idempotent and approving a load that is
-        already approved finishes the steps a crash left undone. Refused before step 1: LOAD_UNBALANCED unless
-        allow_unbalanced, RUN_FAILED when its run was failed (e.g. fail-run), EMPTY_LOAD. Returns the file count."""
+        """Delivers a load in four steps: (1) server-side copies of exactly the athena files recorded on the load (load.files;
+        never _hashes/, _state/, the reconciliation or a stale key) into its approved/ folder; (2) the load approved; (3) its
+        run delivered; (4) the run's marks (pending pm / ehr, last_load = this load, migration_done for a migration run -
+        marks.commit_run_marks). The states a crash can leave and what each allows:
+            load awaiting, run awaiting (copies partly done)  -> approve-load repeats; reject-load / fail-run still allowed
+            load approved, run awaiting                       -> approve-load finishes; reject-load and fail-run:
+                                                                 APPROVAL_IN_PROGRESS
+            load approved, run delivered, marks missing       -> approve-load finishes; reject-load: APPROVAL_IN_PROGRESS,
+                                                                 fail-run: RUN_FINISHED
+            everything done                                   -> approve-load changes nothing
+        Refused before step 1: LOAD_UNBALANCED unless allow_unbalanced, RUN_FAILED / RUN_NOT_AWAITING_APPROVAL when its run
+        is not awaiting approval, EMPTY_LOAD, LOAD_FILE_MISSING (a recorded file absent: nothing is copied). Returns the
+        file count."""
         load = self._decidable_load(load_id, by)
         if load.status not in ("awaiting_approval", "approved"):
             raise ControllerError("NOT_AWAITING_APPROVAL")
@@ -131,9 +141,15 @@ class Operator:
                 raise ControllerError("LOAD_UNBALANCED")
             if run is not None and run.status == "failed":
                 raise ControllerError("RUN_FAILED")
+            if run is not None and run.status != "awaiting_approval":
+                raise ControllerError("RUN_NOT_AWAITING_APPROVAL")
             if not load.files:
                 raise ControllerError("EMPTY_LOAD")
             prefix = loads.load_prefix(self._client, load_id)
+            present = set(self._objects.keys(prefix))
+            missing = sorted(name for name in load.files if prefix + name not in present)
+            if missing:
+                raise ControllerError("LOAD_FILE_MISSING", missing[0])
             for name in sorted(load.files):
                 self._objects.copy(prefix + name, prefix + "approved/" + name)
             self._state.put_load(bump(replace(load, status="approved", approved_by=by, approved_at=utc_iso(self._now()))),
@@ -153,6 +169,8 @@ class Operator:
         if not _REASON.fullmatch(reason):
             raise ControllerError("BAD_REASON")
         load = self._decidable_load(load_id, by)
+        if load.status == "approved":
+            raise ControllerError("APPROVAL_IN_PROGRESS")   # approve-load began: only its retry may finish
         if load.status not in ("awaiting_approval", "rejected"):
             raise ControllerError("NOT_AWAITING_APPROVAL")
         if load.status == "awaiting_approval":
@@ -180,6 +198,8 @@ class Operator:
         if run.status == "failed":
             if run.failed_in != "loading":
                 raise ControllerError("NOT_RESUMABLE")
+            if run.run_id != self._state.get_active_run_id():
+                raise ControllerError("NOT_ACTIVE")   # only the active run is moved on by the service
             for batch in self._state.batches(run.run_id):
                 if batch.loaded_at is None and (batch.load_attempts or batch.load_failed_at is not None):
                     self._state.put_batch(bump(replace(batch, load_attempts=0, load_failed_at=None)), batch.version)
@@ -202,6 +222,9 @@ class Operator:
         run = self._required_run(run_id)
         if run.status in FINISHED:
             raise ControllerError("RUN_FINISHED")
+        load = self._state.get_load(run.load_id) if run.load_id is not None else None
+        if run.status == "awaiting_approval" and load is not None and load.status == "approved":
+            raise ControllerError("APPROVAL_IN_PROGRESS")
         stored = bump(replace(run, status="failed", failed_in="operator"))
         self._state.put_run(stored, run.version)
         log.warning("run_failed_by_operator run=%s reason=%s previous=%s", run.run_id, reason, run.status)

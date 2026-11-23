@@ -404,7 +404,7 @@ def test_reject_load_repairs_a_run_left_awaiting_after_a_crash(env):
     ("L001", "", "X", "awaiting_approval", "BAD_APPROVER"),
     ("L001", "Ops Reviewer", "free text", "awaiting_approval", "BAD_REASON"),
     ("L009", "Ops Reviewer", "X", "awaiting_approval", "NO_LOAD"),
-    ("L001", "Ops Reviewer", "X", "approved", "NOT_AWAITING_APPROVAL"),
+    ("L001", "Ops Reviewer", "X", "approved", "APPROVAL_IN_PROGRESS"),
 ])
 def test_reject_load_refusals_change_nothing(env, load_id, by, reason, status, code):
     awaiting(env, "L001", status=status)
@@ -456,3 +456,62 @@ def test_status_shows_where_a_failed_run_failed(env):
     assert not any(line.startswith("failed_in=") for line in env.operator().status(None))
     env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="failed", failed_in="loading")
     assert "failed_in=loading" in env.operator().status(None)
+
+
+# ---- M5 re-review follow-ups ------------------------------------------------------------------------------------------------
+
+def test_resume_refuses_a_run_failed_in_loading_that_is_no_longer_the_active_run(env):
+    bootstrap(env)
+    old = dataclasses.replace(run_of(env), status="failed", failed_in="loading")
+    env.state.runs[old.run_id] = old
+    env.state.active = "R20261124000000"                     # a newer run owns the agent now
+    env.state.runs["R20261124000000"] = Run("R20261124000000", "migration", "planning", None, "2026-11-24T00:00:00Z", 0)
+    with pytest.raises(ControllerError) as err:
+        env.operator().resume(old.run_id)
+    assert err.value.code == "NOT_ACTIVE" and env.state.runs[old.run_id] == old
+
+
+def approval_state(env, load_status: str, run_status: str) -> Run:
+    """The intermediate states of approve-load (copies -> load approved -> run delivered -> marks)."""
+    run = migration_awaiting(env)
+    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], status=load_status)
+    env.state.runs[run.run_id] = dataclasses.replace(run, status=run_status)
+    return env.state.runs[run.run_id]
+
+
+@pytest.mark.parametrize("load_status,run_status", [("approved", "awaiting_approval"), ("approved", "delivered")])
+def test_reject_load_and_fail_run_refuse_once_the_approval_began(env, load_status, run_status):
+    run = approval_state(env, load_status, run_status)
+    with pytest.raises(ControllerError) as err:
+        env.operator().reject_load("L001", "Ops Reviewer", "WRONG_ETL_RUN")
+    assert err.value.code == "APPROVAL_IN_PROGRESS"
+    with pytest.raises(ControllerError) as err:
+        env.operator().fail_run(run.run_id, "MANUAL")
+    assert err.value.code == ("APPROVAL_IN_PROGRESS" if run_status == "awaiting_approval" else "RUN_FINISHED")
+    env.operator().approve_load("L001", "Ops Reviewer")      # the retry is the way forward
+    assert env.state.runs[run.run_id].status == "delivered" and env.state.marks["last_load"] == "L001"
+
+
+def test_approve_load_refuses_while_its_run_is_not_awaiting_approval(env):
+    approval_state(env, "awaiting_approval", "building")     # e.g. a rebuild after etl-done
+    with pytest.raises(ControllerError) as err:
+        env.operator().approve_load("L001", "Ops Reviewer")
+    assert err.value.code == "RUN_NOT_AWAITING_APPROVAL" and env.objects.copies == []
+
+
+def test_approve_load_refuses_a_load_whose_file_is_missing_before_copying_anything(env):
+    awaiting(env, "L001", files={"demographicsmatch.csv": 4, "patientinsurance.csv": 2})
+    env.objects.put(f"{CLIENT}/athena-loads/L001/demographicsmatch.csv", b"synthetic")
+    with pytest.raises(ControllerError) as err:
+        env.operator().approve_load("L001", "Ops Reviewer")
+    assert (err.value.code, err.value.detail) == ("LOAD_FILE_MISSING", "patientinsurance.csv")
+    assert env.objects.copies == [] and env.state.loads["L001"].status == "awaiting_approval"
+
+
+def test_etl_done_clears_a_refused_build_and_status_shows_it(env):
+    run = building_run(env, etl_run=7)
+    env.state.runs[run.run_id] = dataclasses.replace(run, build_refused="EXPORT_FILE_MISSING")
+    assert "build_refused=EXPORT_FILE_MISSING" in env.operator().status(None)
+    env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")
+    assert env.operator().etl_done(7, None).build_refused is None
+    assert not any(line.startswith("build_refused=") for line in env.operator().status(None))

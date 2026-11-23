@@ -54,19 +54,19 @@ RUN_PIDS = ["PMX900101", "PMX900102", "PMX900201", "PMX900202"]   # the PM Patie
 def put_export(env, skip=(), pids=None, etl_run: int = 7) -> None:
     """ETL run 7's export, consistent with the run: demographicsmatch has one row per run patient (pids)."""
     pids = RUN_PIDS if pids is None else pids
-    first = pids[0]
+    first = pids[0] if pids else None
     files = {
         "demographicsmatch": (["Last Name", "DOB", "Record Number Category 1", "Client Record Number 1"],
                               [["TESTPATIENT", "01/15/1970", "Legacy Patient ID", pid] for pid in pids]),
         "patientinsurance": (["Last Name", "Client Record Number 1", "Insurance Type"],
-                             [["TESTPATIENT", first, "Primary"], ["TESTPATIENT", first, "Secondary"]]),
+                             [["TESTPATIENT", first, "Primary"], ["TESTPATIENT", first, "Secondary"]] if first else []),
         "appointment_future": (APPT, [["TESTPATIENT", "01/15/1970", "NEURO", "DOC A", "12/01/2026", "09:00", "PMX900101", ""]]),
         "appointment_history": (APPT, [["TESTPATIENT", "01/15/1970", "NEURO", "DOC A", "01/15/2026", "09:00", "PMX900101", ""],
                                        ["TESTPATIENT", "01/15/1970", "NEURO", "DOC A", "01/15/2026", "09:00", "PMX900101", ""]]),
         "encounter_history": (["Client Record Number", "Encounter ID"], [["PMX900101", "7001"], ["PMX900102", "7002"]]),
         "provider_worksheet": (["PM Provider ID", "PM Name (crosswalk key)"], [["11", "DOC A"]]),
         "clientrecordnumber": (["Record Number Category", "Client Record Number"],
-                               [["Legacy Patient ID", first], ["Legacy EHR ID", "TEST-0001"]]),
+                               ([["Legacy Patient ID", first]] if first else []) + [["Legacy EHR ID", "TEST-0001"]]),
     }
     export = f"{CLIENT}/extracts/run_{etl_run}/"
     for name, (header, rows) in files.items():
@@ -467,3 +467,22 @@ def test_a_header_only_segment_is_delivered_with_zero_rows(env, ctx, ready):
     assert load.files["clinical/EHR_S08_surgical_history.csv"] == 0
     assert reconciliation(env)["clinical"]["EHR_S08_surgical_history"] == {"rows_in": 0, "rows_out": 0, "batches": 2}
     assert manifest(env, "EHR_S08_surgical_history") == []
+
+
+# ---- M5 re-review follow-ups ------------------------------------------------------------------------------------------------
+
+def test_demographicsmatch_without_its_record_category_is_refused(env, ctx):
+    put_batches(env)
+    put_export(env)
+    env.objects.put(EXPORT + "demographicsmatch.csv",
+                    csv_bytes(["Last Name", "Client Record Number 1"], [["TESTPATIENT", pid] for pid in RUN_PIDS]))
+    with pytest.raises(loads.LoadError) as err:
+        loads.build_full_load(ctx, building())
+    assert (err.value.code, err.value.file) == ("KEY_COLUMN_MISSING", "demographicsmatch")
+
+
+def test_a_full_load_exporting_no_patient_is_not_balanced(env, ctx):
+    put_batches(env)
+    put_export(env, pids=[])
+    loads.build_full_load(ctx, building())
+    assert reconciliation(env)["population"]["exported"] == 0 and reconciliation(env)["balanced"] is False

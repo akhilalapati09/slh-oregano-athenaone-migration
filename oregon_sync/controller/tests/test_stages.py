@@ -11,7 +11,7 @@ from botocore.exceptions import ClientError, EndpointConnectionError, NoCredenti
 
 from oregon_sync.controller import stages
 from oregon_sync.controller.box import BoxError
-from oregon_sync.controller.items import Batch, Run
+from oregon_sync.controller.items import Batch, Load, Run
 from oregon_sync.controller.tests import test_loads
 from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, FakeBox
 
@@ -203,9 +203,12 @@ def test_building_retries_a_refused_build_after_etl_done_repeats_the_same_etl_ru
     test_loads.put_batches(env)
     run = building_run(env, etl_run=7, load_id="L001")
     stage = stages.BuildingStage(ctx)
-    assert stage(run) == run and env.state.loads == {}       # refused: EXPORT_FILE_MISSING
+    refused = stage(run)
+    assert refused == dataclasses.replace(run, build_refused="EXPORT_FILE_MISSING") and env.state.loads == {}
+    assert stages.BuildingStage(ctx)(refused) == refused     # persisted: a restarted stage does not rebuild either
     test_loads.put_export(env)                               # the operator re-copies the file and repeats etl-done 7
-    assert stage(dataclasses.replace(run, version=run.version + 1)).status == "awaiting_approval"
+    retried = dataclasses.replace(refused, build_refused=None, version=run.version + 1)   # what etl-done stores
+    assert stage(retried).status == "awaiting_approval"
 
 
 def transient_errors():
@@ -256,7 +259,8 @@ def test_building_refuses_a_permanent_error_once(env, ctx, caplog, error, code):
     env.objects.download = broken
     stage = stages.BuildingStage(ctx)
     with caplog.at_level("INFO", logger="test.stages"):
-        assert stage(run) == run and stage(run) == run
+        refused = stage(run)
+        assert refused == dataclasses.replace(run, build_refused=code) and stage(refused) == refused
     assert caplog.text.count(f"load_refused run=R20261123120000 load=L001 etl_run=7 code={code}") == 1
 
 
@@ -269,14 +273,16 @@ def test_building_refuses_a_missing_export_and_waits_for_a_newer_etl_run(env, ct
     real = env.objects.download
     env.objects.download = lambda key, path: (downloads.append(key), real(key, path))
     with caplog.at_level("INFO", logger="test.stages"):
-        assert stage(run) == run and stage(run) == run                      # refused once, not retried every tick
+        refused = stage(run)
+        assert stage(refused) == refused                                     # refused once, not retried every tick
     assert caplog.text.count("load_refused run=R20261123120000 load=L001 etl_run=7 code=EXPORT_FILE_MISSING "
                              "file=clientrecordnumber.csv") == 1
     assert env.state.loads == {} and downloads == []
     test_loads.put_export(env)                                               # the operator re-exports as ETL run 8
     for key in [k for k in env.objects.data if k.startswith(f"{CLIENT}/extracts/run_7/")]:
         env.objects.data[key.replace("run_7", "run_8")] = env.objects.data[key]
-    assert stage(dataclasses.replace(run, etl_run=8)).status == "awaiting_approval"
+    built = stage(dataclasses.replace(refused, etl_run=8, build_refused=None))
+    assert built.status == "awaiting_approval" and built.build_refused is None
 
 
 def test_building_through_the_controller_commits_marks_only_with_the_built_load(env, ctx):
@@ -293,3 +299,40 @@ def test_building_through_the_controller_commits_marks_only_with_the_built_load(
     run = env.state.runs[RUN_ID]
     assert run.status == "awaiting_approval" and env.state.loads["L001"].status == "awaiting_approval"
     assert env.state.marks == {}                                             # marks move on approval only
+
+
+# ---- M5 re-review follow-ups ------------------------------------------------------------------------------------------------
+
+def test_loading_a_batch_already_at_max_attempts_fails_the_run_without_a_box_call(env, ctx, box):
+    run = loading_run(env)                                   # killed after the last failed attempt, before the run write
+    batch = env.state.batch_map[(RUN_ID, "B0001")]
+    env.state.batch_map[(RUN_ID, "B0001")] = dataclasses.replace(batch, load_attempts=stages.MAX_LOAD_ATTEMPTS,
+                                                                 load_failed_at=env.clock.t)
+    assert stages.LoadingStage(ctx)(run) == dataclasses.replace(run, status="failed", failed_in="loading")
+    assert box.loads == [] and box.ensured == 0
+
+
+def test_building_a_run_whose_load_was_rejected_fails_it_in_approval(env, ctx):
+    run = building_run(env, etl_run=7, load_id="L001")      # reject-load killed after the load write
+    env.state.loads["L001"] = Load("L001", "rejected", {"demographicsmatch.csv": 4}, None, None, 2, RUN_ID)
+    assert stages.BuildingStage(ctx)(run) == dataclasses.replace(run, status="failed", failed_in="approval")
+
+
+@pytest.mark.parametrize("code", ["ProvisionedThroughputExceededException", "ThrottlingException", "RequestLimitExceeded"])
+def test_building_retries_a_dynamodb_throttle(env, ctx, code):
+    test_loads.put_export(env)
+    test_loads.put_batches(env)
+    run = building_run(env, etl_run=7, load_id="L001")
+    real, calls = env.state.get_load, []
+
+    def throttled(load_id):
+        calls.append(load_id)
+        if len(calls) == 1:
+            raise ClientError({"Error": {"Code": code}}, "GetItem")
+        return real(load_id)
+
+    env.state.get_load = throttled
+    stage = stages.BuildingStage(ctx)
+    assert stage(run) == run                                 # retried later, not refused
+    env.clock.t += stages.BUILD_RETRY_S[0]
+    assert stage(run).status == "awaiting_approval"
