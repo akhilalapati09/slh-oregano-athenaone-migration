@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.superpowers/
+# never commit data, exports, connection files or bundles
+*.csv
+*.csv.gz
+*.xlsx
+*.zip
+*.rdp
+*.log
+config.json
+agent_config.json
+dist/
+Exports/

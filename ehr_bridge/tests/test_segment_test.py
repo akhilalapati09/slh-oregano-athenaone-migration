@@ -1,0 +1,190 @@
+"""Unit tests for ehr_bridge/segment_test.py (pure parts only: SQL file handling, metrics, report). Synthetic data only.
+   python -m pytest ehr_bridge/tests -q"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import segment_test as st  # noqa: E402
+
+SQL = """/* header ; with a semicolon */
+-- Query A. thing
+WITH x AS (SELECT 1 AS a FROM dual)  -- trailing ; comment
+SELECT /*csv*/ TO_CHAR(SYSDATE, 'HH24:MI') AS t, LISTAGG(n, '; ') AS l
+  FROM x WHERE id = :pm_patient_id;
+
+-- Query B. lookup
+SELECT 'Hospital History & Physical' AS d FROM dual;
+"""
+
+
+def test_statements_split_on_terminators_not_inside_literals_or_comments():
+    stmts = st.statements(SQL)
+    assert len(stmts) == 2
+    assert stmts[0].startswith("WITH x AS") and stmts[0].endswith(":pm_patient_id")
+    assert "'; '" in stmts[0] and "--" not in stmts[0] and "/*" not in stmts[0]
+    assert stmts[1] == "SELECT 'Hospital History & Physical' AS d FROM dual"
+
+
+def test_binds_ignore_colons_inside_string_literals():
+    stmts = st.statements(SQL)
+    assert st.binds(stmts[0]) == {"pm_patient_id"}
+    assert st.binds(stmts[1]) == set()
+
+
+@pytest.mark.parametrize("value,ok", [("1000234", True), ("AB-12", True), ("", False), ("1' OR '1'='1", False),
+                                      ("9" * 21, False)])
+def test_pm_id_validation(value, ok):
+    assert st.valid_pm_id(value) is ok
+
+
+COLS = ["Client Record Number 1", "Last Name", "DOB", "Problem Code Type", "Problem Code", "Start Date",
+        "src_ehr_mrn", "include_flag", "exclude_reason"]
+ROWS = [  # synthetic
+    ("1000001", "TESTA", "01/02/1980", "SNOMED", "38341003", "03/04/2020", "100-T", "Y", None),
+    ("1000001", "TESTA", "01/02/1980", None, None, "2020-03-04", "100-T", "N", "uncoded - Notesfield PROBLEMLIST"),
+    ("1000001", "TESTA", "01/02/1980", "ICD-10", None, None, "100-T", "Y", None),
+]
+
+
+def test_metrics_count_flags_reasons_required_blanks_and_bad_dates():
+    m = st.metrics("EHR_S01_problems.sql", COLS, ROWS, frozenset({"uncoded - Notesfield PROBLEMLIST"}))
+    assert m["rows"] == 3
+    assert m["include"] == {"Y": 2, "N": 1}
+    assert m["reasons"] == {"uncoded - Notesfield PROBLEMLIST": 1}
+    assert m["required_blank"] == {"Problem Code": 1}          # only included rows are checked
+    assert m["bad_dates"] == {"Start Date": 1}                  # '2020-03-04' is not MM/DD/YYYY
+    assert m["values"]["Problem Code Type"] == {"SNOMED": 1, "ICD-10": 1, "(blank)": 1}
+
+
+def test_metrics_never_keep_free_text_or_identifier_values():
+    m = st.metrics("EHR_S01_problems.sql", COLS, ROWS)
+    flat = repr(m)
+    for phi in ("TESTA", "1000001", "100-T", "01/02/1980", "38341003"):
+        assert phi not in flat
+
+
+def test_reasons_not_written_in_the_query_are_masked():
+    m = st.metrics("EHR_S01_problems.sql", COLS, ROWS)          # no known reasons -> never echo the text
+    assert m["reasons"] == {"(other)": 1}
+
+
+def test_literals_are_read_from_the_query_text():
+    sql = "SELECT CASE WHEN x THEN 'no CVX code - Notesfield VACCINELIST' END, 'it''s' FROM t"
+    assert st.literals(sql) == {"no CVX code - Notesfield VACCINELIST", "it's"}
+
+
+def test_metrics_report_missing_athena_columns():
+    m = st.metrics("EHR_S01_problems.sql", ["Last Name", "include_flag"], [("X", "Y")])
+    assert "Problem Code" in m["missing_columns"]
+
+
+def test_merge_adds_up_per_patient_metrics():
+    a = st.metrics("EHR_S01_problems.sql", COLS, ROWS[:1])
+    b = st.metrics("EHR_S01_problems.sql", COLS, ROWS[1:])
+    total = st.merge([a, b])
+    assert total["rows"] == 3 and total["patients_with_rows"] == 2 and total["include"] == {"Y": 2, "N": 1}
+
+
+def test_report_contains_no_identifiers_and_flags_errors():
+    seg = {"file": "EHR_S01_problems.sql", "status": "ERROR", "error": "ORA-00942: table or view does not exist",
+           "seconds": [0.4], "metrics": st.merge([])}
+    text = st.render({"started": "2026-11-20 10:00", "host": "TESTHOST", "patients": 2, "access": [("DOCCONTB", "OK")],
+                      "segments": [seg], "documents": None})
+    assert "ERROR" in text and "ORA-00942" in text and "1000001" not in text
+
+
+def test_metrics_find_oracle_upper_cased_unquoted_columns():
+    cols = ["Client Record Number 1", "Last Name", "DOB", "Problem Code Type", "Problem Code", "INCLUDE_FLAG",
+            "EXCLUDE_REASON"]
+    m = st.metrics("EHR_S01_problems.sql", cols, [("1", "X", "01/01/2000", None, None, "N", "uncoded - x")],
+                   frozenset({"uncoded - x"}))
+    assert m["include"] == {"N": 1} and m["reasons"] == {"uncoded - x": 1}
+
+
+def test_every_real_query_file_splits_into_the_expected_statements():
+    pack = st.PACK
+    expected = {"EHR_S05_vitals.sql": 2, "EHR_S06_social_history.sql": 2, "EHR_S10_document_text_and_audit_trail.sql": 2}
+    for f in sorted((pack / "3_ehr_extract").glob("*.sql")):
+        stmts = st.statements(f.read_text(encoding="utf-8"))
+        assert len(stmts) == expected.get(f.name, 1), f.name
+        assert all(s.upper().startswith(("WITH", "SELECT")) for s in stmts), f.name
+        bind_sets = [st.binds(s) for s in stmts]
+        assert bind_sets[0] == ({"sdid"} if f.name.startswith("EHR_S10") else {"pm_patient_id"}), f.name
+    assert len(st.statements((pack / "4_ehr_audit" / "EHR_A0_access_check.sql").read_text(encoding="utf-8"))) == 5
+
+
+class FakeCursor:
+    """Answers any segment query with 2 synthetic rows shaped like the real columns (names parsed from the SQL)."""
+    def __init__(self):
+        self.arraysize, self.description, self._rows = 0, None, []
+
+    def execute(self, stmt, params=None):
+        if stmt.startswith("SET TRANSACTION"):
+            return
+        if "AS tbl" in stmt:
+            self.description, self._rows = [("TBL",), ("READABLE",)], [("X", 1)]
+        elif "DBMS_RANDOM" in stmt:
+            self.description, self._rows = [("PM_ID",)], [("1000001",), ("1000002",)]
+        elif "chunk_text" in stmt:
+            self.description = [(c,) for c in ("DOCUMENT_ID", "IS_ADDENDUM", "PART_DOCUMENT_ID", "PART_DATE", "CHUNK_NO",
+                                                "CHUNKS", "OVERSIZE_FLAG", "CHUNK_TEXT")]
+            self._rows = [(1, 0, 1, "01/01/2024 10:00", 1, 1, "N", "{\rtf1 SECRETNOTE}")]
+        elif "DOCCONTB" in stmt:
+            self.description, self._rows = [(c,) for c in ("A", "B", "ACTION", "D", "E", "F")], \
+                [(1, "01/01/2024", "Final signature", "DR SECRET", "Txt", None)]
+        else:
+            names = re.findall(r'AS "([^"]+)"|AS ([a-z_]+)\s*(?:,|$)', stmt, re.M)
+            cols = [q or u.upper() for q, u in names]
+            self.description = [(c,) for c in cols]
+            row = tuple(42 if c == "SRC_DOCUMENT_ID" else "Y" if c == "INCLUDE_FLAG" else "SECRETVALUE" for c in cols)
+            self._rows = [row, row]
+
+    def fetchall(self):
+        return self._rows
+
+
+class FakeCon:
+    call_timeout = 0
+    def cursor(self): return FakeCursor()
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+import re  # noqa: E402
+
+
+def test_main_end_to_end_with_fake_database_writes_counts_only(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, "oracledb", type(sys)("oracledb"))
+    monkeypatch.setattr(st, "connect", lambda *a: FakeCon())
+    monkeypatch.setattr(st.getpass, "getpass", lambda *a: "pw-should-not-appear")
+    rc = st.main(["--out", str(tmp_path), "--sample", "2"])
+    report = next(tmp_path.glob("ona0067_segment_test_*.txt")).read_text(encoding="utf-8")
+    assert rc == 0, report
+    assert "EHR_S09_documents_index.sql  [OK]" in report and "EHR_S10" in report and "Summary:" in report
+    for secret in ("SECRETVALUE", "SECRETNOTE", "DR SECRET", "1000001", "pw-should-not-appear"):
+        assert secret not in report
+
+
+def test_no_with_name_equals_a_table_it_reads():
+    """ORA-32039 on ONA0067 (2026-11-20): a WITH element named like a table it reads (obs -> ML.OBS) is taken as a
+    recursive query. Every query in the pack must keep WITH names distinct from the ML tables it references."""
+    pack = st.PACK
+    for f in sorted(pack.glob("[34]_ehr_*/*.sql")):
+        for stmt in st.statements(f.read_text(encoding="utf-8")):
+            names = {n.upper() for n in re.findall(r"(?:\bWITH|,)\s*([A-Za-z_]\w*)\s+AS\s*\(", stmt)}
+            tables = {t.upper() for t in re.findall(r"\bML\.([A-Za-z_]\w*)", stmt)}
+            assert not names & tables, f"{f.name}: WITH name(s) {names & tables} equal a table"
+
+
+def test_queries_avoid_syntax_newer_than_oracle_11g():
+    """ONA0067's athenaFlow database behaves like Oracle 11g (ORA-32039 reproduced on 11g, not on 23). Row limits use
+    ROWNUM; no 12c+ syntax (FETCH FIRST / OFFSET ROWS, LISTAGG ON OVERFLOW, LATERAL, CROSS/OUTER APPLY)."""
+    for f in sorted(st.PACK.glob("[34]_ehr_*/*.sql")):
+        for stmt in st.statements(f.read_text(encoding="utf-8")):
+            hit = re.search(r"\bFETCH\s+(FIRST|NEXT)\b|\bOFFSET\s+\d+\s+ROWS?\b|\bON\s+OVERFLOW\b|\bLATERAL\b|"
+                            r"\b(CROSS|OUTER)\s+APPLY\b", stmt, re.I)
+            assert not hit, f"{f.name}: '{hit.group(0)}' is not Oracle 11g syntax"
