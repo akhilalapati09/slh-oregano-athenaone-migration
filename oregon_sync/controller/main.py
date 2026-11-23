@@ -1,0 +1,223 @@
+"""Command line of the Oregon sync controller (one ECS Fargate task at a time; the image's default command is `run`).
+
+    python -m oregon_sync.controller.main start-run --phase migration [--manifest-sha256 X]   # bootstrap a new run
+    python -m oregon_sync.controller.main run                                                  # the service loop
+    python -m oregon_sync.controller.main status [--run R]                                     # counts only
+    python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer"               # copy to approved/, mark approved
+Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
+SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE and AWS_REGION. Command output goes to stdout, logs to stderr (ids, counts, codes and
+exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused request or configuration error,
+3 agent silent (the run is agent_unavailable; the next `run` resumes it).
+build_controller is the only place that builds AWS clients."""
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+from oregon_sync.common.protocol import Command, encode
+from oregon_sync.controller.service import WAIT_S, Controller, ControllerError, Message
+from oregon_sync.controller.state import StateStore
+
+log = logging.getLogger("oregon_sync.controller")
+
+AWS_TIMEOUTS = {"connect_timeout": 10, "read_timeout": 60, "retries": {"mode": "standard", "total_max_attempts": 3}}
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+ENV_NAMES = {
+    "client": "SYNC_CLIENT", "bucket": "SYNC_BUCKET", "command_queue_url": "SYNC_COMMAND_QUEUE_URL",
+    "result_queue_url": "SYNC_RESULT_QUEUE_URL", "state_table": "SYNC_STATE_TABLE", "region": "AWS_REGION",
+}
+
+
+class SettingsError(RuntimeError):
+    """A required environment variable is missing or blank; carries the variable name only."""
+
+    def __init__(self, variable: str):
+        super().__init__(f"missing environment variable {variable}")
+        self.variable = variable
+
+
+@dataclass(frozen=True)
+class Settings:
+    client: str
+    bucket: str
+    command_queue_url: str
+    result_queue_url: str
+    state_table: str
+    region: str
+
+
+def load_env(environ: Mapping[str, str]) -> Settings:
+    values = {}
+    for name, variable in ENV_NAMES.items():
+        value = environ.get(variable, "").strip()
+        if not value:
+            raise SettingsError(variable)
+        values[name] = value
+    return Settings(**values)
+
+
+# ---- boto3 adapters -----------------------------------------------------------------------------------------------------------
+
+class SqsQueue:
+    """Commands go to the command queue; results are read from (and deleted on) the result queue."""
+
+    def __init__(self, sqs: Any, command_queue_url: str, result_queue_url: str):
+        self._sqs = sqs
+        self._command_url = command_queue_url
+        self._result_url = result_queue_url
+
+    def send(self, command: Command) -> None:
+        self._sqs.send_message(QueueUrl=self._command_url, MessageBody=encode(command))
+
+    def receive(self, max_messages: int, wait_s: int) -> list[Message]:
+        response = self._sqs.receive_message(QueueUrl=self._result_url, MaxNumberOfMessages=max_messages, WaitTimeSeconds=wait_s)
+        return [Message(m["Body"], m["ReceiptHandle"]) for m in response.get("Messages", [])]
+
+    def delete(self, receipt: str) -> None:
+        self._sqs.delete_message(QueueUrl=self._result_url, ReceiptHandle=receipt)
+
+
+class S3Objects:
+    """The controller's object store: one bucket; listings are paginated, copies are server-side."""
+
+    def __init__(self, s3: Any, bucket: str):
+        self._s3 = s3
+        self._bucket = bucket
+
+    def read(self, key: str) -> bytes:
+        body = self._s3.get_object(Bucket=self._bucket, Key=key)["Body"]
+        try:
+            return body.read()
+        finally:
+            body.close()
+
+    def keys(self, prefix: str) -> list[str]:
+        pages = self._s3.get_paginator("list_objects_v2").paginate(Bucket=self._bucket, Prefix=prefix)
+        return [obj["Key"] for page in pages for obj in page.get("Contents", [])]
+
+    def copy(self, source_key: str, dest_key: str) -> None:
+        self._s3.copy_object(Bucket=self._bucket, Key=dest_key, CopySource={"Bucket": self._bucket, "Key": source_key})
+
+    def head_object(self, **kwargs: Any) -> dict:
+        return self._s3.head_object(**kwargs)
+
+
+def build_controller(settings: Settings) -> Controller:
+    """Real AWS clients (task role credentials, timeouts, standard retries); stages are registered here from M5 on."""
+    import boto3
+    from botocore.config import Config
+
+    session = boto3.session.Session(region_name=settings.region)
+    sqs, s3, ddb = (session.client(name, config=Config(**AWS_TIMEOUTS)) for name in ("sqs", "s3", "dynamodb"))
+    return Controller(StateStore(ddb, settings.state_table), SqsQueue(sqs, settings.command_queue_url, settings.result_queue_url),
+                      S3Objects(s3, settings.bucket), settings.client, settings.bucket, time.time, lambda: uuid.uuid4().hex, {})
+
+
+# ---- sub-commands -------------------------------------------------------------------------------------------------------------
+
+def _run(ctl: Controller, args: argparse.Namespace) -> int:
+    """Until SIGTERM (ECS stop): the current tick finishes (at most one WAIT_S long poll plus its work), then exit 0."""
+    stop = threading.Event()
+    previous = signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
+    try:
+        log.info("controller_started wait_s=%d", WAIT_S)
+        return ctl.run_forever(stop.is_set)
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _start_run(ctl: Controller, args: argparse.Namespace) -> int:
+    run = ctl.start_run(args.manifest_sha256)
+    print(f"started run={run.run_id}")
+    return 0
+
+
+def _status(ctl: Controller, args: argparse.Namespace) -> int:
+    for line in ctl.status(args.run):
+        print(line)
+    return 0
+
+
+def _approve_load(ctl: Controller, args: argparse.Namespace) -> int:
+    print(f"approved load={args.load_id} files={ctl.approve_load(args.load_id, args.by)}")
+    return 0
+
+
+COMMANDS: dict[str, Callable[[Controller, argparse.Namespace], int]] = {
+    "run": _run, "start-run": _start_run, "status": _status, "approve-load": _approve_load,
+}
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="oregon_sync.controller.main", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    start = commands.add_parser("start-run", help="create a run and send the bootstrap commands to the agent")
+    start.add_argument("--phase", choices=("migration", "delta"), required=True)
+    start.add_argument("--manifest-sha256", help="SHA-256 of the attachments manifest; adds the attachments step")
+    commands.add_parser("run", help="the service loop: results in, commands out, until SIGTERM")
+    status = commands.add_parser("status", help="counts of the active (or the given) run")
+    status.add_argument("--run", help="run id (default: the active run)")
+    approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
+    approve.add_argument("load_id", help="e.g. L001")
+    approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")
+    return parser
+
+
+def _setup_logging() -> logging.Handler:
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    for noisy in ("botocore", "boto3", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    return handler
+
+
+def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None,
+         wire: Callable[[Settings], Controller] = build_controller) -> int:
+    args = _parser().parse_args(argv)
+    if args.command == "start-run" and args.phase == "delta":
+        print("start-run refused: phase delta is not available yet", file=sys.stderr)  # M6
+        return 2
+    handler = _setup_logging()
+    try:
+        return _dispatch(args, os.environ if environ is None else environ, wire)
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+
+def _dispatch(args: argparse.Namespace, environ: Mapping[str, str], wire: Callable[[Settings], Controller]) -> int:
+    try:
+        settings = load_env(environ)
+    except SettingsError as exc:
+        print(f"Controller not started: {exc}", file=sys.stderr)
+        return 2
+    try:
+        ctl = wire(settings)
+    except Exception as exc:  # noqa: BLE001 - e.g. ImportError for a missing package; class name only
+        log.error("controller_not_wired code=%s", type(exc).__name__)
+        return 2
+    try:
+        return COMMANDS[args.command](ctl, args)
+    except ControllerError as exc:
+        print(f"{args.command} refused: {exc.code}", file=sys.stderr)
+        return 2
+    except Exception as exc:  # noqa: BLE001 - logged by class name only (messages can quote data)
+        log.error("command_failed command=%s code=%s", args.command, type(exc).__name__)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

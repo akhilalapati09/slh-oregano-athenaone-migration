@@ -1,0 +1,226 @@
+"""Unit tests for oregon_sync/controller/main.py: environment loading, the sub-commands and the boto3 adapters. The controller is
+wired to the in-memory fakes of test_service; boto3 clients are stubbed (botocore Stubber) or built but never called.
+Synthetic values only.
+   py -m pytest oregon_sync/controller/tests/test_main.py -q"""
+from __future__ import annotations
+
+import dataclasses
+import io
+import logging
+
+import boto3
+import pytest
+from botocore.response import StreamingBody
+from botocore.stub import Stubber
+
+from oregon_sync.common.protocol import Command, encode
+from oregon_sync.controller import main as m
+from oregon_sync.controller import service as svc
+from oregon_sync.controller.items import Load
+from oregon_sync.controller.tests.test_service import (
+    BUCKET, CLIENT, Clock, FakeAgent, FakeObjects, FakeQueue, FakeState, Ids, patients_csv_gz,
+)
+
+ENV = {
+    "SYNC_CLIENT": CLIENT, "SYNC_BUCKET": BUCKET, "SYNC_COMMAND_QUEUE_URL": "https://sqs.example/1/commands",
+    "SYNC_RESULT_QUEUE_URL": "https://sqs.example/1/results", "SYNC_STATE_TABLE": "acme-sync-state", "AWS_REGION": "us-east-1",
+}
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    root = logging.getLogger()
+    before, level = list(root.handlers), root.level
+    yield
+    for handler in [h for h in root.handlers if h not in before]:
+        root.removeHandler(handler)
+        handler.close()
+    root.setLevel(level)
+
+
+@pytest.fixture
+def fakes():
+    state, queue, objects = FakeState(), FakeQueue(), FakeObjects()
+    controller = svc.Controller(state, queue, objects, CLIENT, BUCKET, Clock(), Ids(), {})
+    return dataclasses.make_dataclass("Fakes", ["state", "queue", "objects", "controller"])(state, queue, objects, controller)
+
+
+def cli(fakes, *argv):
+    return m.main(list(argv), environ=ENV, wire=lambda settings: fakes.controller)
+
+
+# ---- environment --------------------------------------------------------------------------------------------------------------
+
+def test_load_env_reads_task_definition_names():
+    s = m.load_env(ENV)
+    assert (s.client, s.bucket, s.state_table, s.region) == (CLIENT, BUCKET, "acme-sync-state", "us-east-1")
+    assert (s.command_queue_url, s.result_queue_url) == (ENV["SYNC_COMMAND_QUEUE_URL"], ENV["SYNC_RESULT_QUEUE_URL"])
+
+
+@pytest.mark.parametrize("name", sorted(ENV))
+@pytest.mark.parametrize("value", [None, "  "])
+def test_load_env_missing_or_blank_names_the_variable_only(name, value):
+    environ = {k: v for k, v in ENV.items() if k != name} | ({name: value} if value is not None else {})
+    with pytest.raises(m.SettingsError) as err:
+        m.load_env(environ)
+    assert err.value.variable == name
+    assert all(v not in str(err.value) for k, v in ENV.items() if k != name)
+
+
+def test_missing_environment_exits_2_with_one_line(capsys):
+    environ = {k: v for k, v in ENV.items() if k != "SYNC_BUCKET"}
+    assert m.main(["status"], environ=environ, wire=lambda s: pytest.fail("must not wire")) == 2
+    err = capsys.readouterr().err.strip().splitlines()
+    assert err == ["Controller not started: missing environment variable SYNC_BUCKET"]
+
+
+# ---- sub-commands -------------------------------------------------------------------------------------------------------------
+
+def test_help_lists_the_sub_commands(capsys):
+    with pytest.raises(SystemExit) as exit_info:
+        m.main(["--help"])
+    assert exit_info.value.code == 0
+    out = capsys.readouterr().out
+    assert all(name in out for name in ("start-run", "run", "status", "approve-load"))
+
+
+def test_start_run_prints_run_id(fakes, capsys):
+    assert cli(fakes, "start-run", "--phase", "migration", "--manifest-sha256", "ef" * 32) == 0
+    assert capsys.readouterr().out.strip() == "started run=R20261123120000"
+    assert fakes.state.runs["R20261123120000"].manifest_sha256 == "ef" * 32
+    assert len(fakes.queue.sent) == 4
+
+
+def test_start_run_refused_while_active_exits_2_one_line(fakes, capsys):
+    cli(fakes, "start-run", "--phase", "migration")
+    capsys.readouterr()
+    assert cli(fakes, "start-run", "--phase", "migration") == 2
+    captured = capsys.readouterr()
+    assert captured.err.strip().splitlines() == ["start-run refused: RUN_ACTIVE"] and captured.out == ""
+
+
+def test_start_run_delta_not_available_yet(capsys):
+    assert m.main(["start-run", "--phase", "delta"], environ=ENV, wire=lambda s: pytest.fail("must not wire")) == 2
+    assert capsys.readouterr().err.strip().splitlines() == ["start-run refused: phase delta is not available yet"]
+
+
+def test_status_prints_counts_only(fakes, capsys):
+    agent = FakeAgent(fakes.queue, fakes.objects)
+    fakes.controller.start_run(None)
+    agent.answer()
+    fakes.controller.tick()
+    capsys.readouterr()
+    assert cli(fakes, "status") == 0
+    out = capsys.readouterr().out
+    assert out.startswith("run=R20261123120000 phase=migration status=extracting")
+    assert "batches=1" in out and "outstanding_commands=2" in out and "step=pm sent=1" in out
+    assert "9000" not in out and "PMX" not in out    # neither profile ids nor PM PatientIds
+    assert patients_csv_gz() not in out.encode()
+
+
+def test_status_of_unknown_run_exits_2(fakes, capsys):
+    assert cli(fakes, "status", "--run", "R19990101000000") == 2
+    assert capsys.readouterr().err.strip() == "status refused: NO_RUN"
+
+
+def test_approve_load_cli(fakes, capsys):
+    fakes.state.loads["L003"] = Load("L003", "awaiting_approval", {}, None, None, 0)
+    fakes.objects.put(f"{CLIENT}/athena-loads/L003/patients.csv", b"synthetic")
+    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 0
+    assert capsys.readouterr().out.strip() == "approved load=L003 files=1"
+    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 2
+    assert capsys.readouterr().err.strip() == "approve-load refused: NOT_AWAITING_APPROVAL"
+
+
+def test_run_returns_the_loop_exit_code(fakes):
+    fakes.controller.run_forever = lambda stop: 3
+    assert cli(fakes, "run") == 3
+
+
+def test_unexpected_error_exits_1_with_class_name_only(fakes, capsys):
+    def broken(run_id):
+        raise ValueError("PMX900001 leaked text")
+
+    fakes.controller.status = broken
+    assert cli(fakes, "status") == 1
+    captured = capsys.readouterr()
+    assert "ValueError" in captured.err and "PMX" not in captured.err + captured.out
+
+
+def test_wiring_failure_exits_2_with_class_name_only(capsys):
+    def wire(settings):
+        raise ImportError("secret-ish detail")
+
+    assert m.main(["status"], environ=ENV, wire=wire) == 2
+    err = capsys.readouterr().err
+    assert "ImportError" in err and "secret-ish" not in err
+
+
+# ---- adapters -----------------------------------------------------------------------------------------------------------------
+
+class FakeSqs:
+    def __init__(self):
+        self.calls: list[tuple[str, dict]] = []
+
+    def send_message(self, **kw):
+        self.calls.append(("send", kw))
+
+    def receive_message(self, **kw):
+        self.calls.append(("receive", kw))
+        return {"Messages": [{"Body": "b1", "ReceiptHandle": "rh1"}]}
+
+    def delete_message(self, **kw):
+        self.calls.append(("delete", kw))
+
+
+def test_sqs_queue_sends_commands_and_reads_results():
+    sqs = FakeSqs()
+    queue = m.SqsQueue(sqs, ENV["SYNC_COMMAND_QUEUE_URL"], ENV["SYNC_RESULT_QUEUE_URL"])
+    command = Command("c1", "R1", "ping", {}, "2026-11-23T12:00:00Z")
+    queue.send(command)
+    assert queue.receive(10, 20) == [svc.Message("b1", "rh1")]
+    queue.delete("rh1")
+    assert sqs.calls == [
+        ("send", {"QueueUrl": ENV["SYNC_COMMAND_QUEUE_URL"], "MessageBody": encode(command)}),
+        ("receive", {"QueueUrl": ENV["SYNC_RESULT_QUEUE_URL"], "MaxNumberOfMessages": 10, "WaitTimeSeconds": 20}),
+        ("delete", {"QueueUrl": ENV["SYNC_RESULT_QUEUE_URL"], "ReceiptHandle": "rh1"}),
+    ]
+
+
+@pytest.fixture
+def s3():
+    client = boto3.client("s3", region_name="us-east-1", aws_access_key_id="k", aws_secret_access_key="s")
+    with Stubber(client) as stub:
+        yield client, stub
+        stub.assert_no_pending_responses()
+
+
+def test_s3_objects_read_list_copy_head(s3):
+    client, stub = s3
+    data = b"synthetic body"
+    stub.add_response("get_object", {"Body": StreamingBody(io.BytesIO(data), len(data))}, {"Bucket": BUCKET, "Key": "a/k1"})
+    stub.add_response("list_objects_v2", {"Contents": [{"Key": "a/k1"}], "IsTruncated": True, "NextContinuationToken": "t"},
+                      {"Bucket": BUCKET, "Prefix": "a/"})
+    stub.add_response("list_objects_v2", {"Contents": [{"Key": "a/k2"}], "IsTruncated": False},
+                      {"Bucket": BUCKET, "Prefix": "a/", "ContinuationToken": "t"})
+    stub.add_response("list_objects_v2", {"IsTruncated": False}, {"Bucket": BUCKET, "Prefix": "b/"})
+    stub.add_response("copy_object", {},
+                      {"Bucket": BUCKET, "Key": "a/approved/k1", "CopySource": {"Bucket": BUCKET, "Key": "a/k1"}})
+    stub.add_response("head_object", {"ContentLength": 3}, {"Bucket": BUCKET, "Key": "a/k1", "ChecksumMode": "ENABLED"})
+    objects = m.S3Objects(client, BUCKET)
+    assert objects.read("a/k1") == data
+    assert objects.keys("a/") == ["a/k1", "a/k2"]
+    assert objects.keys("b/") == []
+    objects.copy("a/k1", "a/approved/k1")
+    assert objects.head_object(Bucket=BUCKET, Key="a/k1", ChecksumMode="ENABLED")["ContentLength"] == 3
+
+
+def test_build_controller_uses_timeouts_and_region():
+    ctl = m.build_controller(m.load_env(ENV))
+    clients = [ctl._queue._sqs, ctl._objects._s3, ctl._state._ddb]
+    for client in clients:
+        config = client.meta.config
+        assert (config.connect_timeout, config.read_timeout) == (10, 60)
+        assert config.retries == {"mode": "standard", "total_max_attempts": 3}
+        assert client.meta.region_name == "us-east-1"
+    assert [c.meta.service_model.service_name for c in clients] == ["sqs", "s3", "dynamodb"]

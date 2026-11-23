@@ -15,6 +15,7 @@ import io
 import logging
 import re
 import zlib
+from collections import Counter
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -23,7 +24,7 @@ from typing import Any, Protocol
 from oregon_sync.common import keys
 from oregon_sync.common.protocol import PROTOCOL_VERSION, Command, ProtocolError, Result, decode_result
 from oregon_sync.controller import planner, results
-from oregon_sync.controller.items import BOOTSTRAP_KINDS, Batch, PatientState, Run, bump
+from oregon_sync.controller.items import BOOTSTRAP_KINDS, STEP_STATUSES, STEPS, Batch, Load, PatientState, Run, bump
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.verify import verify_artifact
 
@@ -39,6 +40,8 @@ PATIENT_HEADER = ["patient_profile_id", "patient_id", "included"]
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _WATERMARK = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")  # the agent's EhrSource.server_time() format
 _PROFILE_ID = re.compile(r"[0-9]{1,18}")
+_LOAD_ID = re.compile(r"L[0-9]{3,}")
+_APPROVER = re.compile(r"[A-Za-z0-9 ._@-]{1,64}")
 
 
 class ControllerError(RuntimeError):
@@ -101,6 +104,10 @@ class StateStorePort(Protocol):
     def get_mark(self, name: str) -> str | None: ...
 
     def set_mark(self, name: str, value: str, expected: str | None) -> None: ...
+
+    def get_load(self, load_id: str) -> Load | None: ...
+
+    def put_load(self, load: Load, expected_version: int | None) -> None: ...
 
     def get_active_run_id(self) -> str | None: ...
 
@@ -418,6 +425,55 @@ class Controller:
         if updated != run:
             self._state.put_run(bump(replace(updated, version=run.version)), run.version)
             log.info("stage_done run=%s from=%s to=%s", run.run_id, run.status, updated.status)
+
+    # ---- operator commands --------------------------------------------------------------------------------------------------
+
+    def status(self, run_id: str | None) -> list[str]:
+        """Counts only (no patient ids): run, batches by step status, outstanding commands, bootstrap progress and marks."""
+        run = self._state.get_run(run_id) if run_id is not None else self._active_run()
+        if run is None and run_id is not None:
+            raise ControllerError("NO_RUN")
+        marks = f"mark_pm={self._state.get_mark('pm')} mark_ehr={self._state.get_mark('ehr')}"
+        if run is None:
+            return ["run=none", marks]
+        batches = self._state.batches(run.run_id)
+        lines = [f"run={run.run_id} phase={run.phase} status={run.status} started_at={run.started_at}", f"batches={len(batches)}"]
+        for step in STEPS:
+            counts = Counter(b.steps[step] for b in batches if step in b.steps)
+            if counts:
+                lines.append(f"step={step} " + " ".join(f"{s}={counts[s]}" for s in STEP_STATUSES if counts[s]))
+        outstanding = len(run.bootstrap) + planner.outstanding(batches)
+        lines += [
+            f"outstanding_commands={outstanding} bootstrap_outstanding={len(run.bootstrap)}",
+            f"bootstrap_done={','.join(sorted(run.bootstrap_done))}",
+            f"{marks} pending_marks={','.join(sorted(run.pending_marks))}",
+            f"last_result_at={_iso(run.last_result_at)}",
+        ]
+        return lines
+
+    def approve_load(self, load_id: str, by: str) -> int:
+        """Server-side copies of <client>/athena-loads/<load>/ (minus approved/) into its approved/ folder, then the load is
+        marked approved (conditional put). Copies are idempotent, so a retry after a partial failure is safe. Returns the file
+        count."""
+        if not _LOAD_ID.fullmatch(load_id):
+            raise ControllerError("BAD_LOAD_ID")
+        if not _APPROVER.fullmatch(by):
+            raise ControllerError("BAD_APPROVER")
+        load = self._state.get_load(load_id)
+        if load is None:
+            raise ControllerError("NO_LOAD")
+        if load.status != "awaiting_approval":
+            raise ControllerError("NOT_AWAITING_APPROVAL")
+        prefix = f"{self._client}/athena-loads/{load_id}/"
+        files = [k for k in self._objects.keys(prefix) if not k.startswith(prefix + "approved/")]
+        if not files:
+            raise ControllerError("EMPTY_LOAD")
+        for key in files:
+            self._objects.copy(key, prefix + "approved/" + key.removeprefix(prefix))
+        approved = bump(replace(load, status="approved", approved_by=by, approved_at=_iso(self._now())))
+        self._state.put_load(approved, load.version)
+        log.info("load_approved load=%s files=%d", load_id, len(files))  # the approver's name is not logged
+        return len(files)
 
     def _resend_bootstrap(self, run: Run, now: float) -> None:
         """Same ids again (the agent's journal answers a finished command from its journal): repairs a lost or unsent command."""
