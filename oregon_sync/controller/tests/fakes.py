@@ -13,6 +13,7 @@ from botocore.exceptions import ClientError
 from oregon_sync.common import keys
 from oregon_sync.common.protocol import Artifact, Command, Result, encode
 from oregon_sync.controller import service as svc
+from oregon_sync.controller.box import LoadCount
 from oregon_sync.controller.items import Load, Run, StateError, validate_batch, validate_run
 from oregon_sync.controller.state import StaleState
 
@@ -165,6 +166,27 @@ class FakeState:
         if self.active != expected:
             raise StaleState(("ACTIVE#run", "STATE"))
         self.active = run_id
+
+
+class FakeBox:
+    """The staging box: records each load (batch id, patient ids, include_reference); `fail` holds BoxErrors raised by the next
+    loads, one per call. Counts: one PM row per patient, two EHR rows (one of them with a value nulled by conversion)."""
+
+    def __init__(self):
+        self.loads: list[tuple[str, tuple[int, ...], bool]] = []
+        self.ensured = 0
+        self.fail: list[Exception] = []
+
+    def ensure_running(self) -> None:
+        self.ensured += 1
+
+    def load_batch(self, client, run_id, batch_id, patient_profile_ids, include_reference):
+        assert client == CLIENT
+        self.loads.append((batch_id, tuple(patient_profile_ids), include_reference))
+        if self.fail:
+            raise self.fail.pop(0)
+        n = len(patient_profile_ids)
+        return {"PatientProfile": LoadCount(n, n, 0), "ehr_s01_problems": LoadCount(2, 2, 1)}
 
 
 class Clock:
