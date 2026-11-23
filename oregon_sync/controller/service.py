@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_result
-from oregon_sync.controller import planner, results
+from oregon_sync.controller import marks, planner, results
 from oregon_sync.controller.bootstrap import Bootstrap, Outcome, bootstrap_command
 from oregon_sync.controller.items import BOOTSTRAP_KINDS, Batch, Load, PatientState, Run, bump, resumed, utc_iso
 from oregon_sync.controller.operator import ControllerError
@@ -128,8 +128,9 @@ class Controller:
             raise ControllerError("BAD_MANIFEST_SHA256")
         active_id = self._state.get_active_run_id()
         active = self._state.get_run(active_id) if active_id is not None else None
-        if self._state.get_mark("migration_done") is not None:
-            raise ControllerError("MIGRATION_DONE")
+        if self._state.get_mark("migration_done") is not None or (
+                active is not None and active.phase == "migration" and active.status == "delivered"):
+            raise ControllerError("MIGRATION_DONE")   # delivered: approve-load's marks may still be missing after a crash
         if active is not None and active.phase == "migration" and active.status == "awaiting_approval":
             raise ControllerError("MIGRATION_AWAITING_APPROVAL")
         if active is not None and active.status not in TERMINAL:
@@ -176,17 +177,6 @@ class Controller:
             log.error("controller_stopped code=%s", type(exc).__name__)
             return 1
         return 0
-
-    def commit_marks(self, run: Run) -> None:
-        """Called by the stage seam when a run reaches awaiting_approval (its load is built): writes each pending mark
-        compare-and-set. No mark moves backwards: the EHR watermark (fixed ISO format) and the PM snapshot run id (R + UTC
-        timestamp) both order as strings, and a value already stored is skipped (idempotent)."""
-        for name, value in sorted(run.pending_marks.items()):
-            current = self._state.get_mark(name)
-            if current is not None and current >= value:
-                continue
-            self._state.set_mark(name, value, current)
-            log.info("mark_committed run=%s mark=%s", run.run_id, name)
 
     def tick(self) -> int | None:
         """One iteration: apply the waiting results, then move the active run on. Returns an exit code to stop with, else None."""
@@ -297,8 +287,9 @@ class Controller:
 
     def _run_stage(self, run: Run) -> None:
         """Stage seam (M5/M6): the stage registered for the run's status gets the run; a changed run it returns is stored.
-        Order: pending marks (a run that reached awaiting_approval has built its load) -> run. A lost run write re-runs the
-        stage and commit_marks is idempotent. (The migration_done mark is approve-load's.)"""
+        A run that ends `empty` (a delta with nothing to send) has no approval: its marks (marks.commit_run_marks, with its
+        empty load as last_load) are committed before the run write - a lost run write re-runs the stage and the marks are
+        idempotent. Every other run's marks move with approve-load."""
         stage = self._stages.get(run.status)
         if stage is None:
             if self._unstaged != (run.run_id, run.status):
@@ -308,7 +299,7 @@ class Controller:
         updated = stage(run)
         if updated == run:
             return
-        if updated.status == "awaiting_approval":
-            self.commit_marks(updated)
+        if updated.status == "empty":
+            marks.commit_run_marks(self._state, updated, updated.load_id)
         self._state.put_run(bump(replace(updated, version=run.version)), run.version)
         log.info("stage_done run=%s from=%s to=%s", run.run_id, run.status, updated.status)

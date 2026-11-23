@@ -28,8 +28,8 @@ from oregon_sync.controller.planner import batch_order
 if TYPE_CHECKING:
     from oregon_sync.controller.service import ObjectStore, StateStorePort
 
-MAX_LOAD_ATTEMPTS = 3          # consecutive failed loads of one batch before the run is failed
-LOAD_BACKOFF_S = (300, 900)    # wait after the 1st / 2nd failed load (SQL Server still starting, stage init not run yet)
+MAX_LOAD_ATTEMPTS = 4                # consecutive failed loads of one batch before the run is failed
+LOAD_BACKOFF_S = (300, 900, 2700)    # wait after the 1st / 2nd / 3rd failed load (SQL Server starting, stage init not run)
 BUILD_RETRY_S = (60, 300, 900)  # wait after the 1st / 2nd / every later transient build error
 # AWS error codes / exception classes worth retrying later (the same idea as the agent's uploader.is_transient)
 TRANSIENT_CODES = frozenset({

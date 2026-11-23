@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from oregon_sync.controller import loads, planner
+from oregon_sync.controller import loads, marks, planner
 from oregon_sync.controller.items import STEP_STATUSES, STEPS, Load, Run, bump, resumed, utc_iso
 
 if TYPE_CHECKING:
@@ -116,30 +116,35 @@ class Operator:
         return load
 
     def approve_load(self, load_id: str, by: str, allow_unbalanced: bool = False) -> int:
-        """Server-side copies of exactly the athena files recorded on the load (load.files; never _hashes/, the
-        reconciliation or a stale key of an interrupted build) into its approved/ folder; then, for a migration run's load,
-        the migration_done mark; then the load is marked approved (conditional put). Refused: LOAD_UNBALANCED unless
-        allow_unbalanced, RUN_FAILED when its run was failed (e.g. fail-run). Copies and the mark are idempotent, so a retry
-        after a partial failure is safe. Returns the file count."""
+        """Delivers a load, in four retry-safe steps: (1) server-side copies of exactly the athena files recorded on the load
+        (load.files; never _hashes/, _state/, the reconciliation or a stale key of an interrupted build) into its approved/
+        folder; (2) the load approved; (3) its run delivered; (4) the run's marks (pending pm / ehr, last_load = this load,
+        migration_done for a migration run - marks.commit_run_marks). Each step is idempotent and approving a load that is
+        already approved finishes the steps a crash left undone. Refused before step 1: LOAD_UNBALANCED unless
+        allow_unbalanced, RUN_FAILED when its run was failed (e.g. fail-run), EMPTY_LOAD. Returns the file count."""
         load = self._decidable_load(load_id, by)
-        if load.status != "awaiting_approval":
+        if load.status not in ("awaiting_approval", "approved"):
             raise ControllerError("NOT_AWAITING_APPROVAL")
-        if not load.balanced and not allow_unbalanced:
-            raise ControllerError("LOAD_UNBALANCED")
         run = self._state.get_run(load.run_id) if load.run_id is not None else None
-        if run is not None and run.status == "failed":
-            raise ControllerError("RUN_FAILED")
-        if not load.files:
-            raise ControllerError("EMPTY_LOAD")
-        prefix = loads.load_prefix(self._client, load_id)
-        for name in sorted(load.files):
-            self._objects.copy(prefix + name, prefix + "approved/" + name)
-        if run is not None and run.phase == "migration" and self._state.get_mark("migration_done") is None:
-            self._state.set_mark("migration_done", run.run_id, None)
-            log.info("migration_done run=%s load=%s", run.run_id, load_id)
-        approved = bump(replace(load, status="approved", approved_by=by, approved_at=utc_iso(self._now())))
-        self._state.put_load(approved, load.version)
-        log.info("load_approved load=%s files=%d balanced=%s", load_id, len(load.files), load.balanced)  # no approver name
+        if load.status == "awaiting_approval":
+            if not load.balanced and not allow_unbalanced:
+                raise ControllerError("LOAD_UNBALANCED")
+            if run is not None and run.status == "failed":
+                raise ControllerError("RUN_FAILED")
+            if not load.files:
+                raise ControllerError("EMPTY_LOAD")
+            prefix = loads.load_prefix(self._client, load_id)
+            for name in sorted(load.files):
+                self._objects.copy(prefix + name, prefix + "approved/" + name)
+            self._state.put_load(bump(replace(load, status="approved", approved_by=by, approved_at=utc_iso(self._now()))),
+                                 load.version)
+            log.info("load_approved load=%s files=%d balanced=%s", load_id, len(load.files), load.balanced)  # no name
+        if run is not None and run.status == "awaiting_approval" and run.load_id == load_id:
+            run = bump(replace(run, status="delivered"))
+            self._state.put_run(run, run.version - 1)
+            log.info("run_delivered run=%s load=%s", run.run_id, load_id)
+        if run is not None and run.status == "delivered":
+            marks.commit_run_marks(self._state, run, load_id)
         return len(load.files)
 
     def reject_load(self, load_id: str, by: str, reason: str) -> Load:

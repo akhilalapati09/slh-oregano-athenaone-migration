@@ -67,7 +67,7 @@ def test_approve_load_copies_only_that_load(env):
 
 @pytest.mark.parametrize("load_id,by,status,code", [
     ("L001", "Ops Reviewer", "building", "NOT_AWAITING_APPROVAL"),
-    ("L001", "Ops Reviewer", "approved", "NOT_AWAITING_APPROVAL"),
+    ("L001", "Ops Reviewer", "rejected", "NOT_AWAITING_APPROVAL"),
     ("L009", "Ops Reviewer", None, "NO_LOAD"),
     ("L001", "x" * 65, "awaiting_approval", "BAD_APPROVER"),
     ("L001", "", "awaiting_approval", "BAD_APPROVER"),
@@ -285,7 +285,8 @@ def test_approve_load_skips_hash_manifests_and_the_reconciliation(env):
 # ---- fix round 1: approve exactly the load's files, only a balanced load, migration_done on approval -----------------------
 
 def migration_awaiting(env, phase: str = "migration", status: str = "awaiting_approval") -> Run:
-    run = Run("R20261123120000", phase, status, "L001", "2026-11-23T12:00:00Z", 8, etl_run=7)
+    run = Run("R20261123120000", phase, status, "L001", "2026-11-23T12:00:00Z", 8, etl_run=7,
+              pending_marks={"pm": "R20261123120000"})
     env.state.runs[run.run_id] = run
     env.state.active = run.run_id
     awaiting(env, "L001", files={"demographicsmatch.csv": 4}, run_id=run.run_id)
@@ -313,20 +314,56 @@ def test_approve_load_refuses_an_unbalanced_load_unless_allowed(env, balanced):
     assert env.state.loads["L001"].status == "approved"
 
 
-def test_approving_a_migration_load_writes_the_migration_done_mark_before_the_load_status(env):
+def test_approving_a_load_delivers_its_run_and_commits_its_marks(env):
     run = migration_awaiting(env)
-    env.state.crash_on.add("put_load")                                  # killed after the mark, before the load write
+    env.operator().approve_load("L001", "Ops Reviewer")
+    assert env.state.loads["L001"].status == "approved" and env.state.runs[run.run_id].status == "delivered"
+    assert env.state.marks == {"pm": run.run_id, "last_load": "L001", "migration_done": run.run_id}
+
+
+@pytest.mark.parametrize("crash_on", ["put_load", "put_run", "set_mark"])
+def test_approve_load_is_retry_safe_after_a_crash_between_any_two_steps(env, crash_on):
+    run = migration_awaiting(env)
+    if crash_on == "set_mark":
+        real = env.state.set_mark
+
+        def dying(name, value, expected):
+            env.state.set_mark = real
+            raise RuntimeError("killed")
+
+        env.state.set_mark = dying
+    else:
+        env.state.crash_on.add(crash_on)
     with pytest.raises(RuntimeError):
         env.operator().approve_load("L001", "Ops Reviewer")
-    assert env.state.marks == {"migration_done": run.run_id} and env.state.loads["L001"].status == "awaiting_approval"
-    env.operator().approve_load("L001", "Ops Reviewer")                  # the retry is safe: the mark is already there
-    assert env.state.marks == {"migration_done": run.run_id} and env.state.loads["L001"].status == "approved"
+    expected_load = "awaiting_approval" if crash_on == "put_load" else "approved"
+    expected_run = "delivered" if crash_on == "set_mark" else "awaiting_approval"
+    assert env.state.loads["L001"].status == expected_load and env.state.runs[run.run_id].status == expected_run
+    assert env.state.marks == {}                                   # marks come last
+    assert env.operator().approve_load("L001", "Ops Reviewer") == 1   # the retry finishes the remaining steps
+    assert env.state.loads["L001"].status == "approved" and env.state.runs[run.run_id].status == "delivered"
+    assert env.state.marks == {"pm": run.run_id, "last_load": "L001", "migration_done": run.run_id}
+
+
+def test_approving_again_after_delivery_changes_nothing(env):
+    migration_awaiting(env)
+    env.operator().approve_load("L001", "Ops Reviewer")
+    before = (dict(env.state.loads), dict(env.state.runs), dict(env.state.marks), len(env.objects.copies))
+    env.operator().approve_load("L001", "Ops Reviewer")
+    assert before == (dict(env.state.loads), dict(env.state.runs), dict(env.state.marks), len(env.objects.copies))
 
 
 def test_approving_a_delta_load_writes_no_migration_done_mark(env):
-    migration_awaiting(env, phase="delta")
+    run = migration_awaiting(env, phase="delta")
     env.operator().approve_load("L001", "Ops Reviewer")
-    assert env.state.marks == {}
+    assert env.state.marks == {"pm": run.run_id, "last_load": "L001"}
+
+
+def test_rejecting_a_load_leaves_every_mark_untouched(env):
+    migration_awaiting(env)
+    env.state.marks = {"pm": "R20261101000000", "last_load": "L000"}
+    env.operator().reject_load("L001", "Ops Reviewer", "WRONG_ETL_RUN")
+    assert env.state.marks == {"pm": "R20261101000000", "last_load": "L000"}
 
 
 def test_approve_load_refuses_the_load_of_a_failed_run(env):

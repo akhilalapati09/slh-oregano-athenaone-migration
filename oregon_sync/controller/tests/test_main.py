@@ -143,8 +143,8 @@ def test_approve_load_cli(fakes, capsys):
     assert capsys.readouterr().err.strip() == "approve-load refused: LOAD_UNBALANCED"
     assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer", "--allow-unbalanced") == 0
     assert capsys.readouterr().out.strip() == "approved load=L003 files=1"
-    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 2
-    assert capsys.readouterr().err.strip() == "approve-load refused: NOT_AWAITING_APPROVAL"
+    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 0          # repeatable: finishes the steps
+    assert capsys.readouterr().out.strip() == "approved load=L003 files=1"
 
 
 def test_etl_done_cli(fakes, capsys):

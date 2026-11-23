@@ -10,7 +10,7 @@ import logging
 import pytest
 
 from oregon_sync.common.protocol import Result, encode
-from oregon_sync.controller import planner, stages
+from oregon_sync.controller import marks, planner, stages
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.items import Run
 from oregon_sync.controller.operator import ControllerError
@@ -80,6 +80,15 @@ def test_start_run_refused_while_a_migration_run_is_in_progress_or_awaits_approv
         env.controller().start_run(None)
     assert err.value.code == code
     assert len(env.state.runs) == 1 and len(env.queue.sent) == 4
+
+
+def test_a_delivered_migration_run_refuses_a_new_migration_before_its_marks_are_written(env):
+    first = env.controller().start_run(None)        # approve-load was killed after the run write, before the marks
+    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status="delivered", load_id="L001")
+    env.clock.t += 60
+    with pytest.raises(ControllerError) as err:
+        env.controller().start_run(None)
+    assert err.value.code == "MIGRATION_DONE"
 
 
 @pytest.mark.parametrize("failed_in", ["loading", "approval", "operator"])
@@ -277,19 +286,13 @@ def to_awaiting(run: Run) -> Run:
     return dataclasses.replace(run, status="awaiting_approval", load_id="L001")
 
 
-def test_pending_marks_are_committed_with_the_move_to_awaiting_approval(env):
+def test_pending_marks_are_not_committed_when_the_load_is_built(env):
     ctl = bootstrap(env)
     env.agent.answer()
     ctl.tick()
-    run_id = env.state.active
-    env.state.runs[run_id] = dataclasses.replace(run_of(env), status="building")
-    staged = env.controller({"building": to_awaiting})
-    env.state.stale_on.add("put_run")               # the run write loses: the marks are already committed (idempotent)
-    staged.tick()
-    assert run_of(env).status == "building" and env.state.marks == {"pm": run_id, "ehr": WATERMARK}
-    staged.tick()
-    assert run_of(env).status == "awaiting_approval"
-    assert env.state.marks == {"pm": run_id, "ehr": WATERMARK}
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="building")
+    env.controller({"building": to_awaiting}).tick()
+    assert run_of(env).status == "awaiting_approval" and env.state.marks == {}   # approve-load commits them
 
 
 def test_marks_are_not_committed_while_the_load_is_not_built(env):
@@ -488,28 +491,47 @@ def test_run_forever_logs_class_name_and_returns_1(env, caplog):
 
 # ---- marks --------------------------------------------------------------------------------------------------------------------
 
+def delta_view(env) -> Run:
+    return dataclasses.replace(run_of(env), phase="delta")      # marks of a delta run: no migration_done
+
+
 def test_commit_marks_writes_pending_marks(env):
-    ctl = bootstrap(env)
-    ctl.commit_marks(run_of(env))
+    bootstrap(env)
+    marks.commit_run_marks(env.state, delta_view(env), None)
     assert env.state.marks == {"pm": run_of(env).run_id, "ehr": WATERMARK}
-    ctl.commit_marks(run_of(env))                # idempotent
+    marks.commit_run_marks(env.state, delta_view(env), None)      # idempotent
     assert env.state.marks == {"pm": run_of(env).run_id, "ehr": WATERMARK}
 
 
 def test_commit_marks_never_moves_ehr_watermark_backwards(env):
     later = "2026-12-01T00:00:00"
     env.state.marks = {"ehr": later, "pm": "R20261101000000"}
-    ctl = bootstrap(env)
-    ctl.commit_marks(run_of(env))
+    bootstrap(env)
+    marks.commit_run_marks(env.state, delta_view(env), None)
     assert env.state.marks == {"ehr": later, "pm": run_of(env).run_id}
 
 
 def test_commit_marks_never_moves_pm_mark_backwards(env):
     later = "R20261201000000"                       # a later run's snapshot is already committed
     env.state.marks = {"pm": later}
-    ctl = bootstrap(env)
-    ctl.commit_marks(run_of(env))
+    bootstrap(env)
+    marks.commit_run_marks(env.state, delta_view(env), None)
     assert env.state.marks == {"pm": later, "ehr": WATERMARK}
+
+
+def test_commit_marks_sets_last_load_numerically_and_migration_done_last(env):
+    bootstrap(env)
+    env.state.marks["last_load"] = "L999"
+    marks.commit_run_marks(env.state, delta_view(env), "L1000")    # L1000 > L999 although "L1000" < "L999" as text
+    assert env.state.marks["last_load"] == "L1000"
+    marks.commit_run_marks(env.state, delta_view(env), "L998")
+    assert env.state.marks["last_load"] == "L1000" and "migration_done" not in env.state.marks
+    order = []
+    real = env.state.set_mark
+    env.state.set_mark = lambda name, value, expected: (order.append(name), real(name, value, expected))
+    env.state.marks = {}
+    marks.commit_run_marks(env.state, run_of(env), "L001")         # a migration run
+    assert order == ["ehr", "pm", "last_load", "migration_done"]
 
 
 # ---- concurrent start-run -----------------------------------------------------------------------------------------------------
@@ -560,7 +582,7 @@ def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
     ctl.tick()                                       # load built
     run = run_of(env)
     assert (run.status, run.load_id, run.etl_run) == ("awaiting_approval", "L001", 7)
-    assert env.state.marks == {"pm": run.run_id, "ehr": WATERMARK}          # migration_done only once approved
+    assert env.state.marks == {}                                    # every mark moves on approval
     prefix = f"{CLIENT}/athena-loads/L001/"
     recon = json.loads(env.objects.data[prefix + "reconciliation.json"])
     assert recon["balanced"] is True and recon["batches"] == 3 and recon["patients"] == 1300
@@ -572,7 +594,8 @@ def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
     approved = sorted(k.removeprefix(prefix + "approved/") for k in env.objects.keys(prefix + "approved/"))
     assert copied == len(approved) and "clinical/EHR_S01_problems.csv" in approved and "demographicsmatch.csv" in approved
     assert not any(n.startswith("_hashes/") or n == "reconciliation.json" for n in approved)
-    assert env.state.loads["L001"].status == "approved" and env.state.marks["migration_done"] == run.run_id
+    assert env.state.loads["L001"].status == "approved" and run_of(env).status == "delivered"
+    assert env.state.marks == {"pm": run.run_id, "ehr": WATERMARK, "last_load": "L001", "migration_done": run.run_id}
     env.clock.t += 60
     with pytest.raises(ControllerError) as err:
         ctl.start_run(None)

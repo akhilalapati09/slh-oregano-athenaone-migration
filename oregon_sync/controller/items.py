@@ -24,7 +24,7 @@ PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
 LOAD_COUNT_FIELDS = ("landed", "loaded", "nulled")
 LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected")
 FAILED_IN = ("loading", "approval", "operator")   # why a run is failed: a stage, a rejected load, or fail-run
-MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id"}
+MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id"}
 RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
 BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark")
 

@@ -79,7 +79,8 @@ def test_loading_moves_to_building_once_the_last_batch_is_loaded(env, ctx, box):
 
 def test_loading_box_error_is_retried_after_backoff_then_the_run_fails_after_max_attempts(env, ctx, box, caplog):
     run = loading_run(env)
-    box.fail = [BoxError("SSM_FAILED"), BoxError("BOX_NOT_READY"), BoxError("SQL_FAILED", "PatientProfile")]
+    box.fail = [BoxError("SSM_FAILED"), BoxError("BOX_NOT_READY"), BoxError("SSM_FAILED"),
+                BoxError("SQL_FAILED", "PatientProfile")]
     stage = stages.LoadingStage(ctx)
     with caplog.at_level("INFO", logger="test.stages"):
         assert stage(run) == run and env.state.batches(RUN_ID)[0].load_attempts == 1
@@ -87,8 +88,10 @@ def test_loading_box_error_is_retried_after_backoff_then_the_run_fails_after_max
         env.clock.t += stages.LOAD_BACKOFF_S[0]
         assert stage(run) == run and env.state.batches(RUN_ID)[0].load_attempts == 2
         env.clock.t += stages.LOAD_BACKOFF_S[1]
+        assert stage(run) == run and env.state.batches(RUN_ID)[0].load_attempts == 3
+        env.clock.t += stages.LOAD_BACKOFF_S[2]
         assert stage(run) == dataclasses.replace(run, status="failed", failed_in="loading")
-    assert stages.MAX_LOAD_ATTEMPTS == 3 and [b[0] for b in box.loads] == ["B0001"] * 3
+    assert stages.MAX_LOAD_ATTEMPTS == 4 and [b[0] for b in box.loads] == ["B0001"] * 4
     assert env.state.batches(RUN_ID)[0].loaded_at is None
     assert "code=SSM_FAILED" in caplog.text and "stage_load_failed run=R20261123120000 batch=B0001 code=SQL_FAILED" in caplog.text
     assert "9001" not in caplog.text                         # no patient ids in logs
@@ -109,10 +112,10 @@ def test_loading_success_resets_the_consecutive_failure_counter(env, ctx, box):
 
 def test_loading_waits_out_the_backoff_before_the_next_attempt(env, ctx, box):
     run = loading_run(env)
-    box.fail = [BoxError("SSM_FAILED"), BoxError("SSM_FAILED")]
+    box.fail = [BoxError("SSM_FAILED"), BoxError("SSM_FAILED"), BoxError("SSM_FAILED")]
     stage = stages.LoadingStage(ctx)
     stage(run)
-    assert stages.LOAD_BACKOFF_S == (300, 900)               # 5 min after the first failure, 15 min after the second
+    assert stages.LOAD_BACKOFF_S == (300, 900, 2700)         # 5, 15, 45 minutes after the 1st, 2nd, 3rd failure
     env.clock.t += 299
     assert stage(run) == run and len(box.loads) == 1 and box.ensured == 1   # still waiting: no box call at all
     env.clock.t += 1
@@ -123,7 +126,13 @@ def test_loading_waits_out_the_backoff_before_the_next_attempt(env, ctx, box):
     assert len(box.loads) == 2
     env.clock.t += 1
     stage(run)
-    assert len(box.loads) == 3 and env.state.batches(RUN_ID)[0].loaded_at == env.clock.t
+    assert len(box.loads) == 3
+    env.clock.t += 2699
+    stage(run)
+    assert len(box.loads) == 3
+    env.clock.t += 1
+    stage(run)
+    assert len(box.loads) == 4 and env.state.batches(RUN_ID)[0].loaded_at == env.clock.t
 
 
 @pytest.mark.parametrize("error,code", [
@@ -283,4 +292,4 @@ def test_building_through_the_controller_commits_marks_only_with_the_built_load(
     ctl.tick()                                                               # built
     run = env.state.runs[RUN_ID]
     assert run.status == "awaiting_approval" and env.state.loads["L001"].status == "awaiting_approval"
-    assert env.state.marks == {"pm": RUN_ID}
+    assert env.state.marks == {}                                             # marks move on approval only
