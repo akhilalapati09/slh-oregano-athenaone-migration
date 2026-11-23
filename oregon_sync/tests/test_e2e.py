@@ -310,7 +310,7 @@ def scenario(h: Harness, apply_changes: Callable[[gen.Dataset, gen.Dataset], Non
     assert h.operator.approve_load("L001", REVIEWER) == len(load.files)
     assert h.run().status == "delivered" and h.state.marks["migration_done"] == migration.run_id
 
-    # ---- the source changes; the scheduler starts the first delta on the next tick (no delta_started mark yet)
+    # ---- the source changes; the scheduler starts the first delta on the next tick (no delta run yet)
     after = gen.mutate(ds)
     apply_changes(ds, after)
     delta = h.pump({"building"})
