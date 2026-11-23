@@ -23,6 +23,8 @@ is in the staging database `oregano_stage` on the box. Controller sub-commands r
 definition (`aws ecs run-task ... --overrides '{"containerOverrides":[{"name":"controller","command":[...]}]}'`), shown
 below as `controller <sub-command>`. The SQL scripts run on the box (`.\deploy.ps1 -Action shell -Client oregano`), with
 the sa password fetched on the box into `SQLCMDPASSWORD` exactly as `etl/sql/stage/00_stage_init.sql` describes.
+**Do not deploy the controller while a run is `loading` or `building`**: a deploy restarts the current batch load or load
+build from its start (restart-safe, but slow).
 
 ```
 # laptop: put the two staging scripts where the box can read them
@@ -31,20 +33,28 @@ aws s3 cp etl\sql\stage\20_appt_clinical_link.sql s3://slh-migration-files-…/o
 # box: once per box, BEFORE the first run reaches loading (the loader writes into it; re-running is harmless)
 aws s3 cp --recursive s3://slh-migration-files-…/oregano/inbound/sql/ /tmp/sql/
 sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i /tmp/sql/00_stage_init.sql
-# laptop: the ETL against the staging database; note the run number N it prints ("run N on i-...")
-python etl\run_etl.py oregano --src-db oregano_stage
-# box: appointment <-> clinical links (prints one count row per segment, counts only)
+# box, after every batch is loaded: appointment <-> clinical links (one count row per segment, counts only);
+# independent of the ETL - it does not read the link table - so before or after the next step
 sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i /tmp/sql/20_appt_clinical_link.sql
 rm -rf /tmp/sql
+# laptop: the ETL against the staging database; note the run number N it prints ("run N on i-...")
+python etl\run_etl.py oregano --src-db oregano_stage
 # the controller builds load L001 from ETL run N (refused with ETL_EXPORT_MISSING if run_N was not exported)
 controller etl-done --etl-run N
 controller status                     # status=awaiting_approval ... load_id=L001
-# review s3://slh-migration-files-…/oregano/athena-loads/L001/reconciliation.json: "balanced": true, counts per file
-controller approve-load L001 --by "<name>"   # copies the athena files to L001/approved/ (not _hashes/, not the report)
+# review s3://slh-migration-files-…/oregano/athena-loads/L001/reconciliation.json: "balanced": true, counts per file,
+# "population": not_in_run 0 for every file (an export of the wrong database or an older ETL run is not balanced)
+controller approve-load L001 --by "<name>"   # copies the load's athena files to L001/approved/ (not _hashes/, not the report)
+# or refuse it: the run becomes failed and a new migration run may be started
+controller reject-load L001 --by "<name>" --reason WRONG_ETL_RUN
 ```
-`reconciliation.json` holds counts, key columns and codes only; the files next to it are PHI. A refused build (status keeps
+`reconciliation.json` holds counts, key columns and codes only; the files next to it are PHI. `approve-load` refuses an
+unbalanced load (`LOAD_UNBALANCED`) unless `--allow-unbalanced` is given after review. A refused build (status keeps
 `etl_run=N` without a `load_id` change, controller log `load_refused ... code=...`) is fixed at its cause and confirmed with
-`controller etl-done --etl-run <new N>`. Nothing reaches athena without `approve-load`.
+`controller etl-done --etl-run N` again (the same or a newer N). A run that failed in loading (`status`: `failed_in=loading`,
+e.g. SQL Server not ready three times) goes back to loading with `controller resume` - nothing is extracted again.
+`documents.csv` lists the documents of the load; their files stay under `<client>/sync/documents/` - delivering the
+documents themselves to athena is a separate manual step. Nothing reaches athena without `approve-load`.
 
 ## EHR MRN (Clientrecordnumber file)
 athena's CRN import holds ONE category/number pair per row, so each patient gets **two rows**: custom field **Legacy Patient ID**

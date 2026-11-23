@@ -99,6 +99,27 @@ def test_linked_segments_read_columns_their_signed_off_query_outputs():
         assert segment in header_comment(), segment
 
 
+NOTE_SEGMENTS = ("S01", "S02", "S03", "S04", "S05")
+
+
+def test_s01_to_s05_take_date_and_location_from_the_note_they_were_entered_in():
+    inserts = {seg: cols for seg, cols in entry_inserts().values()}
+    for segment in NOTE_SEGMENTS:
+        assert inserts[segment][1:] == ["Client_Record_Number_1", "src_entered_in_document"], segment   # no own date
+    assert inserts["S09"] == ["src_document_id", "Client_Record_Number_1", "Document_Date_Time", "Department"]
+    text = code()
+    assert "src_db_created" not in text and "Start_Date" not in text
+    assert "n.note_id = LTRIM(RTRIM(e.note_id)) AND n.pm_patient_id = LTRIM(RTRIM(e.pm_patient_id))" in text
+    assert "e.segment IN ('S01', 'S02', 'S03', 'S04', 'S05') AND e.note_found = 0 THEN 'no_note'" in text
+    assert "no_note" in header_comment()
+
+
+def test_the_link_runs_after_staging_independently_of_the_etl_in_script_and_runbook():
+    assert "independent of the ETL" in header_comment() and "before\n   the ETL" not in header_comment()
+    runbook = (REPO / "etl" / "RUNBOOK.md").read_text(encoding="utf-8")
+    assert "20_appt_clinical_link.sql" in runbook and "independent of the ETL" in runbook
+
+
 def test_dates_are_converted_safely_with_the_query_output_style():
     text = code()
     assert "TRY_CONVERT(date, LEFT(n.date_text, 10), 101)" in text   # 'MM/DD/YYYY[ HH24:MI]' from Oracle TO_CHAR
@@ -110,7 +131,7 @@ def test_the_rule_counts_only_patient_appointments_that_are_not_cancelled():
     text = code()
     assert "a.ApptKind = 1" in text and "ISNULL(a.Canceled, 0) = 0" in text
     assert "HAVING COUNT(*) = 1" in text                        # a PM PatientId on two profiles links nothing
-    for outcome in ("same_day", "same_day_location", "ambiguous", "no_appointment", "no_date", "unparseable_date"):
+    for outcome in ("same_day", "same_day_location", "ambiguous", "no_appointment", "no_note", "no_date", "unparseable_date"):
         assert f"'{outcome}'" in text, outcome
 
 
@@ -122,7 +143,7 @@ def test_the_script_returns_counts_only():
     items = [i.strip() for i in re.split(r",\s*(?![^()]*\))", select_list.removeprefix("SELECT"))]
     assert items[0] == "s.segment"
     assert all(re.fullmatch(r"(COUNT|SUM)\(.*\) AS \w+", i, re.S) for i in items[1:]), items
-    assert len(items) == 9
+    assert len(items) == 10
 
 
 # ---- against SQL Server (docker) -------------------------------------------------------------------------------------------
@@ -155,7 +176,9 @@ def stage_db():
             "CREATE TABLE dbo.Appointments (AppointmentsId int PRIMARY KEY, OwnerId int, ApptKind int, Canceled smallint, "
             "ApptStart datetime, FacilityId int)",
             "CREATE TABLE ehr.ehr_s01_problems (Client_Record_Number_1 nvarchar(max), src_problem_id nvarchar(max), "
-            "src_db_created nvarchar(max), src_entered_location nvarchar(max))",
+            "src_entered_in_document nvarchar(max))",
+            "CREATE TABLE ehr.ehr_s09_documents_index (Client_Record_Number_1 nvarchar(max), src_document_id nvarchar(max), "
+            "Document_Date_Time nvarchar(max), Department nvarchar(max))",
             "CREATE TABLE ehr.ehr_s06_social_history_a (Client_Record_Number_1 nvarchar(max), src_obs_id nvarchar(max), "
             "Note_Date nvarchar(max))",
             "INSERT dbo.PatientProfile VALUES (1001, 'T1001'), (1002, 'T1002')",
@@ -188,43 +211,55 @@ def links(cur) -> list[tuple]:
     return [tuple(r) for r in cur.fetchall()]
 
 
+# counts per segment: rows, same_day, same_day_location, ambiguous, no_appointment, no_note, no_date, unparseable_date,
+# no_record_id
+
 @docker
 def test_single_same_day_appointment_links(stage_db):
     _, cur, name = stage_db
     cur.execute("INSERT dbo.Appointments VALUES (5001, 1001, 1, 0, '2026-01-15T09:00', 1), "
                 "(5002, 1001, 1, 1, '2026-01-15T11:00', 2), (5003, 1001, 2, 0, '2026-01-15T12:00', 2)")  # cancelled, block
-    cur.execute("INSERT ehr.ehr_s01_problems VALUES ('T1001', '7001', '01/15/2026 09:12', NULL)")
+    cur.execute("INSERT ehr.ehr_s09_documents_index VALUES ('T1001', 'D1', '01/15/2026 09:12', NULL)")
+    cur.execute("INSERT ehr.ehr_s01_problems VALUES ('T1001', '7001', 'D1')")                 # entered in note D1
     counts = run_link(cur, name)
-    assert links(cur) == [(5001, "S01", "7001", "same_day")]
-    assert counts["S01"] == (1, 1, 0, 0, 0, 0, 0, 0)
+    assert links(cur) == [(5001, "S01", "7001", "same_day"), (5001, "S09", "D1", "same_day")]
+    assert counts["S01"] == (1, 1, 0, 0, 0, 0, 0, 0, 0)
 
 
 @docker
-@pytest.mark.parametrize("location,expected", [(None, []), ("NEURO SOUTH", [(5012, "S01", "7002", "same_day_location")])])
+@pytest.mark.parametrize("location,expected", [
+    (None, []),
+    ("NEURO SOUTH", [(5012, "S01", "7002", "same_day_location"), (5012, "S09", "D2", "same_day_location")]),
+])
 def test_two_appointments_same_day_no_link_unless_location_decides(stage_db, location, expected):
     _, cur, name = stage_db
     cur.execute("INSERT dbo.Appointments VALUES (5011, 1002, 1, 0, '2026-02-01T09:00', 1), "
                 "(5012, 1002, 1, NULL, '2026-02-01T14:00', 2)")
-    cur.execute("INSERT ehr.ehr_s01_problems VALUES ('T1002', '7002', '02/01/2026 10:00', %s)", (location,))
+    cur.execute("INSERT ehr.ehr_s09_documents_index VALUES ('T1002', 'D2', '02/01/2026 10:00', %s)", (location,))
+    cur.execute("INSERT ehr.ehr_s01_problems VALUES ('T1002', '7002', 'D2')")
     counts = run_link(cur, name)
     assert links(cur) == expected
-    assert counts["S01"][1:3] == ((0, 1) if location else (0, 0)) and counts["S01"][3] == (0 if location else 1)
+    assert counts["S01"][1:4] == ((0, 1, 0) if location else (0, 0, 1))
 
 
 @docker
 def test_unlinked_entry_kept_patient_level(stage_db):
     _, cur, name = stage_db
     cur.execute("INSERT dbo.Appointments VALUES (5021, 1001, 1, 0, '2026-03-01T09:00', 1)")
-    cur.execute("INSERT ehr.ehr_s01_problems VALUES ('T1001', '7010', '03/02/2026 09:00', NULL), "
-                "('T1001', '7011', '', NULL), ('T1001', '7012', '31/31/2026', NULL), ('T9999', '7013', '03/01/2026', NULL)")
+    cur.execute("INSERT ehr.ehr_s09_documents_index VALUES ('T1001', 'D10', '03/02/2026 09:00', NULL), "
+                "('T9999', 'D13', '03/01/2026', NULL), ('T1001', 'D14', '31/31/2026', NULL), ('T1001', 'D15', '', NULL)")
+    cur.execute("INSERT ehr.ehr_s01_problems VALUES ('T1001', '7010', 'D10'), ('T1001', '7011', ''), "
+                "('T1001', '7012', 'D99'), ('T9999', '7013', 'D13')")     # no note id; a note not in S09
     cur.execute("INSERT ehr.ehr_s06_social_history_a VALUES ('T1001', '8001', '03/01/2026')")
-    cur.execute("SELECT (SELECT COUNT(*) FROM ehr.ehr_s01_problems), (SELECT COUNT(*) FROM ehr.ehr_s06_social_history_a)")
+    count_sql = ("SELECT (SELECT COUNT(*) FROM ehr.ehr_s01_problems), (SELECT COUNT(*) FROM ehr.ehr_s06_social_history_a), "
+                 "(SELECT COUNT(*) FROM ehr.ehr_s09_documents_index)")
+    cur.execute(count_sql)
     before = tuple(cur.fetchone())
     counts = run_link(cur, name)
     counts_again = run_link(cur, name)                          # a re-run rebuilds the same rows
-    cur.execute("SELECT (SELECT COUNT(*) FROM ehr.ehr_s01_problems), (SELECT COUNT(*) FROM ehr.ehr_s06_social_history_a)")
-    assert tuple(cur.fetchone()) == before == (4, 1)            # S01-S09 rows unchanged: nothing is dropped
+    cur.execute(count_sql)
+    assert tuple(cur.fetchone()) == before == (4, 1, 4)         # S01-S09 rows unchanged: nothing is dropped
     assert links(cur) == [(5021, "S06", "8001", "same_day")]
-    # rows, same_day, same_day_location, ambiguous, no_appointment, no_date, unparseable_date, no_record_id
-    assert counts["S01"] == (4, 0, 0, 0, 2, 1, 1, 0) and counts == counts_again
-    assert counts["S09"] == (0, 0, 0, 0, 0, 0, 0, 0)            # a segment not staged yet is reported as zero rows
+    assert counts["S01"] == (4, 0, 0, 0, 2, 2, 0, 0, 0) and counts == counts_again
+    assert counts["S09"] == (4, 0, 0, 0, 2, 0, 1, 1, 0)
+    assert counts["S02"] == (0, 0, 0, 0, 0, 0, 0, 0, 0)        # a segment not staged yet is reported as zero rows
