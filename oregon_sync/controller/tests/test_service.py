@@ -4,15 +4,20 @@ marks, driven through the in-memory fakes (tests/fakes.py) and a tiny fake agent
 from __future__ import annotations
 
 import dataclasses
+import json
+import logging
 
 import pytest
 
 from oregon_sync.common.protocol import Result, encode
-from oregon_sync.controller import planner
+from oregon_sync.controller import planner, stages
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.items import Run
 from oregon_sync.controller.operator import ControllerError
-from oregon_sync.controller.tests.fakes import OLD_MARKS, START, WATERMARK, bootstrap, run_of, silence
+from oregon_sync.controller.tests.fakes import (
+    BUCKET, CLIENT, OLD_MARKS, START, WATERMARK, FakeBox, bootstrap, run_of, silence,
+)
+from oregon_sync.controller.tests.test_loads import put_export
 
 # ---- start-run ----------------------------------------------------------------------------------------------------------------
 
@@ -529,3 +534,46 @@ def test_same_second_start_run_is_refused_as_run_active(env):
     with pytest.raises(ControllerError) as err:      # same clock second: the run id already exists
         env.controller().start_run(None)
     assert err.value.code == "RUN_ACTIVE"
+
+
+# ---- Phase 1 end to end -------------------------------------------------------------------------------------------------------
+
+def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
+    env.agent.patients = synthetic_patients(1300)    # 3 batches
+    box = FakeBox()
+    ctx = stages.StageContext(env.state, env.objects, box, env.clock, CLIENT, BUCKET, logging.getLogger("test.e2e"))
+    ctl = env.controller(stages.registry(ctx))
+    ctl.start_run(None)
+    for _ in range(10):                              # agent extracts, controller verifies
+        env.agent.answer()
+        ctl.tick()
+        if run_of(env).status != "extracting":
+            break
+    for _ in range(5):                               # one batch into staging per tick
+        if run_of(env).status != "loading":
+            break
+        ctl.tick()
+    run = run_of(env)
+    assert run.status == "building" and [b[0] for b in box.loads] == ["B0001", "B0002", "B0003"]
+    assert [b[2] for b in box.loads] == [True, False, False]
+    ctl.tick()
+    assert run_of(env).status == "building" and run_of(env).load_id is None   # waits for the operator's ETL
+    put_export(env)                                  # the operator ran etl/run_etl.py --src-db oregano_stage as ETL run 7
+    env.operator().etl_done(7, None)
+    ctl.tick()                                       # load id stored
+    ctl.tick()                                       # load built
+    run = run_of(env)
+    assert (run.status, run.load_id, run.etl_run) == ("awaiting_approval", "L001", 7)
+    assert env.state.marks == {"pm": run.run_id, "ehr": WATERMARK, "migration_done": run.run_id}
+    prefix = f"{CLIENT}/athena-loads/L001/"
+    recon = json.loads(env.objects.data[prefix + "reconciliation.json"])
+    assert recon["balanced"] is True and recon["batches"] == 3 and recon["patients"] == 1300
+    assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 1300, "rows_out": 1300, "batches": 3}
+    assert recon["staging"]["PatientProfile"] == {"landed": 1300, "loaded": 1300, "nulled": 0}
+    status = "\n".join(env.operator().status(None))
+    assert "load_id=L001" in status and "PMX" not in status
+    copied = env.operator().approve_load("L001", "Ops Reviewer")
+    approved = sorted(k.removeprefix(prefix + "approved/") for k in env.objects.keys(prefix + "approved/"))
+    assert copied == len(approved) and "clinical/EHR_S01_problems.csv" in approved and "demographicsmatch.csv" in approved
+    assert not any(n.startswith("_hashes/") or n == "reconciliation.json" for n in approved)
+    assert env.state.loads["L001"].status == "approved"

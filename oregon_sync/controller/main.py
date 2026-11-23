@@ -8,7 +8,7 @@
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
     python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
 Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
-SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE and AWS_REGION. Command output goes to stdout, logs to stderr (ids, counts, codes and
+SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE, SYNC_BOX_INSTANCE_ID and AWS_REGION. Command output goes to stdout, logs to stderr (ids, counts, codes and
 exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused request or configuration error,
 3 agent judged silent (the run is now agent_unavailable; the restarted `run` idles until the agent answers an outstanding
 command or the operator runs `resume`).
@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 
 from oregon_sync.common.protocol import Command, encode
+from oregon_sync.controller import stages
+from oregon_sync.controller.box import Box
 from oregon_sync.controller.operator import ControllerError, Operator
 from oregon_sync.controller.service import WAIT_S, Controller, Message
 from oregon_sync.controller.state import StateStore
@@ -41,6 +43,7 @@ LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 ENV_NAMES = {
     "client": "SYNC_CLIENT", "bucket": "SYNC_BUCKET", "command_queue_url": "SYNC_COMMAND_QUEUE_URL",
     "result_queue_url": "SYNC_RESULT_QUEUE_URL", "state_table": "SYNC_STATE_TABLE", "region": "AWS_REGION",
+    "box_instance_id": "SYNC_BOX_INSTANCE_ID",
 }
 
 
@@ -60,6 +63,7 @@ class Settings:
     result_queue_url: str
     state_table: str
     region: str
+    box_instance_id: str
 
 
 def load_env(environ: Mapping[str, str]) -> Settings:
@@ -140,15 +144,20 @@ class App:
 
 
 def build_app(settings: Settings) -> App:
-    """Real AWS clients (task role credentials, timeouts, standard retries); stages are registered here from M5 on."""
+    """Real AWS clients (task role credentials, timeouts, standard retries) and the M5 stages (loading, building)."""
     import boto3
     from botocore.config import Config
 
     session = boto3.session.Session(region_name=settings.region)
-    sqs, s3, ddb = (session.client(name, config=Config(**AWS_TIMEOUTS)) for name in ("sqs", "s3", "dynamodb"))
+    sqs, s3, ddb, ssm, ec2 = (session.client(name, config=Config(**AWS_TIMEOUTS))
+                              for name in ("sqs", "s3", "dynamodb", "ssm", "ec2"))
     state, objects = StateStore(ddb, settings.state_table), S3Objects(s3, settings.bucket)
     queue = SqsQueue(sqs, settings.command_queue_url, settings.result_queue_url)
-    controller = Controller(state, queue, objects, settings.client, settings.bucket, time.time, lambda: uuid.uuid4().hex, {})
+    box = Box(ssm, ec2, settings.box_instance_id, settings.bucket)
+    ctx = stages.StageContext(state, objects, box, time.time, settings.client, settings.bucket,
+                              logging.getLogger("oregon_sync.controller.stages"))
+    controller = Controller(state, queue, objects, settings.client, settings.bucket, time.time, lambda: uuid.uuid4().hex,
+                            stages.registry(ctx))
     return App(controller, Operator(state, objects, settings.client, time.time))
 
 

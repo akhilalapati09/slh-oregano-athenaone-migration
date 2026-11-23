@@ -24,6 +24,7 @@ WATERMARK = "2026-11-23T11:59:30"
 # synthetic patients: (patient_profile_id, PM PatientId, included)
 OLD_MARKS = {"ehr": "2026-11-01T00:00:00", "pm": "R20261101000000"}  # committed by an earlier run
 PATIENTS = ((900001, "PMX900001", 1), (900002, "PMX900002", 1), (900003, "", 0), (900004, "PMX900004", 0))
+EHR_PROBLEMS_HEADER = ("Record Number Category 1", "Client Record Number 1", "Last Name", "DOB", "src_problem_id")
 
 
 class FakeQueue:
@@ -248,6 +249,15 @@ class FakeAgent:
             artifacts.append(self.objects.put(keys.snapshot_key(CLIENT, cmd.run_id, "patient"), b"synthetic snapshot"))
         elif cmd.kind == "snapshot_ehr_mark":
             data = {"ehr_watermark": WATERMARK}
+        elif cmd.kind == "extract_ehr":   # one patient-level EHR output (a row per patient) and one lookup output
+            batch_id = cmd.params["batch_id"]
+            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", f"{batch_id}-{pm_id}")
+                        for pm_id in cmd.params["pm_patient_ids"]]
+            for name, header, rows in (
+                    ("EHR_S01_problems", EHR_PROBLEMS_HEADER, problems),
+                    ("EHR_S05_vitals_B", ("HDID", "NAME"), [("1", "WEIGHT")])):
+                key = keys.part_key(CLIENT, cmd.run_id, batch_id, "ehr", f"{name}.csv.gz")
+                artifacts.append(self.objects.put(key, patients_csv_gz(rows, header)))
         elif cmd.kind.startswith("extract_"):
             step = cmd.kind.removeprefix("extract_")
             key = keys.part_key(CLIENT, cmd.run_id, cmd.params["batch_id"], step, f"{step}.csv.gz")

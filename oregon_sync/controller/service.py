@@ -14,6 +14,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_result
@@ -60,6 +61,10 @@ class ObjectStore(Protocol):
 
     def head_object(self, **kwargs: Any) -> dict: ...  # the S3 call verify_artifact makes
 
+    def download(self, key: str, path: Path) -> None: ...   # streamed to a local file (the load builder)
+
+    def upload(self, path: Path, key: str) -> None: ...
+
 
 class StateStorePort(Protocol):
     def get_run(self, run_id: str) -> Run | None: ...
@@ -83,6 +88,8 @@ class StateStorePort(Protocol):
     def get_active_run_id(self) -> str | None: ...
 
     def set_active_run_id(self, run_id: str, expected: str | None) -> None: ...
+
+    def next_load_id(self) -> str: ...
 
 
 def _answers_outstanding(run: Run, batches: list[Batch], result: Result) -> bool:

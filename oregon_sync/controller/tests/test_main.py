@@ -25,6 +25,7 @@ from oregon_sync.controller.tests.fakes import (
 ENV = {
     "SYNC_CLIENT": CLIENT, "SYNC_BUCKET": BUCKET, "SYNC_COMMAND_QUEUE_URL": "https://sqs.example/1/commands",
     "SYNC_RESULT_QUEUE_URL": "https://sqs.example/1/results", "SYNC_STATE_TABLE": "acme-sync-state", "AWS_REGION": "us-east-1",
+    "SYNC_BOX_INSTANCE_ID": "i-0123456789abcdef0",
 }
 
 
@@ -59,6 +60,7 @@ def test_load_env_reads_task_definition_names():
     s = m.load_env(ENV)
     assert (s.client, s.bucket, s.state_table, s.region) == (CLIENT, BUCKET, "acme-sync-state", "us-east-1")
     assert (s.command_queue_url, s.result_queue_url) == (ENV["SYNC_COMMAND_QUEUE_URL"], ENV["SYNC_RESULT_QUEUE_URL"])
+    assert s.box_instance_id == "i-0123456789abcdef0"
 
 
 @pytest.mark.parametrize("name", sorted(ENV))
@@ -269,14 +271,25 @@ def test_s3_objects_download_streams_to_a_file_and_upload_puts_from_a_file(s3, t
     objects.upload(local, "a/athena-loads/L001/x.csv")
 
 
-def test_build_app_uses_timeouts_and_region():
+def test_build_app_uses_timeouts_and_region_and_registers_the_stages():
     app = m.build_app(m.load_env(ENV))
     ctl = app.controller
-    clients = [ctl._queue._sqs, ctl._objects._s3, ctl._state._ddb]
+    assert set(ctl._stages) == {"loading", "building"}
+    ctx = ctl._stages["loading"]._ctx
+    assert ctl._stages["building"]._ctx is ctx and (ctx.client, ctx.bucket) == (CLIENT, BUCKET)
+    assert ctx.state is ctl._state and ctx.objects is ctl._objects
+    box = ctx.box
+    assert (box._iid, box.bucket, box.stage_db) == ("i-0123456789abcdef0", BUCKET, "oregano_stage")
+    clients = [ctl._queue._sqs, ctl._objects._s3, ctl._state._ddb, box._ssm, box._ec2]
     assert app.operator._state is ctl._state and app.operator._objects is ctl._objects
     for client in clients:
         config = client.meta.config
         assert (config.connect_timeout, config.read_timeout) == (10, 60)
         assert config.retries == {"mode": "standard", "total_max_attempts": 3}
         assert client.meta.region_name == "us-east-1"
-    assert [c.meta.service_model.service_name for c in clients] == ["sqs", "s3", "dynamodb"]
+    assert [c.meta.service_model.service_name for c in clients] == ["sqs", "s3", "dynamodb", "ssm", "ec2"]
+
+
+def test_a_bad_box_instance_id_is_a_wiring_failure(capsys):
+    assert m.main(["status"], environ=ENV | {"SYNC_BOX_INSTANCE_ID": "not-an-instance"}) == 2
+    assert "controller_not_wired code=BoxError" in capsys.readouterr().err
