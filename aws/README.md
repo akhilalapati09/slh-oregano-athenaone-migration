@@ -115,9 +115,12 @@ controller before starting the new one (`MaximumPercent 100`, `MinimumHealthyPer
 service (`DesiredCount: 0`). Two task-role actions cannot be resource-scoped and use `*` (commented in the template):
 `ssm:GetCommandInvocation`, `ec2:DescribeInstances`. The execution role also uses `*` for `ecr:GetAuthorizationToken`.
 
-**Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary` (`sync-boundary-policy.json`): even if
-the deployer is misused, a role it creates cannot be given more than the sync task needs. The deployer may create or change
-`slh-migration-*-sync-*` roles only with that boundary, cannot remove it, and has no rights on the boundary policy itself.
+**Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary`
+(`sync-boundary-policy.json`). It is account-wide for `slh-migration-*` resources (every client's sync prefixes, any `Workload=data-migration` instance, any `slh-migration-*`
+secret), so it guards against escalation to admin; it is not a per-client fence. The deployer may create or change
+`slh-migration-*-sync-*` roles only with that boundary (an explicit Deny covers every other way to grant them rights, including
+names that also match the older EC2 role pattern), cannot remove it, and has no rights on the boundary policy itself.
+Changing `PermissionsBoundaryArn` on a stack update is blocked by that Deny on purpose and needs the AWS admin.
 
 ### Admin steps (AWS administrator, once)
 1. Create the boundary managed policy `slh-migration-sync-boundary` from `aws/sync-boundary-policy.json`
@@ -125,7 +128,11 @@ the deployer is misused, a role it creates cannot be given more than the sync ta
    Do this BEFORE applying the deployer additions. The deployer is not allowed to create or edit it.
 2. Apply the new `Sync*` statements of `deployer-policy.json` to the policy of `slh-migration-deployer`.
 3. After the stack is deployed, read `AgentPolicyArn` from its outputs (`-Action sync-status`).
-4. Create IAM user `slh-migration-oregano-sync-agent` (no console access), attach `AgentPolicyArn` and nothing else.
+4. Create IAM user `slh-migration-oregano-sync-agent` (no console access), attach `AgentPolicyArn` and nothing else. Also set
+   a permissions boundary on that user, from `aws/sync-agent-boundary-policy.json` (create it first as managed policy
+   `slh-migration-sync-agent-boundary`; it allows only the agent's seven actions on `slh-migration-*` queues and the bucket's
+   `*/sync/*` prefix). The deployer can create new versions of the agent policy, so the boundary caps what the agent user
+   could ever be given.
 5. Create one access key for that user and hand it to the operator for the agent's `.env.config`. Never commit it, paste it
    in chat or e-mail it.
 
@@ -163,3 +170,8 @@ those roles with `iam:PassedToService = ecs-tasks.amazonaws.com`. ECS actions th
 `logs:DescribeLogGroups` (a list call, own statement `SyncLogGroupsDescribe`). `kms:CreateGrant|DescribeKey` is allowed on
 `*` only via `dynamodb.us-east-1.amazonaws.com` (the table uses the AWS-managed key).
 Pushing the controller image needs ECR push permissions and `ecr:GetAuthorizationToken`, which are not in these statements.
+
+### Known limitation (pre-existing)
+The older EC2 statements of the deployer policy (`IamRoleAndProfileByNamePattern` with `iam:PassRole` to EC2,
+`ec2:RunInstances`, `ssm:SendCommand`) were not changed by this work and remain a path by which the deployer identity could
+obtain broader rights. Giving them the same boundary treatment is a follow-up for the account admin.

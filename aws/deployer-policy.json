@@ -374,6 +374,23 @@
       "Resource": "arn:aws:iam::366218099789:role/slh-migration-*-sync-*"
     },
     {
+      "Sid": "SyncDenyUnboundedRoleAuthoring",
+      "Effect": "Deny",
+      "Action": [
+        "iam:CreateRole",
+        "iam:PutRolePolicy",
+        "iam:AttachRolePolicy",
+        "iam:DeleteRolePolicy",
+        "iam:DetachRolePolicy"
+      ],
+      "Resource": "arn:aws:iam::366218099789:role/slh-migration-*-sync-*",
+      "Condition": {
+        "StringNotEquals": {
+          "iam:PermissionsBoundary": "arn:aws:iam::366218099789:policy/slh-migration-sync-boundary"
+        }
+      }
+    },
+    {
       "Sid": "SyncPassRoleToEcsTasksOnly",
       "Effect": "Allow",
       "Action": "iam:PassRole",

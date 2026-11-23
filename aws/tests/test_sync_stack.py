@@ -412,6 +412,7 @@ _ALLOWED_RESOURCE = re.compile(
 _LOG_GROUPS_ANY = f"arn:aws:logs:{_ACCT_REGION}:log-group:*"
 BOUNDARY_ARN = f"arn:aws:iam::{ACCOUNT}:policy/slh-migration-sync-boundary"
 BOUNDARY_JSON = AWS_DIR / "sync-boundary-policy.json"
+AGENT_BOUNDARY_JSON = AWS_DIR / "sync-agent-boundary-policy.json"
 _ECS_TASK_ARN = f"arn:aws:ecs:{_ACCT_REGION}:task/*/*"
 _ECS_UNSCOPABLE = {"ecs:RegisterTaskDefinition", "ecs:DeregisterTaskDefinition", "ecs:DescribeTaskDefinition"}
 
@@ -500,23 +501,80 @@ _BOUNDED_ROLE_ACTIONS = {
 }
 
 
+_SYNC_ROLE_NAMES = (
+    "slh-migration-oregano-sync-task-role",
+    "slh-migration-oregano-sync-x-ec2-instance-role",   # also matches the pre-existing EC2 role statement
+    "slh-migration-oregano-sync-ec2-instance-role",
+)
+_BOUNDARY_CONDITION = {"StringEquals": {"iam:PermissionsBoundary": BOUNDARY_ARN}}
+_GUARD_CONDITION = {"StringNotEquals": {"iam:PermissionsBoundary": BOUNDARY_ARN}}
+
+
+def _list(value):
+    return value if isinstance(value, list) else [value]
+
+
+def _deny_by_sid(deployer, sid):
+    (stmt,) = [s for s in deployer["Statement"] if s["Sid"] == sid and s["Effect"] == "Deny"]
+    return stmt
+
+
 def test_deployer_cannot_create_unbounded_roles(deployer):
-    bounded = {"StringEquals": {"iam:PermissionsBoundary": BOUNDARY_ARN}}
-    role_arn = f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
+    guard = _deny_by_sid(deployer, "SyncDenyUnboundedRoleAuthoring")
+    sample_arns = [f"arn:aws:iam::{ACCOUNT}:role/{name}" for name in _SYNC_ROLE_NAMES]
     seen = set()
-    for stmt in _allow_statements(deployer):
-        actions = set(_actions(stmt))
-        if actions & _BOUNDED_ROLE_ACTIONS:
-            assert actions <= _BOUNDED_ROLE_ACTIONS, stmt["Sid"]
-            assert stmt["Resource"] == role_arn and stmt["Condition"] == bounded, stmt["Sid"]
-            seen |= actions
+    for stmt in deployer["Statement"]:
+        if stmt["Effect"] != "Allow":
+            continue
+        actions = {a for a in _actions(stmt) if a in _BOUNDED_ROLE_ACTIONS or a in ("iam:*", "*")}
+        reachable = [r for r in _list(stmt["Resource"]) if any(fnmatch.fnmatchcase(arn, r) for arn in sample_arns)]
+        if not actions or not reachable:
+            continue
+        for action in actions:
+            covered_by_guard = action in _actions(guard) and all(
+                any(fnmatch.fnmatchcase(arn, r) for r in _list(guard["Resource"]))
+                for arn in sample_arns if any(fnmatch.fnmatchcase(arn, x) for x in reachable))
+            assert stmt.get("Condition") == _BOUNDARY_CONDITION or covered_by_guard, (stmt["Sid"], action)
+        seen |= actions
     assert {"iam:CreateRole", "iam:PutRolePolicy"} <= seen
     granted = {a for s in _allow_statements(deployer) for a in _actions(s)}
-    assert "iam:UpdateAssumeRolePolicy" not in granted
     assert not granted & {"iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary", "iam:CreateUser"}
-    (deny,) = [s for s in _sync_statements(deployer) if s["Effect"] == "Deny"]
-    assert set(_actions(deny)) == {"iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary"}
-    assert deny["Resource"] == role_arn
+    change = _deny_by_sid(deployer, "SyncDenyBoundaryChange")
+    assert set(_actions(change)) == {"iam:PutRolePermissionsBoundary", "iam:DeleteRolePermissionsBoundary"}
+    assert change["Resource"] == f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
+
+
+def test_unbounded_role_guard_is_a_deny_with_exact_condition(deployer):
+    guard = _deny_by_sid(deployer, "SyncDenyUnboundedRoleAuthoring")
+    assert set(_actions(guard)) == _BOUNDED_ROLE_ACTIONS
+    assert guard["Resource"] == f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
+    assert guard["Condition"] == _GUARD_CONDITION
+
+
+def test_guard_covers_the_ec2_role_name_bypass(deployer):
+    guard = _deny_by_sid(deployer, "SyncDenyUnboundedRoleAuthoring")
+    bypass = f"arn:aws:iam::{ACCOUNT}:role/slh-migration-oregano-sync-x-ec2-instance-role"
+    legacy = [s for s in deployer["Statement"] if s["Sid"] == "IamRoleAndProfileByNamePattern"]
+    assert any(fnmatch.fnmatchcase(bypass, r) for s in legacy for r in _list(s["Resource"])), "bypass premise"
+    assert fnmatch.fnmatchcase(bypass, guard["Resource"])
+
+
+def test_update_assume_role_policy_is_granted_nowhere(deployer):
+    granted = {a for s in deployer["Statement"] if s["Effect"] == "Allow" for a in _actions(s)}
+    assert "iam:UpdateAssumeRolePolicy" not in granted
+
+
+def test_agent_boundary_policy_allows_only_the_seven_agent_actions():
+    doc = json.loads(AGENT_BOUNDARY_JSON.read_text(encoding="utf-8"))
+    allowed = {a for s in doc["Statement"] for a in _actions(s)}
+    assert allowed == AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3
+    for stmt in doc["Statement"]:
+        assert stmt["Effect"] == "Allow"
+        for resource in _list(stmt["Resource"]):
+            assert "slh-migration-" in resource and resource != "*"
+    for action in allowed:
+        assert "*" not in action and action not in ("s3:GetObject", "s3:ListBucket", "s3:DeleteObject")
+
 
 
 def test_deployer_cannot_touch_the_boundary_policy(deployer):
