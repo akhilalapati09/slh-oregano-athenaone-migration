@@ -8,8 +8,8 @@
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
     python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
 Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
-SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE, SYNC_BOX_INSTANCE_ID and AWS_REGION. Command output goes to stdout, logs to stderr (ids, counts, codes and
-exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused request or configuration error,
+SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE, SYNC_BOX_INSTANCE_ID and AWS_REGION. Command output goes to stdout, logs to
+stderr (ids, counts, codes and exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused request or configuration error,
 3 agent judged silent (the run is now agent_unavailable; the restarted `run` idles until the agent answers an outstanding
 command or the operator runs `resume`).
 build_app is the only place that builds AWS clients."""
