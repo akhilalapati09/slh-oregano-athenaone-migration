@@ -8,7 +8,8 @@ import pytest
 
 from oregon_sync.controller.items import (
     Batch, Load, PatientState, Run, StateError, batch_key, batch_to_item, bump, item_to_batch, item_to_load, item_to_patient,
-    item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item, validate_run,
+    item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item, validate_batch,
+    validate_run,
 )
 
 
@@ -97,6 +98,7 @@ def test_batch_item_serialised_shape():
         "patient_profile_ids": {"L": [{"N": "11"}, {"N": "12"}]},
         "steps": {"M": {"pm": s("sent"), "ehr": s("planned")}}, "attempts": {"M": {"pm": {"N": "2"}}},
         "command_ids": {"M": {"pm": s("c-1")}}, "sent_at": {"M": {"pm": {"N": "1700000000.5"}}}, "version": {"N": "0"},
+        "load_attempts": {"N": "0"}, "load_counts": {"M": {}},   # loaded_at None: not written
     }
 
 
@@ -122,3 +124,45 @@ def test_keys_reject_free_text():
     assert run_key("r-1_a.b") == ("RUN#r-1_a.b", "META")
     assert mark_key("ehr") == ("MARK#ehr", "STATE")
     assert mark_key("migration_done") == ("MARK#migration_done", "STATE")
+
+
+# ---- M5 fields: staging load progress on the batch, the operator's ETL run on the run --------------------------------------
+
+LOADED_BATCH = dataclasses.replace(BATCH, loaded_at=1700000200.5, load_attempts=2,
+                                   load_counts={"PatientProfile": {"landed": 2, "loaded": 2, "nulled": 0}})
+
+
+def test_batch_round_trip_with_load_fields():
+    assert item_to_batch(batch_to_item(LOADED_BATCH)) == LOADED_BATCH
+
+
+def test_batch_item_written_before_load_fields_loads_with_defaults():
+    old = {k: v for k, v in batch_to_item(BATCH).items() if k not in ("loaded_at", "load_attempts", "load_counts")}
+    batch = item_to_batch(old)
+    assert batch == BATCH and (batch.loaded_at, batch.load_attempts, batch.load_counts) == (None, 0, {})
+
+
+def test_batch_whole_second_loaded_at_comes_back_as_float():
+    batch = item_to_batch(batch_to_item(dataclasses.replace(BATCH, loaded_at=1700000200.0)))
+    assert isinstance(batch.loaded_at, float)
+
+
+def test_run_round_trip_with_etl_run_and_default():
+    run = dataclasses.replace(FULL_RUN, status="building", etl_run=7, load_id="L001")
+    assert item_to_run(run_to_item(run)) == run
+    assert RUN.etl_run is None and item_to_run(run_to_item(RUN)).etl_run is None
+
+
+@pytest.mark.parametrize("etl_run", [0, -1, True, "7"])
+def test_validate_run_rejects_a_bad_etl_run(etl_run):
+    with pytest.raises(StateError) as err:
+        validate_run(dataclasses.replace(RUN, etl_run=etl_run))
+    assert err.value.code == "BAD_ETL_RUN"
+
+
+@pytest.mark.parametrize("change", [{"load_attempts": -1}, {"load_counts": {"T": {"landed": 1}}},
+                                    {"load_counts": {"T": {"landed": 1, "loaded": 1, "nulled": "0"}}}])
+def test_validate_batch_rejects_bad_load_fields(change):
+    with pytest.raises(StateError) as err:
+        validate_batch(dataclasses.replace(BATCH, **change))
+    assert err.value.code == "BAD_LOAD_FIELDS"
