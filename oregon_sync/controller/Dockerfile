@@ -19,6 +19,9 @@ RUN groupadd --gid 10001 sync \
     && mkdir -p /tmp \
     && chown 10001:10001 /tmp \
     && chmod 0700 /tmp
+# Declared AFTER the chown: Fargate seeds the task's /tmp volume with this owner and mode (without it the bind mount is
+# root-owned 0755 and user 10001 cannot create a temp file).
+VOLUME ["/tmp"]
 
 USER 10001:10001
 ENTRYPOINT ["python", "-m", "oregon_sync.controller.main"]

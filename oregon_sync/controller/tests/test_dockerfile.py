@@ -81,3 +81,13 @@ def test_dockerignore_keeps_secrets_data_and_tests_out_of_the_context():
     patterns = {line.strip() for line in DOCKERIGNORE.read_text(encoding="utf-8").splitlines()
                 if line.strip() and not line.startswith("#")}
     assert {".git", ".superpowers", "dist", "**/tests", "**/__pycache__", "*.csv*", ".env*", "ehr_bridge/ona0067_*"} <= patterns
+
+
+def test_tmp_is_declared_a_volume_after_its_chown():
+    """Fargate gives a task volume mounted on /tmp the image's owner and mode only when the image declares the path as a
+    VOLUME; otherwise it is root-owned 0755 and user 10001 cannot write a temp file."""
+    order = [instruction for instruction, _ in instructions()]
+    assert [json.loads(args) for args in args_of("VOLUME")] == [["/tmp"]]
+    chown = next(i for i, (instruction, args) in enumerate(instructions()) if instruction == "RUN" and "chown" in args)
+    assert chown < order.index("VOLUME") < order.index("USER")
+    assert re.search(r"(?s)MountPoints:.*?ContainerPath: ([^,}\s]+)", STACK.read_text(encoding="utf-8")).group(1) == "/tmp"
