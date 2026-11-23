@@ -1,0 +1,72 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  SHARED, created once per account - S3 drop bucket for every client migration box. Layout: <client>/incoming/...
+  (dumps and any other input files). Each client box can read only its own <client>/ folder. HOLDS PHI.
+  Stack name: slh-migration-shared-s3
+
+Parameters:
+  ExpireAfterDays:
+    Type: Number
+    Default: 90
+    MinValue: 7
+    Description: Days after which objects tagged retention=transient are deleted. Untagged objects are kept.
+  OwnerTag:
+    Type: String
+    MinLength: 1
+
+Resources:
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain          # shared + PHI: never deleted by a stack operation; empty and delete by hand
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'slh-migration-files-${AWS::AccountId}-${AWS::Region}'
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+      LifecycleConfiguration:
+        Rules:
+          # Only objects tagged retention=transient expire. Untagged objects (e.g. the client .bak kept as a backup)
+          # are retained until deleted on purpose.
+          - Id: expire-transient-files
+            Status: Enabled
+            TagFilters:
+              - {Key: retention, Value: transient}
+            ExpirationInDays: !Ref ExpireAfterDays
+          - Id: abort-incomplete-uploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload: {DaysAfterInitiation: 7}
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-files-${AWS::AccountId}-${AWS::Region}'}
+        - {Key: Project, Value: slh-migration-shared}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  FilesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FilesBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource: [!GetAtt FilesBucket.Arn, !Sub '${FilesBucket.Arn}/*']
+            Condition: {Bool: {aws:SecureTransport: 'false'}}
+
+Outputs:
+  BucketName:
+    Value: !Ref FilesBucket
+    Export: {Name: slh-migration-files-bucket}

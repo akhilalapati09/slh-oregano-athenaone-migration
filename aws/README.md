@@ -1,0 +1,93 @@
+# SLH data migration - per-client source database boxes (AWS)
+
+These boxes stage a client's source-system database (for example an athenaPractice PM `.bak`) in SQL Server, so
+the migration extracts for the target system (for example athenaOne) can be run against it.
+**Files reach the boxes only through S3.** Oregano is the first client.
+
+## Naming convention
+`slh-migration-<client>-<source>-to-<target>[-<component>]`. For Oregano that is
+`slh-migration-oregano-athenapm-to-athenaone`.
+
+| | Shared (created once) | Per client (one stack each) |
+|---|---|---|
+| CloudFormation stack | `slh-migration-shared-s3` | `slh-migration-oregano-athenapm-to-athenaone` |
+| S3 | `slh-migration-files-<account>-<region>`, laid out as `<client>/incoming/...` | (its own folder only) |
+| Deployer CLI profile / identity | `slh-migration-deployer` (policy: `deployer-policy.json`) | |
+| EC2 instance | | `…-ec2-instance` (r6i.large, Ubuntu 22.04, private subnet, IMDSv2) |
+| EBS | | `…-ebs-root` 40 GB, `…-ebs-sqlserver-data` 500 GB at `/data`, `…-ebs-backup-staging` 200 GB at `/restore` |
+| Network interface | | `…-eni` |
+| Security group | | `…-sg-sqlserver-1433-from-vpn` (1433 from 10.0.0.0/16 mumbai-vpn only, no SSH) |
+| IAM role | | `…-ec2-instance-role`: SSM core + **read `s3://<bucket>/<client>/*` only** + its own secret |
+| IAM inline policy | | `…-s3-client-folder-read-policy` |
+| Instance profile | | `…-ec2-instance-profile` |
+| Launch template | | `…-launch-template` |
+| Secret | | `slh-migration-oregano-athenapm-to-athenaone/source-sqlserver-sa-password` |
+
+The IAM role, secret and security group are created **per client**, so one client's box can never read another
+client's files or reuse its credentials. Only the bucket, the deployer identity and the scripts are shared.
+
+The name lengths are capped (client 10, source 8, target 9 characters) so the IAM role name stays within AWS's
+64-character limit.
+
+## Tags (on every resource)
+| Key | Value |
+|---|---|
+| `Name` | as in the table above |
+| `Project` | `slh-oregano-athenapm-to-athenaone-migration` |
+| `Workload` | `data-migration` (constant; the deployer's permissions and the all-client `leftovers` check key on it) |
+| `Client` | `Oregano` |
+| `SourceSystem` | `athenapm` |
+| `TargetSystem` | `athenaone` |
+| `Application` | `athenaPractice-PM-SQLServer-2022` |
+| `Purpose` | `Stage <Client> <source> source DB from S3 for <target> migration` |
+| `Environment` | `migration` |
+| `Owner` | you provide |
+| `ExpiresOn` | you provide |
+| `DataClassification` | `PHI` |
+| `ManagedBy` | `CloudFormation` |
+
+## What a client box does on first boot
+1. Formats `/data` and `/restore`.
+2. Installs AWS CLI v2, SQL Server 2022 Developer and sqlcmd. The `sa` password comes from Secrets Manager.
+3. Runs `/opt/slh-migration/restore-pm.sh` in the background as the systemd unit `slh-migration-restore`. The script:
+   1. Downloads `s3://<bucket>/<client>/<BackupObject>` to `/restore`.
+   2. Checks the SHA-256, if one was given.
+   3. Picks the newest full backup set and checks the source version is 2022 or older.
+   4. Builds `MOVE` clauses onto `/data` and checks free space. It stops if the backup uses FILESTREAM.
+   5. Restores the database, sets it `READ_ONLY`, and deletes the local `.bak`.
+
+   It is idempotent: if the database already exists, it does nothing.
+
+The logs are `/var/log/slh-migration-{bootstrap,restore}.log`. They contain sizes and file names, no PHI.
+
+## Runbook
+```powershell
+cd C:\Users\lovin\Akhil\Jobs\Oregano\aws
+.\deploy.ps1 -Action create-bucket -Owner "<team>"                                    # once per account
+.\deploy.ps1 -Action upload -Client oregano -LocalFile <path>\PM.bak                  # or the client uploads to oregano/incoming/
+.\deploy.ps1 -Action deploy -Client oregano -ClientName Oregano -Owner "<team>" -ExpiresOn 2027-01-31 `
+             -BackupObject incoming/PM.bak -BackupSha256 <hash>
+.\deploy.ps1 -Action status -Client oregano        # until "RESTORE COMPLETE"
+.\deploy.ps1 -Action password -Client oregano      # SSMS over the VPN: <SqlEndpoint>, user sa, Trust server certificate
+.\deploy.ps1 -Action tune-down -Client oregano     # after the restore: deletes /restore, lowers IOPS
+.\deploy.ps1 -Action stop -Client oregano          # overnight
+.\deploy.ps1 -Action teardown -Client oregano      # at the end; then: -Action leftovers -Client oregano
+```
+A second client is the same commands with `-Client <code> -ClientName <Name>`. Add
+`-SourceSystem` and `-TargetSystem` if they differ from athenapm and athenaone.
+
+## Cost per client (us-east-1, on-demand, approximate)
+| | Restore week, 24x7 | Month, working hours only |
+|---|---|---|
+| Per client box | ~$45 | ~$75 |
+
+The shared bucket costs about $0.023 per GB-month. Files expire after 90 days.
+
+## Known risks and assumptions
+- The private subnet needs outbound internet through a NAT gateway. This is assumed because the old `sql-restore-ec2`
+  ran there.
+- The `RESTORE HEADERONLY` column positions follow Microsoft's documented order but are untested against this backup.
+  If parsing fails, the restore stops with a clear error.
+- A TDE-encrypted backup needs the certificate.
+- A secret name stays reserved while it is pending deletion. Recreating the same client stack within that window fails.
+- The `sa` login is used for now. A follow-up is a read-only login for running the extracts.

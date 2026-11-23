@@ -1,0 +1,696 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  PER-CLIENT migration source-database box (one stack per client) - Ubuntu 22.04 + SQL Server 2022 Developer, private subnet,
+  1433 from the VPN only, SSM shell, encrypted EBS, own IAM role + sa secret. Pulls files ONLY from S3, and only from
+  s3://<shared bucket>/<ClientCode>/. Restores the .bak read-only on first boot. Stack name:
+  slh-migration-<ClientCode>-<SourceSystem>-to-<TargetSystem>. HOLDS PHI.
+
+Parameters:
+  ClientCode:
+    Type: String
+    AllowedPattern: '^[a-z0-9]{2,10}$'
+    Description: Short lowercase client id used in names and the S3 folder, e.g. oregano.
+  ClientName:
+    Type: String
+    MinLength: 1
+    Description: Display name for the Client tag, e.g. Oregano.
+  SourceSystem:
+    Type: String
+    Default: athenapm
+    AllowedPattern: '^[a-z0-9]{2,8}$'
+    Description: Source system short id, e.g. athenapm (athenaPractice PM), athenaflow, ecw.
+  TargetSystem:
+    Type: String
+    Default: athenaone
+    AllowedPattern: '^[a-z0-9]{2,9}$'
+    Description: Target system short id, e.g. athenaone. Lengths keep the IAM role name <= 64 chars.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Private subnet with outbound internet (NAT) - needed for apt (packages.microsoft.com), S3 and SSM.
+  VpnCidr:
+    Type: String
+    Default: 10.0.0.0/16
+    AllowedPattern: '^\d{1,3}(\.\d{1,3}){3}/\d{1,2}$'
+    Description: Only source allowed to reach SQL Server on 1433 (mumbai-vpn).
+  VpnServerSecurityGroupId:
+    Type: String
+    Default: ''
+    AllowedPattern: '^(sg-[0-9a-f]{8,17})?$'
+    Description: Optional second VPN - security group of a VPN server in the same VPC (e.g. slh-pritunl-vpn, Virginia)
+      whose clients may reach SQL Server on 1433. Empty = no rule.
+  InstanceType:
+    Type: String
+    Default: r6i.large
+    AllowedValues: [r6i.large, r6i.xlarge, r6i.2xlarge, r5.large, r5.xlarge]
+  UbuntuAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/canonical/ubuntu/server/22.04/stable/current/amd64/hvm/ebs-gp2/ami-id
+  DataVolumeGb:
+    Type: Number
+    Default: 500
+    MinValue: 100
+    MaxValue: 4000
+    Description: /data - SQL data + log files. gp3, can be grown online later.
+  DataVolumeIops:
+    Type: Number
+    Default: 6000
+    MinValue: 3000
+    MaxValue: 16000
+  DataVolumeThroughput:
+    Type: Number
+    Default: 500
+    MinValue: 125
+    MaxValue: 1000
+  CreateStagingVolume:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: /restore - holds the .bak during the restore. Re-deploy with 'false' afterwards to delete it.
+  StagingVolumeGb:
+    Type: Number
+    Default: 200
+    MinValue: 50
+    MaxValue: 2000
+  SourceBucket:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$'
+    Description: Empty = the shared bucket from stack slh-migration-shared-s3. The box can read only <ClientCode>/.
+  BackupObject:
+    Type: String
+    Default: ''
+    AllowedPattern: '^[A-Za-z0-9!_.*()/-]*$'
+    Description: Path of the .bak INSIDE <ClientCode>/, e.g. incoming/PM.bak. Empty = do not auto-restore.
+  BackupKmsKeyArn:
+    Type: String
+    Default: ''
+    Description: Only if the bucket uses SSE-KMS with a customer-managed key - that key's ARN (grants kms:Decrypt).
+  BackupSha256:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Fa-f0-9]{64})?$'
+    Description: Optional SHA-256 of the .bak from the client; restore aborts on mismatch.
+  BackupCopyBucket:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$'
+    Description: Optional extra bucket the box may WRITE its backup copy to (e.g. the prod backup bucket). Empty = none.
+  BackupCopyPrefix:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z0-9!_.()-]+/)*$'
+    Description: Folder inside BackupCopyBucket, ending in '/', e.g. migration/Oregano/. Write access is limited to it.
+  DatabaseName:
+    Type: String
+    Default: RestoredDb
+    AllowedPattern: '^[A-Za-z0-9_]{1,64}$'
+  ApplicationTag:
+    Type: String
+    Default: athenaPractice-PM-SQLServer-2022
+  EnvironmentTag:
+    Type: String
+    Default: migration
+    AllowedValues: [migration, dev, test, prod]
+  OwnerTag:
+    Type: String
+    MinLength: 1
+    Description: Team or person accountable for cleanup.
+  ExpiresOnTag:
+    Type: String
+    AllowedPattern: '^\d{4}-\d{2}-\d{2}$'
+    Description: YYYY-MM-DD after which this stack should be deleted.
+
+Rules:
+  DistinctVolumeSizes:
+    Assertions:
+      - Assert: !Not [!Equals [!Ref DataVolumeGb, !Ref StagingVolumeGb]]
+        AssertDescription: DataVolumeGb and StagingVolumeGb must differ - bootstrap identifies the disks by size.
+
+Conditions:
+  HasStaging: !Equals [!Ref CreateStagingVolume, 'true']
+  HasBackupObject: !Not [!Equals [!Ref BackupObject, '']]
+  UseSharedBucket: !Equals [!Ref SourceBucket, '']
+  HasBackupKms: !Not [!Equals [!Ref BackupKmsKeyArn, '']]
+  HasBackupCopy: !Not [!Equals [!Ref BackupCopyBucket, '']]
+  HasVpnServerSg: !Not [!Equals [!Ref VpnServerSecurityGroupId, '']]
+
+Resources:
+  SaPasswordSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}/source-sqlserver-sa-password'
+      Description: !Sub 'sa password of the ${ClientName} ${SourceSystem} source SQL Server (migration to ${TargetSystem}).'
+      GenerateSecretString:
+        PasswordLength: 32
+        ExcludePunctuation: true          # shell/connection-string safe; upper+lower+digits meets SQL policy
+        RequireEachIncludedType: true
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-source-sqlserver-sa-password'}
+        - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: Client, Value: !Ref ClientName}
+        - {Key: SourceSystem, Value: !Ref SourceSystem}
+        - {Key: TargetSystem, Value: !Ref TargetSystem}
+        - {Key: Application, Value: !Ref ApplicationTag}
+        - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+        - {Key: Environment, Value: !Ref EnvironmentTag}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ec2-instance-role'
+      Description: !Sub 'Migration box for ${ClientName} - SSM, read S3 <bucket>/${ClientCode}/ only, read its sa secret.'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ec2.amazonaws.com}
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore'
+      Policies:
+        - PolicyName: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-s3-client-folder-read-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: ListOwnClientFolderOnly
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${B}'
+                  - {B: !If [UseSharedBucket, !ImportValue slh-migration-files-bucket, !Ref SourceBucket]}
+                Condition:
+                  StringLike:
+                    s3:prefix: [!Sub '${ClientCode}/', !Sub '${ClientCode}/*']
+              - Sid: ReadOwnClientFilesOnly
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${B}/${ClientCode}/*'
+                  - {B: !If [UseSharedBucket, !ImportValue slh-migration-files-bucket, !Ref SourceBucket]}
+              - Sid: ReadSaSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref SaPasswordSecret
+              - Sid: WriteExtractsToOwnClientExtractsFolder
+                Effect: Allow
+                Action: [s3:PutObject, s3:AbortMultipartUpload]
+                Resource: !Sub
+                  - 'arn:${AWS::Partition}:s3:::${B}/${ClientCode}/extracts/*'
+                  - {B: !If [UseSharedBucket, !ImportValue slh-migration-files-bucket, !Ref SourceBucket]}
+              - !If
+                - HasBackupCopy
+                - Sid: WriteBackupCopyToOneFolderOnly
+                  Effect: Allow
+                  Action: [s3:PutObject, s3:AbortMultipartUpload]
+                  Resource: !Sub 'arn:${AWS::Partition}:s3:::${BackupCopyBucket}/${BackupCopyPrefix}*'
+                - !Ref AWS::NoValue
+              - !If
+                - HasBackupKms
+                - Sid: DecryptBackup
+                  Effect: Allow
+                  Action: kms:Decrypt
+                  Resource: !Ref BackupKmsKeyArn
+                - !Ref AWS::NoValue
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ec2-instance-role'}
+        - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: Client, Value: !Ref ClientName}
+        - {Key: SourceSystem, Value: !Ref SourceSystem}
+        - {Key: TargetSystem, Value: !Ref TargetSystem}
+        - {Key: Application, Value: !Ref ApplicationTag}
+        - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+        - {Key: Environment, Value: !Ref EnvironmentTag}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ec2-instance-profile'
+      Roles: [!Ref InstanceRole]
+
+  SqlSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-sg-sqlserver-1433-from-vpn'
+      GroupDescription: SQL Server 1433 from the VPN only. No SSH - shell access is through SSM.
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - {IpProtocol: tcp, FromPort: 1433, ToPort: 1433, CidrIp: !Ref VpnCidr, Description: SQL Server from mumbai-vpn}
+        - !If
+          - HasVpnServerSg
+          - {IpProtocol: tcp, FromPort: 1433, ToPort: 1433, SourceSecurityGroupId: !Ref VpnServerSecurityGroupId,
+             Description: SQL Server from the VPN server security group (virginia pritunl)}
+          - !Ref AWS::NoValue
+      SecurityGroupEgress:
+        - {IpProtocol: '-1', CidrIp: 0.0.0.0/0, Description: 'apt, S3, SSM, Secrets Manager via NAT'}
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-sg-sqlserver-1433-from-vpn'}
+        - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: Client, Value: !Ref ClientName}
+        - {Key: SourceSystem, Value: !Ref SourceSystem}
+        - {Key: TargetSystem, Value: !Ref TargetSystem}
+        - {Key: Application, Value: !Ref ApplicationTag}
+        - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+        - {Key: Environment, Value: !Ref EnvironmentTag}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-launch-template'
+      TagSpecifications:
+        - ResourceType: launch-template
+          Tags:
+            - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-launch-template'}
+            - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+            - {Key: Workload, Value: data-migration}
+            - {Key: Owner, Value: !Ref OwnerTag}
+            - {Key: Client, Value: !Ref ClientName}
+            - {Key: SourceSystem, Value: !Ref SourceSystem}
+            - {Key: TargetSystem, Value: !Ref TargetSystem}
+            - {Key: Application, Value: !Ref ApplicationTag}
+            - {Key: Environment, Value: !Ref EnvironmentTag}
+            - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+            - {Key: ManagedBy, Value: CloudFormation}
+      LaunchTemplateData:
+        ImageId: !Ref UbuntuAmi
+        IamInstanceProfile:
+          Arn: !GetAtt InstanceProfile.Arn
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/sda1
+            Ebs: {VolumeSize: 40, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true}
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ec2-instance'}
+              - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+              - {Key: Workload, Value: data-migration}
+              - {Key: Owner, Value: !Ref OwnerTag}
+              - {Key: Client, Value: !Ref ClientName}
+              - {Key: SourceSystem, Value: !Ref SourceSystem}
+              - {Key: TargetSystem, Value: !Ref TargetSystem}
+              - {Key: Application, Value: !Ref ApplicationTag}
+              - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+              - {Key: Environment, Value: !Ref EnvironmentTag}
+              - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+              - {Key: DataClassification, Value: PHI}
+              - {Key: ManagedBy, Value: CloudFormation}
+          - ResourceType: volume
+            Tags:
+              - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ebs-root'}
+              - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+              - {Key: Workload, Value: data-migration}
+              - {Key: Owner, Value: !Ref OwnerTag}
+              - {Key: Client, Value: !Ref ClientName}
+              - {Key: SourceSystem, Value: !Ref SourceSystem}
+              - {Key: TargetSystem, Value: !Ref TargetSystem}
+              - {Key: Application, Value: !Ref ApplicationTag}
+              - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+              - {Key: Environment, Value: !Ref EnvironmentTag}
+              - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+              - {Key: DataClassification, Value: PHI}
+              - {Key: ManagedBy, Value: CloudFormation}
+          - ResourceType: network-interface
+            Tags:
+              - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-eni'}
+              - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+              - {Key: Workload, Value: data-migration}
+              - {Key: Owner, Value: !Ref OwnerTag}
+              - {Key: Client, Value: !Ref ClientName}
+              - {Key: SourceSystem, Value: !Ref SourceSystem}
+              - {Key: TargetSystem, Value: !Ref TargetSystem}
+              - {Key: Application, Value: !Ref ApplicationTag}
+              - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+              - {Key: Environment, Value: !Ref EnvironmentTag}
+              - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+              - {Key: DataClassification, Value: PHI}
+              - {Key: ManagedBy, Value: CloudFormation}
+        UserData:
+          Fn::Base64:
+            Fn::Join:
+              - ''
+              - - !Sub
+                  - |
+                    #!/bin/bash
+                    # ---- values injected by CloudFormation (no secrets here; SA password is read from Secrets Manager)
+                    mkdir -p /etc/slh-migration /var/lib/slh-migration /opt/slh-migration
+                    cat > /etc/slh-migration/restore.env <<'ENV'
+                    AWS_REGION='${AWS::Region}'
+                    DATA_GB='${DataVolumeGb}'
+                    STAGING='${CreateStagingVolume}'
+                    STAGING_GB='${StagingVolumeGb}'
+                    SA_SECRET_ARN='${SaPasswordSecret}'
+                    BACKUP_S3_URI='${BackupUri}'
+                    BACKUP_SHA256='${BackupSha256}'
+                    DATABASE_NAME='${DatabaseName}'
+                    ENV
+                    chmod 600 /etc/slh-migration/restore.env
+                  - BackupUri: !If
+                      - HasBackupObject
+                      - !Sub
+                        - 's3://${B}/${ClientCode}/${BackupObject}'
+                        - {B: !If [UseSharedBucket, !ImportValue slh-migration-files-bucket, !Ref SourceBucket]}
+                      - ''
+                - |
+                  # ---- bootstrap: written to disk so it can be re-run by hand (sudo bash /opt/slh-migration/bootstrap.sh)
+                  cat > /opt/slh-migration/bootstrap.sh <<'BOOT'
+                  #!/bin/bash
+                  # Formats disks, installs AWS CLI + SQL Server 2022 Developer + sqlcmd, then starts the restore.
+                  # Re-runnable: done steps leave /var/lib/slh-migration/<step>.done. Log: /var/log/slh-migration-bootstrap.log
+                  set -Eeuo pipefail
+                  exec > >(tee -a /var/log/slh-migration-bootstrap.log) 2>&1
+                  source /etc/slh-migration/restore.env
+                  STATE=/var/lib/slh-migration
+                  export DEBIAN_FRONTEND=noninteractive
+                  log()  { echo "$(date -u +%FT%TZ) $*"; }
+                  once() { local n=$1; shift
+                           if [[ -f $STATE/$n.done ]]; then log "skip  $n"; return; fi
+                           log "start $n"; "$@"; touch "$STATE/$n.done"; log "done  $n"; }
+                  trap 'log "BOOTSTRAP FAILED at line $LINENO"; touch "$STATE/BOOTSTRAP_FAILED"' ERR
+                  rm -f "$STATE/BOOTSTRAP_FAILED"
+
+                  sa_password() {
+                    aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$SA_SECRET_ARN" \
+                      --query SecretString --output text
+                  }
+
+                  install_base() {
+                    apt-get update -y
+                    apt-get install -y curl gnupg unzip xfsprogs
+                    curl -fsSL --max-time 600 -o /tmp/awscliv2.zip https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip
+                    unzip -q -o /tmp/awscliv2.zip -d /tmp
+                    /tmp/aws/install --update
+                  }
+
+                  # Unformatted, unpartitioned disk of exactly $1 GiB -> /dev/... (EBS NVMe names are not stable)
+                  find_disk() {
+                    local bytes=$(( $1 * 1024 * 1024 * 1024 )) name size type
+                    while read -r name size type; do
+                      if [[ $type == disk && $size == "$bytes" && -z "$(wipefs --noheadings "$name" 2>/dev/null)" ]]; then
+                        echo "$name"; return 0
+                      fi
+                    done < <(lsblk -dbnpo NAME,SIZE,TYPE)
+                  }
+
+                  mount_disk() {   # $1 GiB  $2 mount point  $3 XFS label (<= 12 chars)
+                    local dev="" deadline=$(( $(date +%s) + 1200 ))
+                    until [[ -n $dev ]]; do
+                      dev=$(find_disk "$1")
+                      if [[ -z $dev ]]; then
+                        (( $(date +%s) < deadline )) || { log "no $1 GiB disk attached after 20 min"; return 1; }
+                        sleep 10
+                      fi
+                    done
+                    log "formatting $dev ($1 GiB) -> $2"
+                    mkfs.xfs -q -L "$3" "$dev"
+                    mkdir -p "$2"
+                    grep -q "LABEL=$3 " /etc/fstab || echo "LABEL=$3 $2 xfs defaults,noatime,nofail 0 2" >> /etc/fstab
+                    mount "$2"
+                  }
+
+                  prepare_disks() {
+                    mount_disk "$DATA_GB" /data sqldata
+                    mkdir -p /data/mssql/data /data/mssql/log /data/mssql/backup
+                    if [[ $STAGING == true ]]; then mount_disk "$STAGING_GB" /restore staging; fi
+                  }
+
+                  install_sql() {
+                    curl -fsSL --max-time 120 https://packages.microsoft.com/keys/microsoft.asc \
+                      | gpg --dearmor --yes -o /usr/share/keyrings/microsoft-prod.gpg
+                    cp /usr/share/keyrings/microsoft-prod.gpg /etc/apt/trusted.gpg.d/microsoft-prod.gpg
+                    curl -fsSL --max-time 120 -o /etc/apt/sources.list.d/mssql-server-2022.list \
+                      https://packages.microsoft.com/config/ubuntu/22.04/mssql-server-2022.list
+                    curl -fsSL --max-time 120 -o /etc/apt/sources.list.d/mssql-release.list \
+                      https://packages.microsoft.com/config/ubuntu/22.04/prod.list
+                    apt-get update -y
+                    apt-get install -y mssql-server
+                    ACCEPT_EULA=Y apt-get install -y mssql-tools18 unixodbc-dev
+
+                    chown -R mssql:mssql /data/mssql
+                    if [[ -d /restore ]]; then chown mssql:mssql /restore; chmod 770 /restore; fi
+                    # Write settings BEFORE the first start: a restart right after setup can hang in stop-sigterm
+                    # for the unit's 30 min TimeoutStopSec (seen on the first Oregano box).
+                    local mem=$(( $(awk '/MemTotal/ {print int($2 / 1024)}' /proc/meminfo) * 80 / 100 ))
+                    mkdir -p /var/opt/mssql && chown mssql:mssql /var/opt/mssql
+                    printf '[filelocation]\ndefaultdatadir = /data/mssql/data\ndefaultlogdir = /data/mssql/log\n%s\n' \
+                      'defaultbackupdir = /data/mssql/backup' > /var/opt/mssql/mssql.conf
+                    printf '[memory]\nmemorylimitmb = %s\n' "$mem" >> /var/opt/mssql/mssql.conf
+                    chown mssql:mssql /var/opt/mssql/mssql.conf
+                    MSSQL_SA_PASSWORD="$(sa_password)" MSSQL_PID=Developer ACCEPT_EULA=Y \
+                      /opt/mssql/bin/mssql-conf -n setup accept-eula
+                    systemctl enable mssql-server
+
+                    export SQLCMDPASSWORD; SQLCMDPASSWORD=$(sa_password)
+                    for _ in $(seq 1 30); do
+                      /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q "SELECT 1" >/dev/null 2>&1 && return 0
+                      sleep 5
+                    done
+                    log "SQL Server did not accept connections within 150 s"; return 1
+                  }
+
+                  install_restore_script() {
+                    cat > /opt/slh-migration/restore-pm.sh <<'RESTORE'
+                  #!/bin/bash
+                  # Restore a .bak READ_ONLY under /data, from S3 or from a file already on the box. Idempotent: exits 0
+                  # if the database exists. Usage: sudo /opt/slh-migration/restore-pm.sh [s3://bucket/key | /restore/f.bak] [Db]
+                  # Log: /var/log/slh-migration-restore.log (sizes and file names only - no PHI). Markers: RESTORE_DONE / _FAILED
+                  set -Eeuo pipefail
+                  source /etc/slh-migration/restore.env
+                  STATE=/var/lib/slh-migration
+                  exec > >(tee -a /var/log/slh-migration-restore.log) 2>&1
+                  log()  { echo "$(date -u +%FT%TZ) $*"; }
+                  fail() { log "RESTORE FAILED: $*"; touch "$STATE/RESTORE_FAILED"; exit 1; }
+                  trap 'fail "unexpected error at line $LINENO"' ERR
+
+                  URI=${1:-$BACKUP_S3_URI}
+                  DB=${2:-$DATABASE_NAME}
+                  LOCAL_SRC=""
+                  if [[ $URI == /restore/* ]]; then LOCAL_SRC=$URI
+                  elif [[ $URI =~ ^s3://([^/]+)/(.+)$ ]]; then BUCKET=${BASH_REMATCH[1]}; KEY=${BASH_REMATCH[2]}
+                  else fail "expected s3://bucket/key or /restore/<file>, got '$URI'"; fi
+                  [[ $DB =~ ^[A-Za-z0-9_]{1,64}$ ]] || fail "database name must be letters, digits or underscore"
+                  [[ -d /restore ]] || fail "/restore is not mounted (staging volume removed?)"
+                  rm -f "$STATE/RESTORE_FAILED"
+
+                  export SQLCMDPASSWORD
+                  SQLCMDPASSWORD=$(aws secretsmanager get-secret-value --region "$AWS_REGION" --secret-id "$SA_SECRET_ARN" \
+                    --query SecretString --output text)
+                  sql() { /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -W -h -1 -s '|' "$@"; }
+
+                  exists=$(sql -Q "SET NOCOUNT ON; SELECT COUNT(*) FROM sys.databases WHERE name = N'$DB'" | tr -d '[:space:]')
+                  if [[ $exists != 0 ]]; then
+                    log "database [$DB] already exists - nothing to do (DROP DATABASE [$DB] first to restore again)"
+                    touch "$STATE/RESTORE_DONE"; exit 0
+                  fi
+
+                  # 1. source file: local (already pulled onto /restore) or downloaded from S3 (skipped if a full copy exists)
+                  if [[ -n $LOCAL_SRC ]]; then
+                    FILE=$LOCAL_SRC
+                    [[ -f $FILE ]] || fail "local file $FILE not found"
+                    [[ ! -f $FILE.lftp-pget-status ]] || fail "$FILE is still being downloaded (lftp status file present)"
+                    log "using local file $FILE ($(stat -c %s "$FILE") bytes)"
+                  else
+                  size=$(aws s3api head-object --region "$AWS_REGION" --bucket "$BUCKET" --key "$KEY" \
+                    --query ContentLength --output text) || fail "cannot read s3://$BUCKET/$KEY (missing, or no access)"
+                  FILE=/restore/$(basename "$KEY")
+                  if [[ -f $FILE && $(stat -c %s "$FILE") == "$size" ]]; then
+                    log "backup already on disk ($size bytes)"
+                  else
+                    free=$(df -B1 --output=avail /restore | tail -1)
+                    (( size < free )) || fail "backup is $size bytes, /restore has $free free - grow the staging volume"
+                    log "downloading s3://$BUCKET/$KEY ($size bytes)"
+                    aws s3 cp --region "$AWS_REGION" --no-progress "s3://$BUCKET/$KEY" "$FILE"
+                  fi
+                  fi
+                  chgrp mssql "$FILE"; chmod 640 "$FILE"
+                  if [[ -n ${BACKUP_SHA256:-} ]]; then
+                    log "verifying SHA-256"
+                    echo "${BACKUP_SHA256,,}  $FILE" | sha256sum -c --quiet - || fail "SHA-256 mismatch - delete $FILE and re-run"
+                  fi
+                  F=${FILE//\'/\'\'}
+
+                  # 2. header: newest FULL backup set (BackupType=1) in the file, source version must be <= 16 (SQL 2022)
+                  hdr=$(sql -Q "RESTORE HEADERONLY FROM DISK = N'$F'" | grep '|') \
+                    || fail "HEADERONLY failed - backup encrypted (certificate needed), corrupt, or not a SQL Server backup"
+                  read -r POS SRC_VER SRC_DB < <(awk -F'|' '$3 == 1 {p = $6; v = $26; d = $10} END {print p, v, d}' <<<"$hdr")
+                  [[ -n ${POS:-} ]] || fail "no FULL backup set in $FILE"
+                  (( SRC_VER <= 16 )) || fail "backup is from SQL Server major version $SRC_VER; this server is 2022 (16)"
+                  log "full backup set: position=$POS source_version=$SRC_VER source_db=$SRC_DB"
+
+                  # 3. file list -> MOVE clauses onto /data; refuse FILESTREAM (unsupported on Linux)
+                  files=$(sql -Q "RESTORE FILELISTONLY FROM DISK = N'$F' WITH FILE = $POS" | grep '|') \
+                    || fail "FILELISTONLY failed"
+                  moves=""; need=0; nd=0; nl=0; nf=0
+                  while IFS='|' read -r lname _ ftype _ fsize _; do
+                    case $ftype in
+                      D) nd=$((nd + 1))
+                         if (( nd == 1 )); then tgt=/data/mssql/data/$DB.mdf; else tgt=/data/mssql/data/${DB}_$nd.ndf; fi ;;
+                      L) nl=$((nl + 1))
+                         tgt=/data/mssql/log/${DB}_log.ldf; if (( nl > 1 )); then tgt=/data/mssql/log/${DB}_log$nl.ldf; fi ;;
+                      F) nf=$((nf + 1)); tgt=/data/mssql/data/${DB}_ft$nf ;;
+                      S) fail "file '$lname' is FILESTREAM - not supported on SQL Server for Linux; restore on Windows" ;;
+                      *) fail "unknown file type '$ftype' for '$lname'" ;;
+                    esac
+                    need=$(( need + fsize ))
+                    moves+=", MOVE N'${lname//\'/\'\'}' TO N'$tgt'"
+                  done <<<"$files"
+                  free=$(df -B1 --output=avail /data | tail -1)
+                  (( need * 105 / 100 < free )) \
+                    || fail "restored DB needs ~$need bytes, /data has $free free - grow the data volume"
+                  log "files: data=$nd log=$nl fulltext=$nf, restored size ~$(( need / 1073741824 )) GiB"
+
+                  # 4. restore, then make it read-only (migration source - nobody should write to it)
+                  cat > "$STATE/restore.sql" <<SQLEOF
+                  RESTORE DATABASE [$DB] FROM DISK = N'$F'
+                    WITH FILE = $POS$moves, STATS = 5, RECOVERY;
+                  GO
+                  ALTER DATABASE [$DB] SET READ_ONLY WITH ROLLBACK IMMEDIATE;
+                  GO
+                  SQLEOF
+                  log "restoring into [$DB] - progress below"
+                  sql -i "$STATE/restore.sql" || fail "RESTORE failed - see sqlcmd output above"
+                  dbstate=$(sql -Q "SET NOCOUNT ON; SELECT state_desc FROM sys.databases WHERE name = N'$DB'" | tr -d '[:space:]')
+                  log "state: $dbstate"
+
+                  # The .bak is never deleted here (user decision 2026-11-17): it stays on /restore for quick re-restores.
+                  log "kept local copy $FILE ($(stat -c %s "$FILE") bytes) - removed only with the staging disk (tune-down)"
+                  touch "$STATE/RESTORE_DONE"
+                  log "RESTORE COMPLETE: [$DB]"
+                  RESTORE
+                    chmod 750 /opt/slh-migration/restore-pm.sh
+                  }
+
+                  once base install_base
+                  once disks prepare_disks
+                  once sql install_sql
+                  install_restore_script
+                  touch "$STATE/BOOTSTRAP_DONE"
+                  log "BOOTSTRAP COMPLETE"
+
+                  if [[ -n $BACKUP_S3_URI ]] && ! systemctl is-active --quiet slh-migration-restore; then
+                    systemd-run --unit=slh-migration-restore --collect /opt/slh-migration/restore-pm.sh
+                    log "restore started in background: journalctl -u slh-migration-restore / /var/log/slh-migration-restore.log"
+                  fi
+                  BOOT
+                  chmod 750 /opt/slh-migration/bootstrap.sh
+                  bash /opt/slh-migration/bootstrap.sh
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref SqlSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ec2-instance'}
+        - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: Client, Value: !Ref ClientName}
+        - {Key: SourceSystem, Value: !Ref SourceSystem}
+        - {Key: TargetSystem, Value: !Ref TargetSystem}
+        - {Key: Application, Value: !Ref ApplicationTag}
+        - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+        - {Key: Environment, Value: !Ref EnvironmentTag}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  # Delete (not Snapshot): the S3 .bak is the source of truth, so the restored copy is cheap to rebuild.
+  DataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Delete
+    Properties:
+      AvailabilityZone: !GetAtt Instance.AvailabilityZone
+      Size: !Ref DataVolumeGb
+      VolumeType: gp3
+      Iops: !Ref DataVolumeIops
+      Throughput: !Ref DataVolumeThroughput
+      Encrypted: true
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ebs-sqlserver-data'}
+        - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: Client, Value: !Ref ClientName}
+        - {Key: SourceSystem, Value: !Ref SourceSystem}
+        - {Key: TargetSystem, Value: !Ref TargetSystem}
+        - {Key: Application, Value: !Ref ApplicationTag}
+        - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+        - {Key: Environment, Value: !Ref EnvironmentTag}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  DataVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      Device: /dev/sdf
+      InstanceId: !Ref Instance
+      VolumeId: !Ref DataVolume
+
+  StagingVolume:
+    Type: AWS::EC2::Volume
+    Condition: HasStaging
+    DeletionPolicy: Delete
+    Properties:
+      AvailabilityZone: !GetAtt Instance.AvailabilityZone
+      Size: !Ref StagingVolumeGb
+      VolumeType: gp3
+      Iops: 3000
+      Throughput: 250
+      Encrypted: true
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${ClientCode}-${SourceSystem}-to-${TargetSystem}-ebs-backup-staging'}
+        - {Key: Project, Value: !Sub 'slh-${ClientCode}-${SourceSystem}-to-${TargetSystem}-migration'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Owner, Value: !Ref OwnerTag}
+        - {Key: Client, Value: !Ref ClientName}
+        - {Key: SourceSystem, Value: !Ref SourceSystem}
+        - {Key: TargetSystem, Value: !Ref TargetSystem}
+        - {Key: Application, Value: !Ref ApplicationTag}
+        - {Key: Purpose, Value: !Sub 'Stage ${ClientName} ${SourceSystem} source DB from S3 for ${TargetSystem} migration'}
+        - {Key: Environment, Value: !Ref EnvironmentTag}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOnTag}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  StagingVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Condition: HasStaging
+    Properties:
+      Device: /dev/sdg
+      InstanceId: !Ref Instance
+      VolumeId: !Ref StagingVolume
+
+Outputs:
+  InstanceId:
+    Value: !Ref Instance
+  SqlEndpoint:
+    Description: Connect SSMS over the VPN (SQL auth, user sa, Trust server certificate = on).
+    Value: !Sub '${Instance.PrivateIp},1433'
+  SaPasswordSecretArn:
+    Value: !Ref SaPasswordSecret
+  InstanceRoleName:
+    Value: !Ref InstanceRole
+  SecurityGroupId:
+    Value: !Ref SqlSecurityGroup
