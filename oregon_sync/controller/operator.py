@@ -35,6 +35,9 @@ PENDING_WARNINGS = {
                   "appointment id"),
     "duplicate_keys": ("warning: appointments not diffed - a repeated Appointment Record Number 1: changes pending until it "
                        "is fixed at the source or the appointments are re-migrated"),
+    "baseline_duplicate_keys": ("warning: appointments not diffed - a repeated Appointment Record Number 1 in the baseline: "
+                                "carried into every later load, a source fix cannot clear it; needs a re-migration of the "
+                                "appointments"),
 }
 
 

@@ -555,6 +555,7 @@ def test_status_warns_while_a_load_carries_pending_appointments(env):
     env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], appointments_pending="duplicate_keys")
     assert env.operator().pending_warning("L001") == operator_module.PENDING_WARNINGS["duplicate_keys"]
     assert "repeated" in operator_module.PENDING_WARNINGS["duplicate_keys"]
+    assert "re-migration" in operator_module.PENDING_WARNINGS["baseline_duplicate_keys"]
 
 
 

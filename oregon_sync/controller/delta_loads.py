@@ -58,6 +58,8 @@ UNSAFE = ("appointments: not diffed - unsafe key (baseline carried forward; chan
           "Number 1 carries the PM appointment id in both the baseline and the current export)")
 REPEATED = ("appointments: not diffed - repeated appointment id (baseline carried forward; changes pending until the "
             "repeated Appointment Record Number 1 is fixed at the source or the appointments are re-migrated)")
+REPEATED_IN_BASELINE = ("appointments: not diffed - repeated appointment id in the baseline (carried into every later load; "
+                        "a source fix cannot clear it - the appointments need a re-migration)")
 KEY_CHANGED = "key changed since baseline"
 NOTES = ("clientrecordnumber: import as insert (no update)", "clinical: additions and changes only",
          "provider_worksheet, EHR_S00 and lookup outputs: not part of a delta load")
@@ -191,7 +193,7 @@ class _Delta:
         self.keys: dict[str, tuple[str, ...]] = {}
         self.duplicates: dict[str, int] = {}
         self.refused = False     # a file refused for a changed key: the load is not balanced
-        self.pending: str | None = None   # why the appointments were not diffed ("composite" / "duplicate_keys")
+        self.pending: str | None = None   # why appointments were not diffed (composite / [baseline_]duplicate_keys)
 
     def deliver(self, name: str, path: Path, rows: int) -> None:
         if rows:
@@ -281,15 +283,18 @@ class _Delta:
                 base_keys[name], base_rows[name] = key, sum(1 for _ in lines)
         current_kind = _kind({n: (stats[n].key, stats[n].rows) for n in APPOINTMENT_FILES})
         baseline_kind = _kind({n: (base_keys[n].columns, base_rows[n]) for n in APPOINTMENT_FILES})
-        repeated = any(stats[n].duplicate_keys or self.baseline.duplicate_keys.get(f"{n}.csv") for n in APPOINTMENT_FILES)
+        in_baseline = any(self.baseline.duplicate_keys.get(f"{n}.csv") for n in APPOINTMENT_FILES)
+        repeated = in_baseline or any(stats[n].duplicate_keys for n in APPOINTMENT_FILES)
         rows = {f"{n}.csv": stats[n].rows for n in APPOINTMENT_FILES}
         if current_kind != baseline_kind or current_kind == "composite" or repeated:
             if current_kind != baseline_kind:
                 self.refused = True
                 note = KEY_CHANGED
             else:
-                self.pending = "composite" if current_kind == "composite" else "duplicate_keys"
-                note = UNSAFE if self.pending == "composite" else REPEATED
+                self.pending = ("composite" if current_kind == "composite"
+                                else "baseline_duplicate_keys" if in_baseline else "duplicate_keys")
+                note = {"composite": UNSAFE, "duplicate_keys": REPEATED, "baseline_duplicate_keys": REPEATED_IN_BASELINE}[
+                    self.pending]
             for name in APPOINTMENT_FILES:
                 self.carry(name, f"{name}.csv", base_keys[name])
                 self.carry_state(name)
@@ -382,7 +387,7 @@ def _balanced(recon: dict) -> bool:
     if any(e.get("note") == KEY_CHANGED for e in [*entries, appointments]):
         return False
     rows = all(e["sent"] == e["to_send"] for e in entries)
-    if appointments.get("note") in (UNSAFE, REPEATED):
+    if appointments.get("note") in (UNSAFE, REPEATED, REPEATED_IN_BASELINE):
         return rows and all(t["landed"] == t["loaded"] for t in recon["staging"].values())
     appointment_rows = all(appointments[f"sent_{n}"] == appointments[f"to_send_{n}"] for n in APPOINTMENT_FILES)
     staging = all(t["landed"] == t["loaded"] for t in recon["staging"].values())

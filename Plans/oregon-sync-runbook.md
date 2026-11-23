@@ -88,9 +88,12 @@ PM appointment id **from the migration load (L001) onwards**. Rules (`delta_load
 - Column populated after L001: the key kind differs from the baseline's, so appointments are `key changed since baseline`:
   refused (load not balanced) and carried. Getting out needs a **decision about re-sending the appointments** - nothing
   automates it, and `start-run` refuses a second migration (`MIGRATION_DONE`).
-- A **repeated** appointment id in the baseline or the export also keeps appointments pending, with its own warning
+- A **repeated** appointment id also keeps appointments pending, with its own warning. Only in the current export
   (`warning: appointments not diffed - a repeated Appointment Record Number 1: changes pending until it is fixed at the
-  source or the appointments are re-migrated`).
+  source or the appointments are re-migrated`): fix it at the source. Already in the **baseline** (`... a repeated
+  Appointment Record Number 1 in the baseline: carried into every later load, a source fix cannot clear it; needs a
+  re-migration of the appointments`): the baseline is carried into every later load, so only a re-migration of the
+  appointments clears it.
 So: **decide D-1 before the Phase 1 production run**, and if "populate", change the ETL before L001 is built.
 
 ---
@@ -509,7 +512,8 @@ full request survives a later plain `sync-now` (full wins). A delta start withou
   `sent`, `key`; `appointments` (`added`, `changed`, `deleted`, `to_send_<file>`, `sent_<file>`, `to_cancel`,
   `cancellations`) or a `note`; `clinical` (+ `excluded_rows`); `excluded`; `notes`; `appointments_pending`; `balanced`.
 - **Appointments not comparable** (D-1): carried, pending, warning line, **approvable without any override**; an
-  appointment-only change under the unsafe key ends `empty`; a repeated appointment id keeps them pending too.
+  appointment-only change under the unsafe key ends `empty`; a repeated appointment id keeps them pending too (in the
+  baseline: carried into every later load until the appointments are re-migrated).
 - **`key changed since baseline`** (any other file): the file is not compared, its baseline is carried forward unchanged,
   the load is **not balanced** - approve after review with `--allow-unbalanced` (a load with no file to send approves only
   that way: no copies, the marks move). A PM file (full export every cycle) sends its pending changes once the key is

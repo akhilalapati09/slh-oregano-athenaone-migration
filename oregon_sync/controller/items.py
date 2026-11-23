@@ -111,8 +111,8 @@ class Load:
     rejected_by: str | None = None
     rejected_at: str | None = None
     rejected_reason: str | None = None
-    appointments_pending: str | None = None   # a delta that carried its appointment baseline: why ("composite" key or
-                                              # "duplicate_keys" under the id key) - its appointment changes still wait
+    appointments_pending: str | None = None   # a delta that carried its appointment baseline: why ("composite" key,
+                                              # "duplicate_keys" in the export or "baseline_duplicate_keys") - changes wait
 
 
 def bump(obj: _T) -> _T:

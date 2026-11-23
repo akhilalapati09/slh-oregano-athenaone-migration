@@ -115,9 +115,18 @@ def test_a_chain_with_a_rejected_and_an_empty_load(env, ctx):
 
 
 
-def test_appointments_with_a_repeated_id_are_pending_with_their_own_reason(env, ctx):
+def test_a_repeated_id_in_the_baseline_is_pending_until_the_appointments_are_re_migrated(env, ctx):
     twice = HISTORY + [HISTORY[1][:5] + ["11:00"] + HISTORY[1][6:]]               # 5003 twice: a source data error
     full_load(env, ctx, FUTURE, twice)
-    load = cycle(env, ctx, 2, appointment_future=(APPT, FUTURE), appointment_history=(APPT, twice[:2]))
+    load = cycle(env, ctx, 2, appointment_future=(APPT, FUTURE), appointment_history=(APPT, twice[:2]))   # fixed at source
     note = recon(env, "L002")["appointments"]["note"]
-    assert load.appointments_pending == "duplicate_keys" and "repeated appointment id" in note
+    assert load.appointments_pending == "baseline_duplicate_keys" and "repeated appointment id in the baseline" in note
+    assert "re-migration" in note and "cannot clear" in note                       # carried into every later load
+
+
+def test_a_repeated_id_only_in_the_export_is_pending_until_fixed_at_the_source(env, ctx):
+    full_load(env, ctx, FUTURE, HISTORY)
+    twice = HISTORY + [HISTORY[1][:5] + ["11:00"] + HISTORY[1][6:]]
+    load = cycle(env, ctx, 2, appointment_future=(APPT, FUTURE), appointment_history=(APPT, twice))
+    note = recon(env, "L002")["appointments"]["note"]
+    assert load.appointments_pending == "duplicate_keys" and "fixed at the source" in note and "baseline" not in note.split("(")[0]

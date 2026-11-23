@@ -52,7 +52,8 @@ controller reject-load L001 --by "<name>" --reason WRONG_ETL_RUN
 unbalanced load (`LOAD_UNBALANCED`) unless `--allow-unbalanced` is given after review. A refused build (status keeps
 `etl_run=N` without a `load_id` change, controller log `load_refused ... code=...`) is fixed at its cause and confirmed with
 `controller etl-done --etl-run N` again (the same or a newer N). A run that failed in loading (`status`: `failed_in=loading`,
-e.g. SQL Server not ready three times) goes back to loading with `controller resume` - nothing is extracted again.
+e.g. SQL Server not ready on four attempts in a row) goes back to loading with `controller resume` - nothing is
+extracted again.
 `documents.csv` lists the documents of the load; their files stay under `<client>/sync/documents/` - delivering the
 documents themselves to athena is a separate manual step. Nothing reaches athena without `approve-load`.
 
@@ -89,9 +90,10 @@ controller approve-load L00x --by "<name>"                         # or: control
   are carried into each load unchanged and no appointment row is sent - the changes are deferred, not lost, but they
   are only delivered once both the baseline and the export carry the id. Populating the column after L001 makes the
   next delta refuse the appointments as `key changed since baseline` (still carried, load not balanced): that needs a
-  decision on re-sending the appointments; it is not automated. A REPEATED appointment id (warning "a repeated
-  Appointment Record Number 1") keeps the appointments pending too: that needs a data fix at the source, or a
-  re-migration of the appointments.
+  decision on re-sending the appointments; it is not automated. A REPEATED appointment id keeps the appointments
+  pending too. Only in the current export (warning "a repeated Appointment Record Number 1"): fix the data at the
+  source. Already in the BASELINE (warning "... in the baseline"): the baseline is carried into every later load, so a
+  source fix cannot clear it - that needs a re-migration of the appointments.
 - `key changed since baseline`: a file's key columns differ from the baseline load's - the file is not compared, its
   baseline is carried forward unchanged and the load is not balanced. For a PM file (a full export every cycle) its
   changes stay pending and go out once the key is settled; for a clinical file or documents (only the touched patients'
