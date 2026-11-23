@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import subprocess
 import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -13,7 +15,8 @@ import pytest
 
 from oregon_sync import build_agent_bundle as bb
 
-CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd")
+CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd", "5_uninstall.cmd")
+TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
 
 @pytest.fixture(scope="module")
@@ -42,7 +45,7 @@ def test_bundle_contains_cmds_with_crlf_and_manifest(bundle):
 
 def test_bundle_layout(bundle):
     folder, _ = bundle
-    for rel in ("README.md", "requirements.txt", "agent_config.example.json", "env.config.example",
+    for rel in ("README.md", "requirements.txt", "agent_config.example.json", "env.config.example", "agent_task.xml",
                 "oregon_sync/__init__.py", "oregon_sync/agent/main.py", "oregon_sync/agent/handlers.py",
                 "oregon_sync/agent/sql/ehr/changed_patients.sql", "oregon_sync/common/protocol.py",
                 "ehr_bridge/clinical_extract.py", "ehr_bridge/segment_test.py", "queries/3_ehr_extract/EHR_S01_problems.sql"):
@@ -74,12 +77,57 @@ def test_cmds_do_what_the_readme_says(bundle):
     folder, _ = bundle
     text = {name: (folder / name).read_text(encoding="utf-8") for name in CMDS}
     assert "py -m pip install --user" in text["setup.cmd"] and "-r requirements.txt" in text["setup.cmd"]
-    assert "/inheritance:r" in text["1_set_secrets.cmd"] and '"%USERNAME%":F' in text["1_set_secrets.cmd"]
+    assert "/inheritance:r" in text["1_set_secrets.cmd"] and r'"%USERDOMAIN%\%USERNAME%":F' in text["1_set_secrets.cmd"]
     assert "notepad" in text["1_set_secrets.cmd"] and r"%LOCALAPPDATA%\oregon_sync" in text["1_set_secrets.cmd"]
     assert "-m oregon_sync.agent.main check --config" in text["2_check.cmd"]
-    assert 'schtasks /Create /TN "Oregon Sync Agent" /SC ONLOGON' in text["3_install_task.cmd"]
-    assert "-m oregon_sync.agent.main run" in text["3_install_task.cmd"] and "/F" in text["3_install_task.cmd"]
+    install = text["3_install_task.cmd"]
+    assert 'schtasks /Create /TN "Oregon Sync Agent" /XML "%TASKXML%" /F' in install and "/SC ONLOGON" not in install
+    assert bb.RENDER_PY in install and r"%TEMP%" in install and 'del "%TASKXML%"' in install
+    assert r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run" in install and "/v OregonSyncAgent" in install
+    assert "-m oregon_sync.agent.main run" in install and "scheduled task" in install and "startup entry" in install
     assert r"%LOCALAPPDATA%\oregon_sync\STOP" in text["4_stop.cmd"]
+    uninstall = text["5_uninstall.cmd"]
+    assert 'schtasks /Delete /TN "Oregon Sync Agent" /F' in uninstall and "reg delete" in uninstall
+    assert "/v OregonSyncAgent" in uninstall
+
+
+def test_readme_states_network_and_untested_install():
+    readme = bb.readme("x")
+    assert "pypi.org" in readme and "files.pythonhosted.org" in readme and "SQS and S3 only" in readme
+    assert "Neither method has been run on the client machine yet" in readme and "5_uninstall.cmd" in readme
+
+
+def test_task_xml_is_well_formed_and_escapes_values():
+    root = ET.fromstring(bb.task_xml(r"DOM\TEST&USER", r"C:\Py <3>\pythonw.exe", r"C:\a&b"))
+    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", TASK_NS).text == r"DOM\TEST&USER"
+    principal = root.find("t:Principals/t:Principal", TASK_NS)
+    assert principal.find("t:UserId", TASK_NS).text == r"DOM\TEST&USER"
+    assert principal.find("t:LogonType", TASK_NS).text == "InteractiveToken"
+    assert principal.find("t:RunLevel", TASK_NS).text == "LeastPrivilege"
+    settings = root.find("t:Settings", TASK_NS)
+    assert settings.find("t:MultipleInstancesPolicy", TASK_NS).text == "IgnoreNew"
+    assert settings.find("t:ExecutionTimeLimit", TASK_NS).text == "PT0S"
+    exec_ = root.find("t:Actions/t:Exec", TASK_NS)
+    assert exec_.find("t:Command", TASK_NS).text == r"C:\Py <3>\pythonw.exe"
+    assert exec_.find("t:Arguments", TASK_NS).text == "-m oregon_sync.agent.main run"
+    assert exec_.find("t:WorkingDirectory", TASK_NS).text == r"C:\a&b"
+
+
+def test_bundle_task_template_is_utf16_with_bom_and_renders_from_environment(bundle, tmp_path):
+    folder, _ = bundle
+    raw = (folder / "agent_task.xml").read_bytes()
+    assert raw.startswith(b"\xff\xfe") and raw.decode("utf-16").count("@USER@") == 2
+    out = tmp_path / "task.xml"
+    env = {**os.environ, "USERDOMAIN": "DOM", "USERNAME": "test&user", "PYW": r"C:\Py\pythonw.exe", "APP": r"C:\agent"}
+    subprocess.run([sys.executable, "-I", "-B", "-c", bb.RENDER_PY, str(folder / "agent_task.xml"), str(out)], env=env,
+                   check=True, cwd=tmp_path)
+    rendered = out.read_bytes()
+    assert rendered.startswith(b"\xff\xfe") and "@" not in rendered.decode("utf-16")
+    root = ET.fromstring(rendered)
+    assert root.find("t:Triggers/t:LogonTrigger/t:UserId", TASK_NS).text == r"DOM\test&user"
+    assert root.find("t:Actions/t:Exec/t:Command", TASK_NS).text == r"C:\Py\pythonw.exe"
+    assert root.find("t:Actions/t:Exec/t:WorkingDirectory", TASK_NS).text == r"C:\agent"
+    assert not [c for c in '%"&|<>^' if c in bb.RENDER_PY]  # safe inside: py -c "..." on a cmd line
 
 
 def test_bundle_imports_with_only_the_bundle_on_path(bundle, tmp_path):

@@ -6,18 +6,20 @@ sources, so it can never drift from what was reviewed (same approach as ehr_brid
       requirements.txt             pinned Python packages (boto3, oracledb, python-tds + all their dependencies)
       agent_config.example.json    settings template (no secrets) - copy to agent_config.json and fill in
       env.config.example           the four secret names, empty - 1_set_secrets.cmd copies it to the user profile
+      agent_task.xml               scheduled-task template (UTF-16 with BOM), filled in by 3_install_task.cmd
       setup.cmd                    installs requirements into the user profile (no admin)
       1_set_secrets.cmd            creates %LOCALAPPDATA%\\oregon_sync\\.env.config (current user only) and opens it
       2_check.cmd                  PASS / FAIL check of config, secrets, queues, PM, EHR, work folder
-      3_install_task.cmd           scheduled task "Oregon Sync Agent": starts the agent (no window) at logon
+      3_install_task.cmd           autostart at logon: per-user scheduled task, else a HKCU ...\\Run startup entry
       4_stop.cmd                   creates %LOCALAPPDATA%\\oregon_sync\\STOP - the agent stops after the current command
+      5_uninstall.cmd              removes the scheduled task and the startup entry
       oregon_sync/                 agent + common package code (no tests, no controller code)
       ehr_bridge/                  clinical_extract.py + segment_test.py (the signed-off EHR runner the agent reuses)
       queries/3_ehr_extract/       the by-person EHR segment queries (segment_test.PACK resolves <bundle>/queries)
       MANIFEST.txt                 build time + sha256 of every file
 
 Contains code, queries and templates only - no data, no secrets file, no passwords.
-    py oregon_sync/build_agent_bundle.py       -> dist/oregon_sync_agent/ + dist/oregon_sync_agent_<date>.zip"""
+    py -m oregon_sync.build_agent_bundle       -> dist/oregon_sync_agent/ + dist/oregon_sync_agent_<date>.zip"""
 from __future__ import annotations
 
 import datetime
@@ -25,6 +27,9 @@ import hashlib
 import shutil
 import zipfile
 from pathlib import Path
+from xml.sax.saxutils import escape
+
+from oregon_sync.agent.config import STATE_DIR_NAME
 
 HERE = Path(__file__).resolve().parent          # oregon_sync/
 ROOT = HERE.parent
@@ -36,9 +41,24 @@ SKIP_DIRS = {"tests", "__pycache__", ".pytest_cache"}
 TOP_LEVEL = ("requirements.txt", "agent_config.example.json", "env.config.example")  # from oregon_sync/agent/
 EHR_FILES = ("clinical_extract.py", "segment_test.py")
 SEGMENT_QUERIES = ROOT / "sql" / "oregon_migration_queries" / "3_ehr_extract"
+STATE = rf"%LOCALAPPDATA%\{STATE_DIR_NAME}"     # the agent's fixed state folder (config.local_app_dir), as cmd.exe writes it
+TASK_NAME = "Oregon Sync Agent"
+RUN_ARGS = "-m oregon_sync.agent.main run"
+TASK_TEMPLATE = "agent_task.xml"
+
+# Fills the task template at install time from environment variables (USERDOMAIN, USERNAME, PYW, APP), XML-escaped, and
+# writes UTF-16 with BOM (what schtasks /XML expects). Runs as  py -c "<RENDER_PY>" template out  inside 3_install_task.cmd,
+# so it holds no % " & | < > ^ (chr(92) is a backslash).
+RENDER_PY = (
+    "import os,sys;from xml.sax.saxutils import escape as e;v=lambda k:e(os.environ[k]);"
+    "t=open(sys.argv[1],encoding='utf-16').read();"
+    "t=t.replace('@USER@',v('USERDOMAIN')+chr(92)+v('USERNAME')).replace('@PYTHONW@',v('PYW')).replace('@APP@',v('APP'));"
+    "open(sys.argv[2],'w',encoding='utf-16').write(t)"
+)
 
 SETUP_CMD = r"""@echo off
 rem Installs the Python packages of the sync agent into YOUR user profile (no admin rights needed).
+rem Needs outbound HTTPS to pypi.org and files.pythonhosted.org this once.
 cd /d "%~dp0"
 py -m pip install --user --disable-pip-version-check -r requirements.txt || goto :failed
 py -c "import boto3, oracledb, pytds; print('OK - packages installed')" || goto :failed
@@ -52,14 +72,14 @@ exit /b 1
 """
 
 SECRETS_CMD = r"""@echo off
-rem Creates your secrets file %LOCALAPPDATA%\oregon_sync\.env.config (once), makes it readable by YOU only, and opens it in
-rem Notepad: fill in the four values after the '=' and save. The file never leaves this machine and is not in this folder.
+rem Creates your secrets file @STATE@\.env.config (once), makes it readable by YOU only, and opens it
+rem in Notepad: fill in the four values after the '=' and save. The file never leaves this machine and is not in this folder.
 cd /d "%~dp0"
-set "STATE=%LOCALAPPDATA%\oregon_sync"
+set "STATE=@STATE@"
 set "SECRETS=%STATE%\.env.config"
 if not exist "%STATE%" mkdir "%STATE%" || goto :failed
 if not exist "%SECRETS%" copy /y "env.config.example" "%SECRETS%" >nul || goto :failed
-icacls "%SECRETS%" /inheritance:r /grant:r "%USERNAME%":F >nul || goto :failed
+icacls "%SECRETS%" /inheritance:r /grant:r "%USERDOMAIN%\%USERNAME%":F >nul || goto :failed
 notepad "%SECRETS%"
 exit /b 0
 :failed
@@ -76,18 +96,34 @@ pause
 """
 
 INSTALL_CMD = r"""@echo off
-rem Registers the scheduled task "Oregon Sync Agent": starts the agent without a window when YOU log on to this machine,
-rem with this folder as its working folder. Remove it with:  schtasks /Delete /TN "Oregon Sync Agent" /F
+rem Makes the agent start (no window) when YOU log on, with this folder as its working folder. No admin rights needed.
+rem First choice: a scheduled task for your user only (@TASK_TEMPLATE@ filled in, registered with schtasks /XML).
+rem If Task Scheduler refuses: a startup entry in your registry (HKCU ...\Run, value OregonSyncAgent).
+rem 5_uninstall.cmd removes both.
 cd /d "%~dp0"
 for /f "delims=" %%P in ('py -c "import os, sys; print(os.path.join(sys.exec_prefix, 'pythonw.exe'))"') do set "PYW=%%P"
 if not exist "%PYW%" goto :failed
-set "APP=%~dp0."
-schtasks /Create /TN "Oregon Sync Agent" /SC ONLOGON /TR "cmd /c start \"\" /D \"%APP%\" \"%PYW%\" -m oregon_sync.agent.main run" /F || goto :failed
+set "APP=%~dp0"
+set "APP=%APP:~0,-1%"
+set "TASKXML=%TEMP%\oregon_sync_agent_task.xml"
+py -c "@RENDER_PY@" "@TASK_TEMPLATE@" "%TASKXML%" || goto :failed
+schtasks /Create /TN "@TASK_NAME@" /XML "%TASKXML%" /F
+if errorlevel 1 goto :runkey
+del "%TASKXML%" >nul 2>&1
+echo Installed as scheduled task "@TASK_NAME@" - starts at your logon.
+goto :done
+:runkey
+del "%TASKXML%" >nul 2>&1
+set "RUNKEY=HKCU\Software\Microsoft\Windows\CurrentVersion\Run"
+reg add "%RUNKEY%" /v OregonSyncAgent /t REG_SZ /d "cmd /c start \"\" /D \"%APP%\" \"%PYW%\" @RUN_ARGS@" /f || goto :failed
+echo Task Scheduler refused - installed as a startup entry (HKCU Run value OregonSyncAgent) - starts at your logon.
+:done
 pause
 exit /b 0
 :failed
+if defined TASKXML del "%TASKXML%" >nul 2>&1
 echo.
-echo Could not register the task - send the messages above (they contain no patient data).
+echo Could not install the agent - send the messages above (they contain no patient data).
 pause
 exit /b 1
 """
@@ -95,27 +131,38 @@ exit /b 1
 STOP_CMD = r"""@echo off
 rem Asks the agent to stop: it finishes the command in progress, then exits. Delete the STOP file before starting it again.
 cd /d "%~dp0"
-if not exist "%LOCALAPPDATA%\oregon_sync" mkdir "%LOCALAPPDATA%\oregon_sync"
-type nul > "%LOCALAPPDATA%\oregon_sync\STOP"
-echo Stop requested. Before the next start delete %LOCALAPPDATA%\oregon_sync\STOP
+if not exist "@STATE@" mkdir "@STATE@"
+type nul > "@STATE@\STOP"
+echo Stop requested. Before the next start delete @STATE@\STOP
+pause
+"""
+
+UNINSTALL_CMD = r"""@echo off
+rem Removes the agent's autostart: the scheduled task and the startup entry ("not found" is fine). Stop it with 4_stop.cmd.
+rem This folder and @STATE@ (log, journal, secrets) are kept.
+cd /d "%~dp0"
+schtasks /Delete /TN "@TASK_NAME@" /F >nul 2>&1
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v OregonSyncAgent /f >nul 2>&1
+echo Autostart removed (scheduled task and startup entry, where present).
 pause
 """
 
 README = """# Oregon - sync agent package
 
-Built {built} from the project sources - see `MANIFEST.txt` for the checksum of every file.
+Built @BUILT@ from the project sources - see `MANIFEST.txt` for the checksum of every file.
 
 ## What the agent does
 It runs in your Windows session on this machine, asks an AWS queue (SQS) for work, and for each command reads the PM database
 (SQL Server), the EHR (Oracle) or the document drop folder, writes the result to compressed files in a local work folder,
 uploads them to the project's S3 bucket and sends back a small result message (counts, codes, file keys - no patient data).
-Local work files are deleted after every command, also when it fails.
+Local work files are deleted after every command, also when it fails. Only one agent runs per user (a second start exits).
 
 ## What it does NOT do
 - It never changes PM or EHR: read-only logins, **SELECT statements only** (`oregon_sync/agent/sql`, `queries/`), read-only
   transactions on the EHR. The check refuses a PM login that can INSERT / UPDATE / DELETE.
-- Network: **outbound HTTPS (443) to AWS SQS and S3 only**, plus the PM and EHR database connections on the local network.
-  Nothing listens for incoming connections.
+- Network at run time: **outbound HTTPS (443) to AWS SQS and S3 only**, plus the PM and EHR database connections on the
+  local network. Nothing listens for incoming connections. (`setup.cmd` needs outbound HTTPS to pypi.org and
+  files.pythonhosted.org once, to download the packages.)
 - No patient data in its log, its messages or on screen.
 - Large extracts (`extract_*` commands) run only inside the configured window (default 19:00-06:00).
 
@@ -124,12 +171,15 @@ Local work files are deleted after every command, also when it fails.
 2. Double-click **`setup.cmd`** - installs the pinned packages in `requirements.txt` into your user profile (no admin).
 3. Copy `agent_config.example.json` to **`agent_config.json`** in this folder and replace every `REPLACE-...` value.
    It holds no passwords (the agent refuses a config with secret-like keys).
-4. Double-click **`1_set_secrets.cmd`** - creates `%LOCALAPPDATA%\\oregon_sync\\.env.config`, readable by you only, and opens it
+4. Double-click **`1_set_secrets.cmd`** - creates `@STATE@\\.env.config`, readable by you only, and opens it
    in Notepad. Fill in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `PM_PASSWORD`, `EHR_PASSWORD` and save.
    Never copy, email or upload this file.
 5. Double-click **`2_check.cmd`** - every line must say `PASS`. A `FAIL <CODE>` line names what to fix.
-6. Double-click **`3_install_task.cmd`** - the agent then starts (no window) each time you log on. To start it right away:
-   `schtasks /Run /TN "Oregon Sync Agent"`.
+6. Double-click **`3_install_task.cmd`** - the agent then starts (no window) each time you log on. It registers a scheduled
+   task "Oregon Sync Agent" for your user only; if Task Scheduler refuses, it adds a startup entry to your registry
+   (`HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`, value `OregonSyncAgent`) instead, and says which one it used.
+   **Neither method has been run on the client machine yet** - check the message it prints.
+   To start right away: `schtasks /Run /TN "Oregon Sync Agent"` (task) or log off and on (startup entry).
 
 ## PM connection encryption
 `"pm_allow_unencrypted": true` lets the agent log in to the PM SQL Server without TLS (accepted for now). To encrypt, set
@@ -137,24 +187,77 @@ Local work files are deleted after every command, also when it fails.
 agent refuses to start with `PM_TLS_UNAVAILABLE` rather than log in unencrypted). With neither setting it refuses with
 `PM_ENCRYPTION_NOT_CONFIGURED`.
 
-## Stop / start
-- Stop: double-click **`4_stop.cmd`** (creates `%LOCALAPPDATA%\\oregon_sync\\STOP`); the agent finishes the current command
-  and exits.
-- Start again: delete `%LOCALAPPDATA%\\oregon_sync\\STOP`, then log off/on or run `schtasks /Run /TN "Oregon Sync Agent"`.
-  The agent refuses to start while the STOP file exists.
-- Remove: `schtasks /Delete /TN "Oregon Sync Agent" /F`.
+## Stop / start / remove
+- Stop: double-click **`4_stop.cmd`** (creates `@STATE@\\STOP`); the agent finishes the current command and exits.
+- Start again: delete `@STATE@\\STOP`, then log off/on or run `schtasks /Run /TN "Oregon Sync Agent"`.
+  The agent refuses to start while the STOP file exists or while another agent of yours is running.
+- Remove the autostart: **`5_uninstall.cmd`** (deletes the scheduled task and the startup entry, where present).
 
 ## Where things are
 | Path | What |
 |---|---|
-| `%LOCALAPPDATA%\\oregon_sync\\agent.log` | log (size-rotated, a few MB; counts and codes only) |
-| `%LOCALAPPDATA%\\oregon_sync\\journal.jsonl` | finished commands, so a repeated message is not run twice |
-| `%LOCALAPPDATA%\\oregon_sync\\work\\` | temporary work files (deleted after each command) |
-| `%LOCALAPPDATA%\\oregon_sync\\.env.config` | your secrets (created by step 4; not in this folder) |
+| `@STATE@\\agent.log` | log (size-rotated, a few MB; counts and codes only) |
+| `@STATE@\\journal.jsonl` | finished commands, so a repeated message is not run twice |
+| `@STATE@\\work\\` | temporary work files (deleted after each command) |
+| `@STATE@\\.env.config` | your secrets (created by step 4; not in this folder) |
 """
 
+
+def task_xml(user: str, pythonw: str, app: str) -> str:
+    """Task Scheduler 1.2 definition: at logon of `user` only, running as that user (interactive token, least privilege), one
+    instance at a time, no execution time limit: `pythonw -m oregon_sync.agent.main run` in folder `app`. Values are
+    XML-escaped; the bundle ships it with @USER@ / @PYTHONW@ / @APP@ placeholders that RENDER_PY fills in at install time."""
+    user, pythonw, app = escape(user), escape(pythonw), escape(app)
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>Oregon sync agent: read-only PM / EHR / document extracts to S3, commands from SQS</Description>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{pythonw}</Command>
+      <Arguments>{RUN_ARGS}</Arguments>
+      <WorkingDirectory>{app}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+"""
+
+
+def _fill(text: str, built: str = "") -> str:
+    values = {"@STATE@": STATE, "@TASK_NAME@": TASK_NAME, "@TASK_TEMPLATE@": TASK_TEMPLATE, "@RUN_ARGS@": RUN_ARGS,
+              "@RENDER_PY@": RENDER_PY, "@BUILT@": built}
+    for placeholder, value in values.items():
+        text = text.replace(placeholder, value)
+    return text
+
+
+def readme(built: str) -> str:
+    return _fill(README, built)
+
+
 GENERATED = {"setup.cmd": SETUP_CMD, "1_set_secrets.cmd": SECRETS_CMD, "2_check.cmd": CHECK_CMD,
-             "3_install_task.cmd": INSTALL_CMD, "4_stop.cmd": STOP_CMD}
+             "3_install_task.cmd": INSTALL_CMD, "4_stop.cmd": STOP_CMD, "5_uninstall.cmd": UNINSTALL_CMD}
 
 
 def _package_files() -> list[Path]:
@@ -185,9 +288,11 @@ def build(dist: Path, today: str | None = None) -> tuple[Path, Path]:
         dst = target / rel
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
-    for rel, text in {**GENERATED, "README.md": README.format(built=built)}.items():
+    for rel, text in {**GENERATED, "README.md": README}.items():
         newline = "\r\n" if rel.endswith(".cmd") else "\n"  # cmd.exe needs CRLF
-        (target / rel).write_text(text, encoding="utf-8", newline=newline)
+        (target / rel).write_text(_fill(text, built), encoding="utf-8", newline=newline)
+    template = task_xml("@USER@", "@PYTHONW@", "@APP@")  # utf-16-le + explicit BOM: byte order fixed whatever the host
+    (target / TASK_TEMPLATE).write_text("\ufeff" + template, encoding="utf-16-le", newline="\r\n")
     lines = [f"{NAME} built {built}", "sha256  path"]
     for p in sorted(x for x in target.rglob("*") if x.is_file()):
         lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(target).as_posix()}")

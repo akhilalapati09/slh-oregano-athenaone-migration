@@ -227,10 +227,8 @@ def test_help_needs_no_database_drivers(capsys):
 
 def test_single_instance_lock_refuses_a_second_holder_and_releases_on_close(tmp_path):
     lock = tmp_path / "agent.lock"
-    with m.single_instance(lock):
-        with pytest.raises(m.AlreadyRunning):
-            with m.single_instance(lock):
-                pass
+    with m.single_instance(lock), pytest.raises(m.AlreadyRunning), m.single_instance(lock):
+        pass
     with m.single_instance(lock):  # released: can be taken again
         pass
 

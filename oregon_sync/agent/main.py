@@ -7,8 +7,9 @@ Options: --secrets FILE (default %LOCALAPPDATA%\\oregon_sync\\.env.config).
 run logs to %LOCALAPPDATA%\\oregon_sync\\agent.log (size-rotated) and prints nothing; it refuses to start while the STOP
 file exists (the operator deletes it before the next start) or while another agent holds agent.lock there (one agent per
 user). Exit codes: 0 normal stop / all checks pass, 1 a check failed / STOP present / already running / the agent stopped on
-an unexpected error, 2 config or secrets error or the runtime could not be wired (e.g. a package is missing). build_runtime is the only place that builds AWS clients
-and database connections; python-tds and oracledb are imported lazily (only when a connection is opened)."""
+an unexpected error, 2 config or secrets error or the runtime could not be wired (e.g. a package is missing).
+build_runtime is the only place that builds AWS clients and database connections; python-tds and oracledb are imported
+lazily (only when a connection is opened)."""
 from __future__ import annotations
 
 import argparse
