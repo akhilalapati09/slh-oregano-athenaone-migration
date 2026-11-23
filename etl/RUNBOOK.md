@@ -20,11 +20,21 @@ Files (output) in `/data/extracts/run_<N>/`: `demographicsmatch`, `patientinsura
 ## Sync staging run (Phase 1)
 When the sync controller's `status` shows `status=building batches_loaded=n/n waiting_for=etl-done`, every batch of the run
 is in the staging database `oregano_stage` on the box. Controller sub-commands run as a one-off task of the controller task
-definition (`aws ecs run-task ... --overrides '{"containerOverrides":[{"name":"controller","command":[...]}]}'`), shown
-below as `controller <sub-command>`. The SQL scripts run on the box (`.\deploy.ps1 -Action shell -Client oregano`), with
+definition (`aws\deploy.ps1 -Action sync-run -Client oregano -Command "<sub-command and arguments>"`; it waits for the task
+and prints its exit code), shown below as `controller <sub-command>`. The SQL scripts run on the box (`.\deploy.ps1 -Action shell -Client oregano`), with
 the sa password fetched on the box into `SQLCMDPASSWORD` exactly as `etl/sql/stage/00_stage_init.sql` describes.
 **Do not deploy the controller while a run is `loading` or `building`**: a deploy restarts the current batch load or load
-build from its start (restart-safe, but slow).
+build from its start (restart-safe, but slow). Always deploy with an explicit `-ImageTag`; with `latest`, one-off tasks and
+the service can run different code.
+
+Before the first run:
+- A one-off task running `status` must succeed and `/tmp` must be writable in the container.
+- Confirm the box carries the tag `Workload=data-migration`, or every staging load is AccessDenied.
+- A rehearsal with real data shares the staging database, state table and prefixes with production; plan it as the real
+  L001 or reject it.
+- Patient identifiers travel inside SQS command bodies (PM PatientProfileIds / PatientIds) and SSM command text
+  (PatientProfileIds) by design; the queues are encrypted and TLS-only; nothing is logged. Results carry counts, codes,
+  keys and hashes.
 
 ```
 # laptop: put the two staging scripts where the box can read them
@@ -34,12 +44,14 @@ aws s3 cp etl\sql\stage\20_appt_clinical_link.sql s3://slh-migration-files-…/o
 aws s3 cp --recursive s3://slh-migration-files-…/oregano/inbound/sql/ /tmp/sql/
 sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i /tmp/sql/00_stage_init.sql
 # box, after every batch is loaded: appointment <-> clinical links (one count row per segment, counts only);
-# independent of the ETL - it does not read the link table - so before or after the next step
+# independent of the ETL - it does not read the link table - so before or after the next step. Check the counts on the
+# first run (time zones of EHR dates vs PM appointment times; PM facility names vs EHR locations)
 sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i /tmp/sql/20_appt_clinical_link.sql
 rm -rf /tmp/sql
 # laptop: the ETL against the staging database; note the run number N it prints ("run N on i-...")
 python etl\run_etl.py oregano --src-db oregano_stage
-# the controller builds load L001 from ETL run N (refused with ETL_EXPORT_MISSING if run_N was not exported)
+# the controller builds load L001 from ETL run N (refused with ETL_EXPORT_MISSING if run_N was not exported, and with
+# ETL_EXPORT_STALE if run_N was exported before the run's last batch was staged: run the ETL again)
 controller etl-done --etl-run N
 controller status                     # status=awaiting_approval ... load_id=L001
 # review s3://slh-migration-files-…/oregano/athena-loads/L001/reconciliation.json: "balanced": true, counts per file,
@@ -53,7 +65,23 @@ unbalanced load (`LOAD_UNBALANCED`) unless `--allow-unbalanced` is given after r
 `etl_run=N` without a `load_id` change, controller log `load_refused ... code=...`) is fixed at its cause and confirmed with
 `controller etl-done --etl-run N` again (the same or a newer N). A run that failed in loading (`status`: `failed_in=loading`,
 e.g. SQL Server not ready on four attempts in a row) goes back to loading with `controller resume` - nothing is
-extracted again.
+extracted again. A run that failed in `extracting` (`failed_in=extracting`) can be resumed with `controller resume`: its
+failed steps are sent again with new ids, verified batches are kept.
+
+Operator notes for every sync run:
+- Use the same `--from-date` (the default) for every ETL run that feeds the sync; a different value on a later cycle
+  removes old appointments from both files and, once appointments are diffable, produces false `deleted in source`
+  cancellations.
+- The ETL issue count "not a patient appointment" is always 0 on a sync run (only ApptKind 1 is extracted).
+- A batch failing with `PM_EXTRACT_FAILED` names the table; find the offending row at the source.
+- `status` line `invalid_pm_ids=N`: N listed PM PatientIds do not match `[A-Za-z0-9-]{1,20}` after trimming; their EHR
+  data and documents are not extracted (the rest of the batch is). Fix the id at the source.
+- If `status` shows `agent_unavailable` with nothing outstanding, run `resume`. Exit code 3 during a long batch clears
+  itself when the result arrives.
+- `command_failed code=StaleState` means the state changed meanwhile; check `status` and repeat the command.
+- First real load: compare one non-ASCII value between PM and staging.
+- Do not import `provider_worksheet.csv`, `clinical/EHR_S00_patient_scope.csv` or the `*_B` lookup files into athena.
+- Import only from `approved/` of a load whose `approve-load` printed `approved` and whose run is `delivered`.
 `documents.csv` lists the documents of the load; their files stay under `<client>/sync/documents/` - delivering the
 documents themselves to athena is a separate manual step. Nothing reaches athena without `approve-load`.
 
@@ -61,14 +89,14 @@ documents themselves to athena is a separate manual step. Nothing reaches athena
 After the migration load is approved, the controller's service loop starts a delta run by itself every
 `SYNC_INTERVAL_HOURS` (stack parameter `SyncIntervalHours`, default 24) when no run is in progress, or as soon as possible after
 `controller sync-now`. The FIRST delta starts at the next tick after the migration load is approved: import L001 into
-athena before you approve L002. A run `awaiting_approval` or `agent_unavailable` blocks the next cycle until it is
+athena before you approve L002. `pause-schedule` before approving L001 if the first delta must not start at once. A run `awaiting_approval` or `agent_unavailable` blocks the next cycle until it is
 approved, rejected, resumed or failed. The delta re-extracts only the touched patients (changed in PM, changed in the
 EHR, or new) and stages them; then, per cycle:
 
 ```
 controller status                     # phase=delta status=building waiting_for=etl-done; "touched patients=N ..."
 python etl\run_etl.py oregano --src-db oregano_stage              # the ETL on the FULL staging database; note run N
-controller etl-done --etl-run N
+controller etl-done --etl-run N       # refused ETL_RUN_NOT_NEWER unless N is newer than the baseline load's ETL run
 controller status                     # status=awaiting_approval load_id=L00x, or outcome=empty
 # review s3://slh-migration-files-…/oregano/athena-loads/L00x/reconciliation.json (counts per file: added, changed,
 # removed, sent; appointment cancellations; excluded; notes)
@@ -105,6 +133,15 @@ controller approve-load L00x --by "<name>"                         # or: control
   (`PM_BASELINE_MISSING`, `PATIENT_LIST_MISSING`, `CHANGED_IDS_MISSING` or a snapshot code in the controller log).
   Re-baseline with `controller sync-now --full-snapshot`: that delta ignores the previous snapshot and re-extracts EVERY
   listed patient (long; the load still sends only real changes). `status` shows `full_snapshot=true` for it.
+  First `snapshot_pm` on the real database: a non-numeric or negative primary key fails delta planning with
+  `BAD_SNAPSHOT_ROW`.
+- After changing an ETL rule or crosswalk that changes which patients are included, run `sync-now --full-snapshot`.
+- A future-dated stop date passing in the EHR (problem/medication/allergy status derived from the current date) is
+  delivered only when the patient is next touched; a policy that terminates between cycles leaves the export and is only
+  counted `removed`.
+- Run EXPLAIN PLAN for `changed_patients.sql` and compare the EHR server time with a `DB_UPDATED_DATE` before enabling
+  deltas.
+- Never delete (or lifecycle-expire) anything under `athena-loads/` or `sync/<run>/snapshots/`: deltas need them.
 - An L001 approved before the `last_load` mark existed (controller before M6) must be approved once more
   (`controller approve-load L001 --by "<name>"`; nothing is copied again) so the mark is written.
 - Scheduled deltas have no attachments step: documents added after go-live are not delivered by deltas.

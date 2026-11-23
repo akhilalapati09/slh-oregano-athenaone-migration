@@ -1,8 +1,8 @@
 # Oregon migration sync - operator runbook and go-live checklist
 
 For the developer/operator at our company who deploys and runs the sync application (not for the client). Written
-2026-11-23, updated against the code on branch `main` at commit `50da852` (controller follow-ups F1-F3 and the M6
-re-review follow-ups; re-check `--help` after later commits). Every command below was copied from the code or its
+2026-11-23, updated against the code on branch `main` after the final-review fix wave (fixes 1-6, minors 7a-7m;
+`--help` re-checked then; re-check it after later commits). Every command below was copied from the code or its
 `--help`; anything that could not be confirmed in the code says **not confirmed** and is listed in section 12.
 
 > **PHI rules (always).** The S3 files under `<client>/sync/` and `<client>/athena-loads/`, the staging database
@@ -35,6 +35,10 @@ The client code is `oregano` (the `-Client` value of `aws/deploy.ps1`); the cont
    on `sync-now`: only patients changed in PM (row-fingerprint snapshot diff), changed in the EHR (watermark) or new, and
    only new/changed athena rows.
 7. Approved files land in `<load>/approved/`; delivering them to athena is a **manual step outside the app**.
+
+**Identifiers in transit.** Patient identifiers travel inside SQS command bodies (PM PatientProfileIds / PatientIds) and SSM
+command text (PatientProfileIds) by design; the queues are encrypted and TLS-only; nothing is logged. Results carry counts,
+codes, keys and hashes.
 
 **Honest status.** About 1,500 unit and in-memory tests pass, including two end-to-end tests over in-memory fakes
 (`oregon_sync/controller/tests/test_phase2_e2e.py`, `oregon_sync/tests/test_e2e.py` - the latter emits every S00-S09
@@ -190,7 +194,9 @@ aws ecs update-service --cluster <cluster-arn> --service slh-migration-oregano-s
     --profile slh-migration-deployer --region us-east-1
 .\deploy.ps1 -Action sync-status -Client oregano                         # desired=1 running=1
 ```
-Use an explicit, never reused `<tag>` (the stack default is `latest` on a mutable repository - ledger minor). The
+Use an explicit, never reused `<tag>` (the stack default is `latest` on a mutable repository - ledger minor): always
+deploy with an explicit `-ImageTag`; with `latest`, one-off tasks and the service can run different code. Before the first
+run, a one-off task running `status` must succeed and `/tmp` must be writable in the container (check B-2). The
 `SYNC_*` environment (`SYNC_CLIENT`, `SYNC_BUCKET`, `SYNC_COMMAND_QUEUE_URL`, `SYNC_RESULT_QUEUE_URL`, `SYNC_STATE_TABLE`,
 `SYNC_BOX_INSTANCE_ID`, `SYNC_INTERVAL_HOURS`, `AWS_REGION`) comes from the task definition; nothing is configured by hand.
 `SYNC_INTERVAL_HOURS` is the stack parameter `SyncIntervalHours` (default 24, 1..168; `deploy-sync -SyncIntervalHours N`);
@@ -246,7 +252,8 @@ restarts from its start (restart-safe, but slow).
    runner (`ONASMARTLINKS`); it is not a config key.
 5. Double-click **`1_set_secrets.cmd`**: creates `%LOCALAPPDATA%\oregon_sync\.env.config` (readable by the current user
    only) and opens it in Notepad. Fill in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `PM_PASSWORD`, `EHR_PASSWORD`.
-6. Double-click **`2_check.cmd`** (`py -m oregon_sync.agent.main check --config ...`). One line per check:
+6. Double-click **`2_check.cmd`** (`py -m oregon_sync.agent.main check --config ...`); run it on the client machine before
+   the first start (the bundle installed in the short plain path of step 2). One line per check:
 
 | Line | PASS means | Typical FAIL codes and the fix |
 |---|---|---|
@@ -358,6 +365,9 @@ start anyway).
 ### 7.1 Before the night
 - Section 9 groups A-C ticked; **D-1 decided (and the ETL changed if "populate") - it cannot be fixed after L001**.
 - Agent installed and `2_check.cmd` all PASS; `controller status` prints `run=none`, the marks line and `schedule=active`.
+- Confirm the box carries the tag `Workload=data-migration`, or every staging load is AccessDenied (check A-2).
+- A rehearsal with real data shares the staging database, state table and prefixes with production; plan it as the real
+  L001 or reject it.
 - The document drop and `metadata.csv` final (any later change fails the attachments steps with `MANIFEST_CHANGED`).
   Hash: `(Get-FileHash -Algorithm SHA256 <drop>\metadata.csv).Hash.ToLower()` on the client machine (the controller wants
   64 lower-case hex characters, else `BAD_MANIFEST_SHA256`).
@@ -401,11 +411,14 @@ first night's timings (start/end per command kind from `agent.log`) - they are t
 ### 7.5 Abnormal states and what to do
 | You see | Meaning | Do |
 |---|---|---|
-| `status=agent_unavailable` | no result for 7,200 s while commands were outstanding (agent signed out, stopped, VPN down - or one extract running longer than 2 h, G-7). The controller exited 3 once; ECS restarted it; it now idles | fix the agent (`agent.log`, STOP file, RDP sign-out). It resumes by itself when the agent answers an outstanding command; or `controller resume` |
+| `status=agent_unavailable` | no result for 7,200 s while commands were outstanding (agent signed out, stopped, VPN down - or one extract running longer than 2 h, G-7). The controller exited 3 once; ECS restarted it; it now idles | fix the agent (`agent.log`, STOP file, RDP sign-out). It resumes by itself when the agent answers an outstanding command; or `controller resume`. If `status` shows `agent_unavailable` with nothing outstanding, run `resume`. Exit code 3 during a long batch clears itself when the result arrives |
 | controller log `stage_load_retry ... code=<CODE> attempt=n` | a batch load failed; up to 4 attempts per batch, waiting 5 / 15 / 45 minutes after the 1st / 2nd / 3rd failure | fix the cause if it repeats (box stopped, `00_stage_init` not run, `PYTHON_TOO_OLD`, ...) |
 | `status=failed failed_in=loading` | the 4th consecutive failed load of one batch; log `stage_load_failed ... code=` | fix the cause, then `controller resume` (back to `loading` with the attempts reset; nothing is extracted again). Refused `NOT_ACTIVE` if that run is no longer the active run (a newer run was started) |
 | `build_refused=<CODE>` | the load build was refused (e.g. `EXPORT_FILE_MISSING`, `KEY_COLUMN_MISSING`, `CSV_PARSE`); log `load_refused ... code= file=` | fix the cause, then `controller etl-done --etl-run N` again (same or newer N) |
-| `status=failed` (no `failed_in`) | an extract step failed for good (`BAD_PARAMS`, `MANIFEST_CHANGED`, or 3 attempts) or a bootstrap kind failed 3 times; log `run_failed run=... steps=B0001/pm` / `bootstrap_failed` | fix, then a new `controller start-run --phase migration ...` (allowed: nothing was approved) |
+| `status=failed failed_in=extracting` | an extract step failed for good (`BAD_PARAMS`, `MANIFEST_CHANGED`, or 3 attempts); log `run_failed run=... steps=B0001/pm`. A batch failing with `PM_EXTRACT_FAILED` names the table; find the offending row at the source | fix, then `controller resume`: a run that failed in `extracting` can be resumed - its failed steps go back to planned and are sent with new ids, verified batches are kept. Refused `NOT_ACTIVE` if that run is no longer the active run |
+| `status=failed` (no `failed_in`) | a bootstrap kind failed 3 times; log `bootstrap_failed` | fix, then a new `controller start-run --phase migration ...` (allowed: nothing was approved) |
+| `invalid_pm_ids=N` | N listed PM PatientIds do not match `[A-Za-z0-9-]{1,20}` after trimming; their EHR data and documents are not extracted (the rest of the batch is) | fix the ids at the source |
+| `command_failed code=StaleState` (sub-command output / log) | the state changed meanwhile | check `status` and repeat the command |
 | a command that never finishes (same `outstanding_steps` for hours, agent busy or crashing on it) | poison command | `controller fail-run --reason POISON_EHR_BATCH` (any identifier-shaped code), fix, start a new run |
 
 ### 7.6 The ETL step and the load
@@ -415,6 +428,14 @@ python etl\run_etl.py oregano --src-db oregano_stage          # note the run num
 controller etl-done --etl-run N                                # refused ETL_EXPORT_MISSING if run_N was not exported
 controller status                                              # status=awaiting_approval ... load_id=L00x
 ```
+`etl-done` also refuses `ETL_EXPORT_STALE` when `run_N`'s export was written before the run's last batch was staged (run the
+ETL again) and, for a delta, `ETL_RUN_NOT_NEWER` when N is not newer than the ETL run of the baseline load's run.
+- Use the same `--from-date` (the default) for every ETL run that feeds the sync; a different value on a later cycle
+  removes old appointments from both files and, once appointments are diffable, produces false `deleted in source`
+  cancellations.
+- The ETL issue count "not a patient appointment" is always 0 on a sync run (only ApptKind 1 is extracted).
+- Check the link SQL counts on the first run (time zones of EHR dates vs PM appointment times; PM facility names vs EHR
+  locations).
 
 ### 7.7 Review `reconciliation.json`
 `s3://<bucket>/oregano/athena-loads/L00x/reconciliation.json` (counts only; the files next to it are PHI):
@@ -433,6 +454,7 @@ controller status                                              # status=awaiting
 - `balanced: true` only when all of the above hold and `exported > 0`. **`balanced: false`** = something does not add up
   (rows lost, wrong or old ETL run - e.g. the ETL read the restored copy instead of `oregano_stage`): find out why before
   anything else. `approve-load` refuses it (`LOAD_UNBALANCED`) unless `--allow-unbalanced` is given after review.
+- First real load: compare one non-ASCII value between PM and staging.
 
 ### 7.8 Approve or reject
 ```
@@ -459,11 +481,14 @@ file recorded on the load is not in S3: nothing copied - find out why, rebuild w
 by `reject-load` can leave copies under a rejected load's `approved/` - ledger minor).
 
 After the migration approval a new migration is refused (`MIGRATION_DONE`) and **the first delta starts on the next
-controller tick** (no delta run yet, G-8): import L001 into athena before you approve L002, or `pause-schedule` first.
+controller tick** (no delta run yet, G-8): import L001 into athena before you approve L002. `pause-schedule` before
+approving L001 if the first delta must not start at once.
 An L001 approved by a controller older than M6 must be approved once more to write `last_load` (nothing copied again).
 
 **Delivery to athena is manual and out of scope of the app:** download `oregano/athena-loads/L00x/approved/` (PHI) and
-deliver it the agreed way. `approved/` also contains `provider_worksheet.csv`, `clinical/EHR_S00_patient_scope.csv` and the
+deliver it the agreed way. Import only from `approved/` of a load whose `approve-load` printed `approved` and whose run is
+`delivered`. Do not import `provider_worksheet.csv`, `clinical/EHR_S00_patient_scope.csv` or the `*_B` lookup files into
+athena. `approved/` also contains `provider_worksheet.csv`, `clinical/EHR_S00_patient_scope.csv` and the
 two lookup outputs, which are not athena import files (G-10). `documents.csv` lists only uploaded documents; their files
 stay under `oregano/sync/documents/<sha[:2]>/<sha><ext>` (its `s3_key` column) and must be delivered separately.
 
@@ -492,6 +517,8 @@ waiting_for=etl-done`, `touched patients=.. from_pm=.. from_ehr=.. both=.. new=.
 excluded_ehr_ids=..`), the ETL on the full staging database, `controller etl-done --etl-run N`, review, approve or reject.
 `unknown_ehr_ids` > 0 = EHR-changed ids that are not in the current PM patient list (worth a look, counts only);
 `excluded_ehr_ids` = EHR changes of patients flagged not included (not touched; a PM-side change still re-extracts them).
+PM PatientIds are trimmed before they are matched with the EHR ids (a padded PM id still matches). `etl-done` for a delta
+refuses `ETL_RUN_NOT_NEWER` unless N is newer than the ETL run of the baseline load's run.
 
 **Planning faults and re-baseline.** `failed_in=planning` (controller log `delta_planning_failed code=PM_BASELINE_MISSING
 | PM_SNAPSHOT_MISSING | PATIENT_LIST_MISSING | CHANGED_IDS_MISSING | <snapshot code> | <AWS code>`) means the previous
@@ -500,7 +527,10 @@ snapshot, a patient list or the changed-ids file could not be used. A transient 
 `controller sync-now --full-snapshot`: that delta ignores the previous snapshot and re-extracts **every listed patient**
 (about the Phase 1 volume - long; the load still sends only real changes); `status` shows `full_snapshot=true`. A pending
 full request survives a later plain `sync-now` (full wins). A delta start without an EHR watermark mark is refused
-`NO_MIGRATION`.
+`NO_MIGRATION`. After changing an ETL rule or crosswalk that changes which patients are included, run `sync-now
+--full-snapshot`. First `snapshot_pm` on the real database: a non-numeric or negative primary key fails delta planning with
+`BAD_SNAPSHOT_ROW`. Run EXPLAIN PLAN for `changed_patients.sql` and compare the EHR server time with a `DB_UPDATED_DATE`
+before enabling deltas (checks D-2, D-3).
 
 **Outcomes.**
 - **`outcome=empty`**: nothing to send - no file to deliver, no file refused, and the staging counts balance (a cycle with
@@ -532,6 +562,11 @@ full request survives a later plain `sync-now` (full wins). A delta start withou
 **Excluded patients.** In the full load and in every delta, clinical rows and documents of a patient absent from the
 `demographicsmatch` export (excluded by the ETL - obsolete, no PatientId, a rule) are not sent, only counted
 (`excluded_rows`, `excluded`). Rows already delivered for a patient the ETL excludes later stay in athena.
+
+**Changes between cycles.** A future-dated stop date passing in the EHR (problem/medication/allergy status derived from the
+current date) is delivered only when the patient is next touched; a policy that terminates between cycles leaves the export
+and is only counted `removed`. Never delete (or lifecycle-expire) anything under `athena-loads/` or `sync/<run>/snapshots/`:
+deltas need them (check D-12).
 
 **Days and volatile columns.** `Extraction Date` (S01-S04, `TO_CHAR(SYSDATE)`) is a run stamp: it stays in the files but is
 left out of the row hash (`#volatile=` in the manifest), so a clinical row re-extracted on a later day is not re-sent; a
@@ -634,20 +669,20 @@ Exit codes for all: **0** done, **1** unexpected error (logged by class name), *
 | `run` | the service loop (image default): results in, commands out, stages, scheduler, until SIGTERM |
 | `start-run --phase migration\|delta [--manifest-sha256 X]` | create a run and send the bootstrap commands; `X` adds the attachments step |
 | `status [--run R]` | counts and ids of the active (or given) run, marks, outstanding commands |
-| `etl-done --etl-run N [--run R]` | the ETL run N is exported (`oregano/extracts/run_N/demographicsmatch.csv` must exist): build the load |
+| `etl-done --etl-run N [--run R]` | the ETL run N is exported (`oregano/extracts/run_N/demographicsmatch.csv` must exist, written after the run's last staged batch; a delta's N newer than its baseline's): build the load |
 | `sync-now [--full-snapshot]` | ask the loop for a delta cycle as soon as no run is in progress (also while paused); `--full-snapshot`: ignore the previous PM snapshot, re-extract every listed patient (re-baseline); a pending full request survives a plain `sync-now` |
 | `pause-schedule --by "<name>"` | no interval-triggered delta from now on; prints `schedule=paused` |
 | `resume-schedule --by "<name>"` | interval deltas again; prints `schedule=active` |
 | `approve-load L00x --by "<name>" [--allow-unbalanced]` | copy the load's files to `approved/`, approve, move marks, run delivered |
 | `reject-load L00x --by "<name>" --reason CODE` | load rejected, its run failed (`failed_in=approval`) |
-| `resume [--run R]` | `agent_unavailable` -> planning / extracting; failed in loading -> loading |
+| `resume [--run R]` | `agent_unavailable` -> planning / extracting; failed in extracting / loading -> there (`--help`: "failed in extracting / loading -> there") |
 | `fail-run [--run R] --reason CODE` | mark a run failed (e.g. a poison command) |
 `--by`: 1-64 characters `[A-Za-z0-9 ._@-]`; `--reason`: `[A-Za-z_][A-Za-z0-9_]{0,63}`. Run them with
 `.\deploy.ps1 -Action sync-run -Client oregano -Command "<sub-command and arguments>"` (section 4; never executed).
 
 Codes per sub-command (exit 2): `start-run` - `BAD_MANIFEST_SHA256`, `MIGRATION_DONE`, `MIGRATION_AWAITING_APPROVAL`,
 `RUN_ACTIVE`, `NO_MIGRATION`, `APPROVAL_IN_PROGRESS`; `etl-done` - `BAD_ETL_RUN`, `NO_RUN`, `NOT_BUILDING`,
-`ETL_EXPORT_MISSING`; `sync-now` - `NO_MIGRATION`; `pause-schedule` / `resume-schedule` - `BAD_APPROVER`; `approve-load`
+`ETL_EXPORT_MISSING`, `ETL_EXPORT_STALE`, `ETL_RUN_NOT_NEWER`; `sync-now` - `NO_MIGRATION`; `pause-schedule` / `resume-schedule` - `BAD_APPROVER`; `approve-load`
 - `BAD_LOAD_ID`, `BAD_APPROVER`, `NO_LOAD`, `NOT_AWAITING_APPROVAL`, `LOAD_UNBALANCED`, `RUN_FAILED`,
 `RUN_NOT_AWAITING_APPROVAL`, `EMPTY_LOAD`, `LOAD_FILE_MISSING <file>`; `reject-load` - `BAD_REASON`, `BAD_LOAD_ID`,
 `BAD_APPROVER`, `NO_LOAD`, `APPROVAL_IN_PROGRESS`, `NOT_AWAITING_APPROVAL`; `resume` - `NO_RUN`, `NOT_RESUMABLE`,
@@ -661,24 +696,25 @@ runtime could not be wired. Synthetic generator: 0 ok, 2 `refused: <CODE>` (not 
 | Status | Entered by | Left by |
 |---|---|---|
 | `planning` | `start-run` (operator) or the scheduler (delta); `resume` / a returning result while the bootstrap is incomplete | bootstrap complete -> `extracting` (delta: `extracting` or `empty`); silence -> `agent_unavailable`; a bootstrap kind failed 3 times -> `failed`; a delta planning fault -> `failed` (`failed_in=planning`; a transient one is retried); `fail-run` |
-| `extracting` | bootstrap complete; `resume` / a returning result | every step verified -> `loading`; a step failed -> `failed`; silence -> `agent_unavailable`; `fail-run` |
+| `extracting` | bootstrap complete; `resume` / a returning result; `resume` of a run failed in extracting | every step verified -> `loading`; a step failed -> `failed` (`failed_in=extracting`); silence -> `agent_unavailable`; `fail-run` |
 | `agent_unavailable` | controller: 7,200 s without a result while commands are outstanding (exit 3 once) | a result for an outstanding command or `resume` -> `planning`/`extracting`; `fail-run` |
 | `loading` | every step verified; `resume` of a run failed in loading | all batches staged -> `building`; 4th failed load of a batch -> `failed` (`failed_in=loading`); `fail-run` |
 | `building` | loading done | load built -> `awaiting_approval`; delta with nothing to send -> `empty`; an already rejected load -> `failed` (`approval`); `fail-run`. A refused build stays here (`build_refused`) |
 | `awaiting_approval` | load built | `approve-load` -> `delivered`; `reject-load` -> `failed` (`approval`); `fail-run` -> `failed` (`operator`), refused with `APPROVAL_IN_PROGRESS` once approval began |
 | `delivered` | `approve-load` (after the marks) | final |
 | `empty` | delta: no touched patient, or an empty delta load | final (marks committed) |
-| `failed` | see above | final; `resume` only for `failed_in=loading` (active run) |
+| `failed` | see above | final; `resume` only for `failed_in=extracting` or `failed_in=loading` (active run) |
 
-`failed_in` (shown by `status`): `planning`, `loading`, `approval`, `operator`, or absent (extraction / bootstrap).
+`failed_in` (shown by `status`): `planning`, `extracting`, `loading`, `approval`, `operator`, or absent (bootstrap).
 Load statuses (`items.LOAD_STATUSES`): `awaiting_approval` (built), `approved` (`approve-load`), `rejected` (`reject-load`),
-`empty` (delta with nothing to send); `building` is defined but not written by the current code. Batch step statuses:
-`planned`, `sent`, `verified`, `failed` (`uploaded` defined, not used).
+`empty` (delta with nothing to send). Batch step statuses: `planned`, `sent`, `verified`, `failed`. The controller keeps no
+per-patient item in the state table.
 
 ### 11.3 Codes an operator can see
 **Controller refusals** (stderr, exit 2): `RUN_ACTIVE`, `MIGRATION_DONE`, `MIGRATION_AWAITING_APPROVAL`, `NO_MIGRATION`,
 `APPROVAL_IN_PROGRESS` (approval started; finish it with `approve-load`), `BAD_MANIFEST_SHA256`, `NO_RUN`, `BAD_ETL_RUN`,
-`NOT_BUILDING`, `ETL_EXPORT_MISSING` (`run_N/demographicsmatch.csv` not in S3), `BAD_LOAD_ID`, `BAD_APPROVER`, `NO_LOAD`,
+`NOT_BUILDING`, `ETL_EXPORT_MISSING` (`run_N/demographicsmatch.csv` not in S3), `ETL_EXPORT_STALE` (the export is older
+than the run's last staged batch), `ETL_RUN_NOT_NEWER` (a delta's ETL run is not newer than its baseline's), `BAD_LOAD_ID`, `BAD_APPROVER`, `NO_LOAD`,
 `NOT_AWAITING_APPROVAL`, `LOAD_UNBALANCED`, `RUN_FAILED`, `RUN_NOT_AWAITING_APPROVAL`, `EMPTY_LOAD`,
 `LOAD_FILE_MISSING <file>`, `BAD_REASON`, `NOT_RESUMABLE`, `NOT_ACTIVE`, `NOT_AGENT_UNAVAILABLE`, `RUN_FINISHED`; plus
 `Controller not started: missing environment variable <NAME>` (exit 2).
@@ -695,7 +731,8 @@ an AWS error code / exception class name for a permanent AWS/IO error.
 `LOAD_FILE_ROWS` (landed rows differ from the file's), `LOAD_CONVERSION` (a PM value did not convert), `LOAD_INCOMPLETE`,
 `LOAD_ROW_MISMATCH`, `STAGE_SCHEMA_DRIFT`, `STAGE_KEY_MISSING`, `STAGE_COLUMNS_MISSING`, other `STAGE_*`, `BUILD_FAILED`,
 `SQL_FAILED MSG=<n>`, `SSM_<STATUS>` (e.g. `SSM_FAILED`), `SSM_INVOCATION_MISSING`, `SSM_WAIT_EXCEEDED`, `SCRIPT_TOO_LARGE`,
-`BAD_PARAMS`, or an AWS error code.
+`BAD_PARAMS`, an AWS error code, or an exception class name for an unexpected error (log `stage_load_unexpected ...
+code=<Class> at=<module>:<line>`; the attempt counts and the backoff applies).
 
 **Bootstrap / delta planning** (log `bootstrap_failed ... code=`, `delta_planning_failed ... code=`; transient:
 `delta_planning_deferred`, `result_deferred`): `NO_PATIENT_LIST`,
