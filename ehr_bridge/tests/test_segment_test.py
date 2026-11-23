@@ -169,15 +169,28 @@ def test_main_end_to_end_with_fake_database_writes_counts_only(tmp_path, monkeyp
         assert secret not in report
 
 
+def with_names_equal_to_tables(stmt: str) -> set[str]:
+    """WITH element names that equal an ML table the statement reads (ORA-32039 on 11g)."""
+    names = {n.upper() for n in re.findall(r"(?:\bWITH|,)\s*([A-Za-z_]\w*)\s+AS\s*\(", stmt)}
+    tables = {t.upper() for t in re.findall(r"\bML\.([A-Za-z_]\w*)", stmt)}
+    return names & tables
+
+
+def syntax_newer_than_11g(stmt: str) -> str | None:
+    """The first 12c+ construct in the statement (FETCH FIRST / OFFSET ROWS, ON OVERFLOW, LATERAL, APPLY), else None."""
+    hit = re.search(r"\bFETCH\s+(FIRST|NEXT)\b|\bOFFSET\s+\d+\s+ROWS?\b|\bON\s+OVERFLOW\b|\bLATERAL\b|"
+                    r"\b(CROSS|OUTER)\s+APPLY\b", stmt, re.I)
+    return hit.group(0) if hit else None
+
+
 def test_no_with_name_equals_a_table_it_reads():
     """ORA-32039 on ONA0067 (2026-11-20): a WITH element named like a table it reads (obs -> ML.OBS) is taken as a
     recursive query. Every query in the pack must keep WITH names distinct from the ML tables it references."""
     pack = st.PACK
     for f in sorted(pack.glob("[34]_ehr_*/*.sql")):
         for stmt in st.statements(f.read_text(encoding="utf-8")):
-            names = {n.upper() for n in re.findall(r"(?:\bWITH|,)\s*([A-Za-z_]\w*)\s+AS\s*\(", stmt)}
-            tables = {t.upper() for t in re.findall(r"\bML\.([A-Za-z_]\w*)", stmt)}
-            assert not names & tables, f"{f.name}: WITH name(s) {names & tables} equal a table"
+            clash = with_names_equal_to_tables(stmt)
+            assert not clash, f"{f.name}: WITH name(s) {clash} equal a table"
 
 
 def test_queries_avoid_syntax_newer_than_oracle_11g():
@@ -185,6 +198,5 @@ def test_queries_avoid_syntax_newer_than_oracle_11g():
     ROWNUM; no 12c+ syntax (FETCH FIRST / OFFSET ROWS, LISTAGG ON OVERFLOW, LATERAL, CROSS/OUTER APPLY)."""
     for f in sorted(st.PACK.glob("[34]_ehr_*/*.sql")):
         for stmt in st.statements(f.read_text(encoding="utf-8")):
-            hit = re.search(r"\bFETCH\s+(FIRST|NEXT)\b|\bOFFSET\s+\d+\s+ROWS?\b|\bON\s+OVERFLOW\b|\bLATERAL\b|"
-                            r"\b(CROSS|OUTER)\s+APPLY\b", stmt, re.I)
-            assert not hit, f"{f.name}: '{hit.group(0)}' is not Oracle 11g syntax"
+            hit = syntax_newer_than_11g(stmt)
+            assert not hit, f"{f.name}: '{hit}' is not Oracle 11g syntax"

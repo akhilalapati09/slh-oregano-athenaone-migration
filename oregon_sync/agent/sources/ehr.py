@@ -1,0 +1,156 @@
+"""Reads the client's athenaFlow EHR (Oracle 11g, schema ML) strictly read-only for the sync agent by reusing the signed-off
+clinical extraction runner ehr_bridge/clinical_extract.py: the by-person segment queries (sql/oregon_migration_queries/
+3_ehr_extract) for a batch of PM PatientIds, the database server time (the change watermark), and the PM PatientIds whose
+EHR rows changed since a watermark (oregon_sync/agent/sql/ehr/changed_patients.sql).
+
+    db = clinical_extract.Db(password)             # read-only login ONASMARTLINKS; connects on first use
+    source = EhrSource(db)
+    watermark = source.server_time()               # '2026-11-23T14:05:09', server clock: the next run's `since`
+    ids = source.changed_patients(previous)        # sorted distinct PM PatientIds changed at or after `previous`
+    source.extract(ids, Path("out/ehr_batch1"), segments=RUNNER_SEGMENTS)   # EHR_Sxx_*.csv.gz -> {query key: rows}
+    db.close()
+
+Read-only: every statement goes through clinical_extract.Db.fetch - read-only login, SET TRANSACTION READ ONLY, the
+transaction ended after each query, call_timeout CALL_TIMEOUT_MS, transient faults retried with bounded backoff. Nothing is
+created or written in the source.
+Segments: the runner runs S00..S09 by person (RUNNER_SEGMENTS). S10 (document text and audit trail) is one query per
+document (:sdid) and the runner does not run it, so extract raises EhrSourceError("UNSUPPORTED_SEGMENT") for it - the
+default SEGMENTS names S10 and therefore raises until that is decided.
+PHI: extract files are written only in out_dir, which must be empty or not exist (one fresh folder per command, so a retry
+never mixes two runs); only EHR_Sxx_*.csv.gz files are left there. Errors (EhrSourceError) carry a code, a segment / query
+name and an exception class name only, original chained; logs hold counts only; PM PatientIds are never echoed.
+Import layout: ehr_bridge/ and oregon_sync/ side by side in one folder that is on sys.path (ehr_bridge is used as a namespace
+package and puts its own folder on sys.path for segment_test), with the query pack at <folder>/queries or
+<folder>/sql/oregon_migration_queries (segment_test.PACK)."""
+from __future__ import annotations
+
+import gzip
+import logging
+import re
+import shutil
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+
+from ehr_bridge import clinical_extract
+
+RUNNER_SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09")
+SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10")
+SERVER_TIME_SQL = """SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL"""
+CHANGED_PATIENTS_FILE = Path(__file__).resolve().parent.parent / "sql" / "ehr" / "changed_patients.sql"
+TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
+RUNNER_BOOKKEEPING = ("manifest.json", "manifest.tmp")   # clinical_extract.Progress resume state: not needed, removed
+COPY_BYTES = 1 << 20
+
+_log = logging.getLogger(__name__)
+
+
+class EhrSourceError(RuntimeError):
+    def __init__(self, code: str, segment: str = "*", error: str = ""):
+        super().__init__(f"{code} segment={segment}" + (f" error={error}" if error else ""))
+        self.code = code
+        self.segment = segment
+        self.error = error
+
+
+# ---------- pure helpers (unit tested) ----------
+
+def is_timestamp(value: object) -> bool:
+    """True for a real date-time written 'YYYY-MM-DDTHH:MM:SS' (the server_time() format)."""
+    if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H:%M:%S")
+    except ValueError:
+        return False
+    return True
+
+
+def validated_ids(pm_patient_ids: Sequence[str]) -> list[str]:
+    """Sorted distinct PM PatientIds, each valid by the runner's rule (segment_test.valid_pm_id); the value is never echoed."""
+    ids = list(pm_patient_ids)
+    if not ids:
+        raise EhrSourceError("NO_PATIENT_IDS")
+    if not all(isinstance(i, str) and clinical_extract.st.valid_pm_id(i) for i in ids):
+        raise EhrSourceError("INVALID_PM_ID")
+    return sorted(set(ids))
+
+
+def check_segments(segments: Sequence[str]) -> None:
+    if not segments:
+        raise EhrSourceError("NO_SEGMENTS")
+    for seg in segments:
+        if seg not in RUNNER_SEGMENTS:
+            raise EhrSourceError("UNSUPPORTED_SEGMENT", seg)
+        if not clinical_extract.segment_files(clinical_extract.SEGMENT_DIR, [seg]):
+            raise EhrSourceError("SEGMENT_QUERY_MISSING", seg)
+
+
+# ---------- I/O ----------
+
+def _gzip_replace(plain: Path) -> None:
+    """<name>.csv -> <name>.csv.gz (streamed, mtime 0, via .part renamed when complete); the plain file is removed always."""
+    target = plain.with_name(plain.name + ".gz")
+    part = target.with_name(target.name + ".part")
+    try:
+        with open(plain, "rb") as src, open(part, "wb") as raw, \
+                gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+            shutil.copyfileobj(src, gz, COPY_BYTES)
+        part.replace(target)
+    finally:
+        part.unlink(missing_ok=True)
+        plain.unlink(missing_ok=True)
+
+
+def _single_statement(path: Path) -> str:
+    stmts = clinical_extract.st.statements(path.read_text(encoding="utf-8"))
+    if len(stmts) != 1:
+        raise EhrSourceError("EHR_QUERY_INVALID", path.stem)
+    return stmts[0]
+
+
+class EhrSource:
+    def __init__(self, db: clinical_extract.Db):
+        self._db = db
+
+    def extract(self, pm_patient_ids: Sequence[str], out_dir: Path, segments: Sequence[str] = SEGMENTS) -> dict[str, int]:
+        check_segments(segments)
+        ids = validated_ids(pm_patient_ids)
+        if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+            raise EhrSourceError("OUT_DIR_NOT_EMPTY")
+        out_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            counts = clinical_extract.extract_for_ids(self._db, ids, out_dir, list(segments))
+            for plain in sorted(out_dir.glob("*.csv")):
+                _gzip_replace(plain)
+        except clinical_extract.QueriesFailed as exc:
+            raise EhrSourceError("EHR_EXTRACT_FAILED", ",".join(exc.keys), type(exc).__name__) from exc
+        except Exception as exc:
+            raise EhrSourceError("EHR_EXTRACT_FAILED", "*", type(exc).__name__) from exc
+        finally:
+            for leftover in [*out_dir.glob("*.csv"), *(out_dir / name for name in RUNNER_BOOKKEEPING)]:
+                leftover.unlink(missing_ok=True)
+        _log.info("EHR extract: %d patients; %s", len(ids), ", ".join(f"{k} {v} rows" for k, v in counts.items()))
+        return counts
+
+    def server_time(self) -> str:
+        try:
+            _, rows = self._db.fetch(SERVER_TIME_SQL, None)
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_SERVER_TIME_FAILED", "server_time", type(exc).__name__) from exc
+        value = rows[0][0] if rows else None
+        if not is_timestamp(value):
+            raise EhrSourceError("EHR_SERVER_TIME_INVALID", "server_time")
+        return value
+
+    def changed_patients(self, since: str) -> list[str]:
+        if not is_timestamp(since):
+            raise EhrSourceError("INVALID_SINCE", "changed_patients")
+        sql = _single_statement(CHANGED_PATIENTS_FILE)
+        try:
+            _, rows = self._db.fetch(sql, None, {"since": since})
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_CHANGED_PATIENTS_FAILED", "changed_patients", type(exc).__name__) from exc
+        ids = sorted({str(r[0]) for r in rows if r[0] is not None})
+        _log.info("EHR changed patients: %d", len(ids))
+        return ids

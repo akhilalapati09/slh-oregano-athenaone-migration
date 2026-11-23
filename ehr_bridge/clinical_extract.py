@@ -54,6 +54,7 @@ FETCH_ROWS = 5000                      # version 2 streams: never holds a whole 
 TRANSIENT = ("ORA-03113", "ORA-03114", "ORA-03135", "ORA-12170", "ORA-12541", "ORA-12543", "ORA-12514", "ORA-01555",
              "DPY-4011", "DPY-6005", "DPY-1001")
 MAX_ATTEMPTS = 4
+BATCH = 500                            # version 1: PM PatientIds per query
 
 
 class ExtractError(Exception):
@@ -62,6 +63,13 @@ class ExtractError(Exception):
 
 class Transient(ExtractError):
     """Connection-level fault (dropped link, snapshot too old) - worth a bounded retry."""
+
+
+class QueriesFailed(ExtractError):
+    """Raised after a run in which one or more queries failed (the others ran). keys = the failed query keys."""
+    def __init__(self, keys: list[str]):
+        super().__init__(f"{len(keys)} queries failed: {', '.join(keys)}")
+        self.keys = keys
 
 
 # ---------- pure helpers ----------
@@ -128,6 +136,13 @@ def chunks(items: list, size: int) -> list[list]:
 
 def ids_digest(ids: list[str]) -> str:
     return hashlib.sha256("\n".join(ids).encode()).hexdigest()
+
+
+def segment_files(directory: Path, segments: list[str]) -> list[Path]:
+    """The segment files (EHR_S00..S09) of a version folder, only the given segments (e.g. ['S01', 'S09']); all if none."""
+    files = sorted(directory.glob("EHR_S0*.sql"))
+    want = {s.strip().upper() for s in segments}
+    return [f for f in files if f.name.split("_")[1] in want] if want else files
 
 
 def _job(f: Path, stmts: list[str], i: int, **kw) -> dict:
@@ -202,14 +217,16 @@ class Db:
         self.con.commit()                                   # ends the read-only transaction (nothing was written)
         self.con.cursor().execute("SET TRANSACTION READ ONLY")
 
-    def fetch(self, sql: str, pm_ids: list[str] | None) -> tuple[list[str], list[tuple]]:
-        """Version 1: one batch query, all rows (a batch is small). Retries transient faults."""
+    def fetch(self, sql: str, pm_ids: list[str] | None,
+              binds: dict[str, str] | None = None) -> tuple[list[str], list[tuple]]:
+        """Version 1: one batch query, all rows (a batch is small). Retries transient faults.
+        binds: other named bind values, used when pm_ids is None (the sync agent's change query)."""
         for attempt in range(1, MAX_ATTEMPTS + 1):
             try:
                 if self.con is None:
                     self.open()
                     self.ids_type = self.con.gettype("SYS.ODCIVARCHAR2LIST")
-                bind = {"pm_ids": self.ids_type.newobject(pm_ids)} if pm_ids is not None else {}
+                bind = {"pm_ids": self.ids_type.newobject(pm_ids)} if pm_ids is not None else dict(binds or {})
                 cur = self.con.cursor(); cur.arraysize = 2000
                 cur.execute(sql, bind)
                 cols = [column_name(d[0]) for d in cur.description]
@@ -314,6 +331,35 @@ def run_job(db: Db, job: dict, batches: list[list[str]], run_dir: Path, prog: Pr
     log(f"{job['key']}: DONE {state['rows']} rows in {time.time() - started:.0f}s")
 
 
+def run_jobs(db: Db, jobs: list[dict], batches: list[list[str]], run_dir: Path, prog: Progress, log) -> None:
+    """Every job in turn; one broken query does not stop the others. Raises QueriesFailed at the end if any failed."""
+    failed = []
+    for j in jobs:
+        try:
+            run_job(db, j, batches, run_dir, prog, log)
+        except ExtractError as e:          # one broken query must not stop the others
+            prog.job(j["key"])["status"] = "failed"; prog.save()
+            failed.append(j["key"]); log(f"{j['key']}: FAILED - {e}")
+    log("Summary: " + ", ".join(f"{k} {v['rows']} rows {v['status']}" for k, v in prog.data["jobs"].items()))
+    if failed:
+        raise QueriesFailed(failed)
+
+
+def _quiet(msg: str) -> None:
+    """Default log of extract_for_ids: callers that need the progress lines pass their own."""
+
+
+def extract_for_ids(db: Db, ids: list[str], out: Path, segments: list[str], batch: int = BATCH,
+                    log=_quiet) -> dict[str, int]:
+    """Version 1 for exactly these (valid, de-duplicated) PM PatientIds into the existing folder `out`: one CSV per query
+    (<query key>.csv) + manifest.json (resume state). segments e.g. ['S01', 'S09'], all (S00..S09) if empty.
+    Returns rows written per query key; raises QueriesFailed (after running the others) if any query failed."""
+    jobs = query_jobs(segment_files(SEGMENT_DIR, segments))
+    prog = Progress(out, ids_digest(ids), batch)
+    run_jobs(db, jobs, chunks(ids, batch), out, prog, log)
+    return {j["key"]: prog.job(j["key"])["rows"] for j in jobs}
+
+
 def main(argv: list[str] | None = None, connect=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     src = ap.add_mutually_exclusive_group(required=True)
@@ -321,7 +367,7 @@ def main(argv: list[str] | None = None, connect=None) -> int:
     src.add_argument("--all", action="store_true")
     ap.add_argument("--out", default=os.path.join(os.path.expanduser("~"), "oregon_extract"))
     ap.add_argument("--segments", default="", help="e.g. S01,S09 (default: S00-S09)")
-    ap.add_argument("--batch", type=int, default=500)
+    ap.add_argument("--batch", type=int, default=BATCH)
     ap.add_argument("--resume", default="")
     a = ap.parse_args(argv)
     if not 1 <= a.batch <= 5000:
@@ -329,10 +375,8 @@ def main(argv: list[str] | None = None, connect=None) -> int:
     if connect is None and not st.require_oracledb():
         return 2
 
-    files = sorted((ALL_DIR if a.all else SEGMENT_DIR).glob("EHR_S0*.sql"))
-    if a.segments:
-        want = {s.strip().upper() for s in a.segments.split(",")}
-        files = [f for f in files if f.name.split("_")[1] in want]
+    segments = a.segments.split(",") if a.segments else []
+    files = segment_files(ALL_DIR if a.all else SEGMENT_DIR, segments)
     if not files:
         ap.error("no segment files selected")
     jobs = all_jobs(files) if a.all else query_jobs(files)
@@ -360,7 +404,7 @@ def main(argv: list[str] | None = None, connect=None) -> int:
                 ids, bad = read_ids(input("PM PatientIds, comma separated (not saved): ").split(","))
             if not ids:
                 log("no valid PM PatientIds - nothing to do"); return 2
-            prog = Progress(run_dir, ids_digest(ids), a.batch)
+            Progress(run_dir, ids_digest(ids), a.batch)     # a --resume with another list stops here, before the password
             batches = chunks(ids, a.batch)
             log(f"run {run_dir.name} on {socket.gethostname()}: version 1 BY PERSON, {len(ids)} patients "
                 f"({bad} invalid lines skipped), {len(batches)} batches of <= {a.batch}, {len(jobs)} queries")
@@ -371,14 +415,13 @@ def main(argv: list[str] | None = None, connect=None) -> int:
                 log(f"  NOTE {j['key']}: location allowlist not signed off yet (own CTE = -1) - nothing excluded by location")
         db = Db(getpass.getpass(f"Password for {st.DB_USER} (not shown, not saved): "), connect)
         failed = []
-        for j in jobs:
-            try:
-                run_job(db, j, batches, run_dir, prog, log)
-            except ExtractError as e:          # one broken query must not stop the others
-                prog.job(j["key"])["status"] = "failed"; prog.save()
-                failed.append(j["key"]); log(f"{j['key']}: FAILED - {e}")
-        log("Summary: " + ", ".join(f"{k} {v['rows']} rows {v['status']}" for k, v in prog.data["jobs"].items()))
-        if failed:
+        try:
+            if a.all:
+                run_jobs(db, jobs, batches, run_dir, prog, log)
+            else:
+                extract_for_ids(db, ids, run_dir, segments, a.batch, log)
+        except QueriesFailed as e:
+            failed = e.keys
             log(f"{len(failed)} queries failed: {', '.join(failed)}. Fix and re-run with --resume {run_dir}")
         log(f"CSV folder (PHI - keep on this machine): {run_dir}")
         return 1 if failed else 0
