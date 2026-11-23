@@ -111,7 +111,7 @@ def changed_source(env, artifact: bool = False) -> None:
 @pytest.mark.parametrize("artifact", [False, True], ids=["inline", "artifact"])
 def test_a_delta_plans_batches_over_the_touched_patients(env, artifact, caplog):
     changed_source(env, artifact)
-    with caplog.at_level("INFO", logger="oregon_sync.controller.bootstrap"):
+    with caplog.at_level("INFO", logger="oregon_sync.controller.delta_runs"):
         delta(env)
     run = run_of(env)
     assert run.status == "extracting"
@@ -135,7 +135,7 @@ def test_the_ehr_watermark_never_moves_backwards(env):
 def test_a_table_new_since_the_previous_snapshot_counts_as_all_added(env, caplog):
     migration_delivered(env)
     env.agent.snapshot = {**env.agent.snapshot_rows(), "Appointments": [(1, 900004, row_digest("a"))]}
-    with caplog.at_level("INFO", logger="oregon_sync.controller.bootstrap"):
+    with caplog.at_level("INFO", logger="oregon_sync.controller.delta_runs"):
         delta(env)
     assert [b.patient_profile_ids for b in env.state.batches(DELTA)] == [(900004,)]
     assert "snapshot_table_new run=R20261123120000 table=Appointments" in caplog.text
@@ -144,7 +144,7 @@ def test_a_table_new_since_the_previous_snapshot_counts_as_all_added(env, caplog
 def test_a_damaged_snapshot_fails_the_run_with_the_code_and_table(env, caplog):
     migration_delivered(env)
     env.objects.put(keys.snapshot_key(CLIENT, OLD_RUN, "PatientProfile"), b"not gzip")
-    with caplog.at_level("INFO", logger="oregon_sync.controller.bootstrap"):
+    with caplog.at_level("INFO", logger="oregon_sync.controller.delta_runs"):
         delta(env)
     assert run_of(env).status == "failed" and env.state.batches(DELTA) == []
     assert "delta_diff_failed run=R20261123120000 code=BAD_GZIP table=PatientProfile" in caplog.text

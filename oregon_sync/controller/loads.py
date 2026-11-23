@@ -37,7 +37,7 @@ from typing import TYPE_CHECKING, Protocol
 from botocore.exceptions import ClientError
 
 from oregon_sync.common import keys
-from oregon_sync.controller.bootstrap import RUN_BATCH, PatientListError, PatientRow, parse_patients
+from oregon_sync.controller.controlfiles import RUN_BATCH, PatientListError, PatientRow, parse_patients
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Batch, Load, Run
 from oregon_sync.controller.planner import batch_order
 from oregon_sync.controller.row_hash import (
