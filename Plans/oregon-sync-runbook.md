@@ -1,0 +1,716 @@
+# Oregon migration sync - operator runbook and go-live checklist
+
+For the developer/operator at our company who deploys and runs the sync application (not for the client). Written
+2026-11-23 against the code on branch `main` (commit `302ac2c`; a controller fix round was landing while this was
+written - re-check `--help` after later commits). Every command below was copied from the code or its `--help`; anything
+that could not be confirmed in the code says **not confirmed** and is listed in section 12.
+
+> **PHI rules (always).** The S3 files under `<client>/sync/` and `<client>/athena-loads/`, the staging database
+> `oregano_stage`, the document drop and the agent's work folder hold PHI. What may be pasted back to developers, chat or
+> tickets: **counts, codes, ids of runs/batches/loads, `status` lines, `PASS`/`FAIL` lines, `reconciliation.json`** (counts,
+> key names and codes only). Never: rows, file contents, patient names, DOBs, MRNs, PatientIds, note text, screenshots of
+> data, the `.env.config` file, access keys or passwords.
+
+Placeholders: `<bucket>` = `slh-migration-files-<account>-us-east-1` (output `BucketName` of stack `slh-migration-shared-s3`),
+`<cluster-arn>`, `<subnet-a>,<subnet-b>`, `<sg-id>` = the values passed to `deploy-sync`, `<tag>` = an image tag you choose.
+The client code is `oregano` (the `-Client` value of `aws/deploy.ps1`); the controller writes under `oregano/`.
+
+---
+
+## 0. Read this first
+
+**What the system is.**
+1. An **agent** (Python, `oregon_sync/agent/`) runs in the operator's Windows RDP session on the client machine. It reads
+   the PM database (athenaPractice, SQL Server) and the EHR (athenaFlow, Oracle 11g) **read-only**, and the document drop.
+2. It only talks outbound to AWS: it long-polls an **SQS command queue**, writes files to **S3** (`oregano/sync/...`, write
+   only) and answers on an **SQS result queue** (counts, codes, S3 keys, hashes - no patient data).
+3. A **controller** (`oregon_sync/controller/`, ECS Fargate, one task) plans batches of 500 patients, verifies every upload
+   (size + SHA-256), keeps state in **DynamoDB**, and loads each batch into the staging database `oregano_stage` on the
+   existing migration **box** (SQL Server on EC2) through SSM.
+4. The **operator** runs the existing ETL from a workstation against the staging database
+   (`python etl\run_etl.py oregano --src-db oregano_stage`) and tells the controller (`etl-done --etl-run N`).
+5. The controller then builds an athena **load** (`L001`, `L002`, ...) under `oregano/athena-loads/<load>/` with a
+   `reconciliation.json`, and waits for **`approve-load`** (or `reject-load`).
+6. **Phase 1** = one migration load (all patients). **Phase 2** = delta loads every `SYNC_INTERVAL_HOURS` (default 24) or
+   on `sync-now`: only patients changed in PM (row-fingerprint snapshot diff), changed in the EHR (watermark) or new, and
+   only new/changed athena rows.
+7. Approved files land in `<load>/approved/`; delivering them to athena is a **manual step outside the app**.
+
+**Honest status.** About 1,450 unit and in-memory tests pass, including two end-to-end tests over in-memory fakes
+(`oregon_sync/controller/tests/test_phase2_e2e.py`, `oregon_sync/tests/test_e2e.py`). No real system was available while
+building:
+
+| Component | Proven by tests here | NEVER executed against the real thing |
+|---|---|---|
+| Agent PM SQL (`oregon_sync/agent/sources/pm.py`, `oregon_sync/agent/sql/pm/`) | statement text, binds, file format, fingerprints (fake cursor) | any SQL Server; the docker tests (`test_pm_source_docker.py`) never ran |
+| Agent EHR SQL incl. `oregon_sync/agent/sql/ehr/changed_patients.sql` | statement parsing, 11g syntax rules, one bind (fake DB) | Oracle 11g: no parse check, no `EXPLAIN PLAN`, no run |
+| Staging load on the box (`box.py`, `stage_schema.py`, `etl/sql/stage/00_stage_init.sql`) | generated script/SQL text, row-count markers, error codes | SQL Server on Linux: `BULK INSERT` with `CODEPAGE='RAW'` + UTF-8 collation, file access by the `mssql` account, `TRY_CONVERT` styles, python 3.10 on the box, SSM |
+| Link SQL `etl/sql/stage/20_appt_clinical_link.sql` | read as text twice; docker test exists (`etl/tests/test_appt_link.py`) | never run (docker test skipped) |
+| ETL `--src-db oregano_stage` | `etl/tests` | never run against the staging database |
+| CloudFormation stack `aws/sync-stack.yaml` + IAM (`deployer-policy.json` `Sync*`, `sync-boundary-policy.json`, `sync-agent-boundary-policy.json`) | static template/policy tests (`aws/tests`) | `validate-template` never run; never deployed |
+| Controller Docker image (`oregon_sync/controller/Dockerfile`) | Dockerfile text test | `docker build` never run |
+| Agent bundle, `setup.cmd`, scheduled task / Run-key fallback | bundle contents test | never run on Windows / the client machine |
+| `pip install` of `oregon_sync/agent/requirements.txt` on Python 3.15 | wheels resolved with `pip download` (2026-11-23) | never installed |
+| SQS / S3 / DynamoDB / SSM / ECS calls | botocore Stubber and in-memory fakes | never called |
+| Synthetic container end-to-end test (`oregon_sync/tests/test_e2e.py::test_e2e_against_containers`) | the same scenario passes on in-memory stand-ins | never run (needs Docker) |
+
+**Therefore the first production use is a staged rollout:** deploy, then a synthetic dry run (section 6), then a Phase 1
+night with the first-run checks of section 9 ticked one by one, then Phase 2. Stop at the first unexplained failure.
+
+---
+
+## 1. Open decisions for the project owner
+
+Each line: the options, the recommendation recorded in the build ledger, and what waits for the decision.
+
+| # | Decision | Options | Recommendation (ledger) | Blocked until decided |
+|---|---|---|---|---|
+| D-1 | Scope: is PM database `Neurology` the ONLY PM database in scope, and was the database the M0 probe saw (`Neurology`, expected `athenapm_oregano`) the restored copy or the live PM? | one database / several | proceed with ONE database (ruling, asked twice, unanswered). Several databases would need a database prefix in patient/appointment ids (keys, staging, state) | the Phase 1 production run; the agent's `pm_database` value |
+| D-2 | Populate `Appointment Record Number 1` with the PM `AppointmentsId` in `etl/sql/50_out_views.sql` (needs an athena appointment record-number category) | populate / leave empty | populate (open user decision since M5) | **the Phase 1 production run** (see below) |
+| D-3 | EHR segment S10 (document text and audit trail, per-document queries) | build S10 support / leave out | open follow-up; the agent extracts S00-S09 only | document note text in loads |
+| D-4 | Clinical link date for S01-S05 | through the note the entry was entered in (S09 document date/department) / database create date | through the note (my call, flagged to the user; implemented in `20_appt_clinical_link.sql`) | confirmation only |
+| D-5 | PM connection encryption | TLS (`pm_cafile` + `pyOpenSSL` + the client DBA's CA PEM) / unencrypted (`pm_allow_unencrypted: true`) | the user accepted unencrypted "for now"; the M0 findings recommend TLS because the data is PHI. Revisit before the Phase 1 production run | the production run if TLS is wanted (pyOpenSSL is not in `requirements.txt`) |
+| D-6 | Deleted clinical entries in deltas | accept (additions and changes only) / build detection | accepted limitation (`clinical: additions and changes only` in every delta's `reconciliation.json`) | nothing; an EHR entry deleted after the migration stays in athena |
+| D-7 | Agent credentials in `%LOCALAPPDATA%\oregon_sync\.env.config` (user decision 2026-11-23, replaces Windows Credential Manager) | keep / move to a vault | keep (user decision); the file is user-only by `icacls`, never in the bundle or S3 | nothing |
+| D-8 | Pre-existing escalation path in the older EC2 statements of the deployer policy (`IamRoleAndProfileByNamePattern` + `iam:PassRole` to EC2 + `ec2:RunInstances` + `ssm:SendCommand`) | give them the same boundary treatment / accept | follow-up for the AWS account admin (out of scope of the sync work) | nothing in the app; account security |
+
+**D-2 in detail (what the current code does).** While the ETL leaves `Appointment Record Number 1` empty, the appointment
+files are keyed by the composite fallback (`Client Record Number, Appointment Date, Start Time, Provider Name,
+Department`). Every delta then reports `appointments: not diffed - unsafe key (baseline carried forward; changes pending
+...)`, `appointments_pending: true`, and `status` / `approve-load` print `warning: appointments not diffed - changes
+pending until Appointment Record Number 1 carries the PM appointment id`. Such a delta is still `balanced` when the other
+files balance; a delta whose only changes are appointments ends `empty` (nothing to approve) and the appointment changes
+are never delivered. **Read from the code, not tested:** the key kind is compared with the baseline's
+(`delta_loads._Delta.appointments`); once L001 was built with the composite key, a later export keyed by
+`Appointment Record Number 1` is `key changed since baseline` (refused, not balanced), and the carried baseline keeps the
+composite key, so appointment deltas could not recover without a re-migration, which `start-run` refuses after an
+approved migration (`MIGRATION_DONE`). `etl/RUNBOOK.md` "Delta cycle" now says the same ("populating it later needs a
+decision on re-sending the appointments; it is not automated"). **Decide D-2 before the Phase 1 production run**
+(section 12, G-1).
+(The task brief said such deltas "need `--allow-unbalanced`" and "cannot be approved"; fix-round commit `3a96d02` changed
+that to the behaviour above.)
+
+---
+
+## 2. Prerequisites
+
+### 2.1 Answers still pending from M0 (`Plans/2026-11-23-oregon-sync-M0-findings.md`)
+- PM server, port, database name and read-only login as seen from the client machine (the user said they come in a JSON
+  config); the extraction window (default `19:00-06:00` local).
+- D-1 and D-5 above.
+- A green `--pm` preflight (2.3).
+
+### 2.2 AWS admin steps, in this order (an AWS administrator, once; `aws/README.md` "Admin steps")
+1. Create the boundary managed policy **`slh-migration-sync-boundary`** from `aws/sync-boundary-policy.json`
+   (`aws iam create-policy --policy-name slh-migration-sync-boundary --policy-document file://sync-boundary-policy.json`).
+   **Before** step 2; the deployer may not create or edit it.
+2. Apply the `Sync*` statements of **`aws/deployer-policy.json`** to the policy of `slh-migration-deployer`.
+3. Confirm no existing IAM role name contains `-sync-` other than the sync stack's own (the Deny guard
+   `SyncDenyUnboundedRoleAuthoring` would hit it) and that the box instance carries the tag `Workload=data-migration`
+   (section 9, checks A-2/A-3).
+4. Deploy the stack (section 3), then read **`AgentPolicyArn`** from `.\deploy.ps1 -Action sync-status -Client oregano`.
+5. Create managed policy **`slh-migration-sync-agent-boundary`** from `aws/sync-agent-boundary-policy.json`, create IAM
+   user **`slh-migration-oregano-sync-agent`** (no console access), set that boundary on the user, attach
+   `AgentPolicyArn` and nothing else.
+6. Create **one** access key for that user and hand it to the operator for the agent's `.env.config`. Never commit it,
+   paste it in chat or e-mail it.
+7. Grant the identity that will push the controller image ECR push rights and `ecr:GetAuthorizationToken` (not in the
+   deployer's `Sync*` statements - section 12, G-4), and an identity that can read the controller's log group (G-3).
+
+### 2.3 The `--pm` preflight on the client machine
+From the folder holding `ehr_bridge/` (the earlier preflight package), after the D-5 decision:
+```
+py -m pip install --user -r requirements.txt
+python preflight.py --skip-db --pm --pm-server <server> --pm-database <database> --pm-user <login> --pm-allow-unencrypted
+```
+(or `--pm-cafile <ca.pem>` instead of `--pm-allow-unencrypted` for TLS). The password is prompted, never on the command
+line. Paste back the saved report (PASS/FAIL lines only). Known quirk: the encryption line reports FAIL even with
+`--pm-allow-unencrypted` (ledger, Task 0.1 deferred minor) - read it as "unencrypted, as allowed".
+
+### 2.4 Client machine facts to confirm
+- Outbound HTTPS to `pypi.org` and `files.pythonhosted.org` once (for `setup.cmd`) and to `sqs.us-east-1.amazonaws.com`
+  and `s3.us-east-1.amazonaws.com` always (the earlier preflight checks these hosts).
+- Python 3.15 with the `py` launcher, per-user installs allowed.
+- A short, plain bundle path such as `C:\oregon_sync_agent`: no spaces and none of `& | < > ^` (the Run-key fallback
+  breaks on them).
+- The Oracle client the EHR already uses (thick mode: python-oracledb thin mode cannot talk to 11g; the runner falls back
+  to `C:\CENTRI~1\Oracle\bin`) and a `tnsnames.ora` holding the TNS alias (`TNS_ADMIN` or `C:\...\Oracle\network\admin`).
+
+---
+
+## 3. Deploy the stack (never run yet)
+
+From `aws\` on the workstation, with the CLI profile `slh-migration-deployer`:
+```powershell
+aws cloudformation validate-template --template-body file://sync-stack.yaml --profile slh-migration-deployer --region us-east-1
+.\deploy.ps1 -Action deploy-sync -Client oregano -Owner "<team>" -ExpiresOn 2027-01-31 `
+             -ClusterArn <cluster-arn> -SubnetIds <subnet-a>,<subnet-b> -SecurityGroupId <sg-id>
+.\deploy.ps1 -Action sync-status -Client oregano        # outputs, queue depths, service desired/running
+```
+On create, `deploy-sync` reads the box instance id and sa secret ARN from the box stack
+`slh-migration-oregano-athenapm-to-athenaone` unless `-BoxInstanceId` / `-BoxSaSecretArn` are given; later runs keep
+previous parameter values. It only deploys the stack.
+
+**Created:** queues `slh-migration-oregano-sync-commands` / `-results` (+ `-dlq`, after 5 receives), DynamoDB table
+`slh-migration-oregano-sync-state` (PITR, deletion protection, retained on delete), the agent managed policy, the task and
+execution roles (with the permissions boundary), ECR repository `slh-migration-oregano-sync-controller`, log group
+`/slh-migration/oregano-sync/controller` (90 days), task definition and ECS service (`DesiredCount: 0`).
+
+**Not created:** the agent IAM user and key (2.2), the controller image (section 4), a running service, the staging
+database (`00_stage_init.sql`, section 7.2).
+
+**First-deploy checks:** `sync-status` lists `CommandQueueUrl`, `ResultQueueUrl`, `StateTableName`, `AgentPolicyArn`,
+`EcrRepositoryUri`, `TaskRoleArn`, `ExecutionRoleArn`, `ServiceName`, `LogGroupName`; four queue depths print; the service
+line shows `desired=0 running=0`. If the deploy rolls back, read the stack events (IAM / handler permissions were the
+expected first-deploy risk) and paste back the event reasons only.
+
+---
+
+## 4. Build and push the controller image, start the service (never run yet)
+
+From the repo root (the build context; `.dockerignore` keeps tests, data and secrets out):
+```powershell
+docker build -f oregon_sync/controller/Dockerfile -t slh-migration-oregano-sync-controller:<tag> .
+aws ecr get-login-password --region us-east-1 --profile <push-profile> |
+    docker login --username AWS --password-stdin <EcrRepositoryUri host>
+docker tag slh-migration-oregano-sync-controller:<tag> <EcrRepositoryUri>:<tag>
+docker push <EcrRepositoryUri>:<tag>
+.\deploy.ps1 -Action deploy-sync -Client oregano -ImageTag <tag>        # task definition now points at <tag>
+aws ecs update-service --cluster <cluster-arn> --service slh-migration-oregano-sync-controller --desired-count 1 `
+    --profile slh-migration-deployer --region us-east-1
+.\deploy.ps1 -Action sync-status -Client oregano                         # desired=1 running=1
+```
+Use an explicit, never reused `<tag>` (the stack default is `latest` on a mutable repository - ledger minor). The
+`SYNC_*` environment (`SYNC_CLIENT`, `SYNC_BUCKET`, `SYNC_COMMAND_QUEUE_URL`, `SYNC_RESULT_QUEUE_URL`, `SYNC_STATE_TABLE`,
+`SYNC_BOX_INSTANCE_ID`, `AWS_REGION`) comes from the task definition; nothing is configured by hand. `SYNC_INTERVAL_HOURS`
+is not in the task definition, so the default 24 applies (G-5).
+
+**Running a controller sub-command** (`start-run`, `status`, `etl-done`, `approve-load`, ...): a one-off task of the same
+task definition with a command override, as `etl/RUNBOOK.md` describes. Written below as `controller <sub-command>`:
+```powershell
+aws ecs run-task --cluster <cluster-arn> --task-definition slh-migration-oregano-sync-controller --launch-type FARGATE `
+    --network-configuration "awsvpcConfiguration={subnets=[<subnet-a>,<subnet-b>],securityGroups=[<sg-id>],assignPublicIp=DISABLED}" `
+    --overrides '{"containerOverrides":[{"name":"controller","command":["status"]}]}' `
+    --profile slh-migration-deployer --region us-east-1
+```
+Output goes to stdout, i.e. log group `/slh-migration/oregano-sync/controller`, stream `controller/controller/<task-id>`.
+**Not confirmed:** the deployer identity has no `logs:GetLogEvents` / `logs:FilterLogEvents`, so reading the output needs
+another identity (G-3). Exit codes of every sub-command: section 11. While a one-off task runs, the service keeps running;
+`start-run` and the operator commands use conditional writes, so they are safe next to the loop.
+
+**Do not deploy (or update the service) while a run is `loading` or `building`**: the current batch load or load build
+restarts from its start (restart-safe, but slow).
+
+---
+
+## 5. Install the agent on the client machine
+
+1. Build the bundle on the workstation: `py -m oregon_sync.build_agent_bundle` -> `dist/oregon_sync_agent/` and
+   `dist/oregon_sync_agent_<date>.zip` (code, queries and templates only; `MANIFEST.txt` holds a SHA-256 per file).
+2. Copy the zip to the client machine, unpack to `C:\oregon_sync_agent` (short plain path, 2.4).
+3. Double-click **`setup.cmd`**: `py -m pip install --user ... -r requirements.txt`, then an import check prints
+   `OK - packages installed`. A failure says `Setup FAILED - send the messages above`.
+4. Copy `agent_config.example.json` to **`agent_config.json`** in the bundle folder and fill it in:
+
+| Key | Required | Meaning |
+|---|---|---|
+| `client` | yes | first component of every S3 key: `oregano` |
+| `region` | yes | `us-east-1` |
+| `bucket` | yes | `<bucket>` |
+| `command_queue_url`, `result_queue_url` | yes | stack outputs `CommandQueueUrl`, `ResultQueueUrl` |
+| `pm_server`, `pm_port` (default 1433), `pm_database`, `pm_user` | yes (port optional) | the PM connection from 2.1 (D-1) |
+| `pm_allow_unencrypted` | one of the two | `true` = log in without TLS (D-5) |
+| `pm_cafile` | one of the two | CA PEM path = TLS; needs the `pyOpenSSL` package, else the agent refuses with `PM_TLS_UNAVAILABLE` |
+| `ehr_tns_alias` | yes | the TNS alias of the EHR in `tnsnames.ora` (the example value is the signed-off runner's) |
+| `attachments_root` | optional | the document drop folder (needed for the attachments step) |
+| `manifest_file` | optional | the drop's `metadata.csv` (needed for the attachments step) |
+| `window` | optional | extraction window `HH:MM-HH:MM` local, may span midnight, default `19:00-06:00` |
+| `work_dir` | optional | temp work folder, default `%LOCALAPPDATA%\oregon_sync\work` (must be local, not a `\\tsclient` path) |
+
+   Any other key, or a key containing `secret`, `password` or `key_id`, is refused. With neither `pm_cafile` nor
+   `pm_allow_unencrypted` the agent refuses with `PM_ENCRYPTION_NOT_CONFIGURED`. The EHR login name is fixed in the
+   runner (`ONASMARTLINKS`); it is not a config key.
+5. Double-click **`1_set_secrets.cmd`**: creates `%LOCALAPPDATA%\oregon_sync\.env.config` (readable by the current user
+   only) and opens it in Notepad. Fill in `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `PM_PASSWORD`, `EHR_PASSWORD`.
+6. Double-click **`2_check.cmd`** (`py -m oregon_sync.agent.main check --config ...`). One line per check:
+
+| Line | PASS means | Typical FAIL codes and the fix |
+|---|---|---|
+| `config` | `agent_config.json` valid | `CONFIG_MISSING`, `CONFIG_UNREADABLE`, `CONFIG_INVALID_JSON`, `CONFIG_SECRET_KEY <key>`, `CONFIG_UNKNOWN_KEY <key>`, `CONFIG_MISSING_KEY <key>`, `CONFIG_BAD_VALUE <key>`, `PM_ENCRYPTION_NOT_CONFIGURED` |
+| `secrets` | `.env.config` has the four values | `SECRETS_FILE_MISSING`, `SECRETS_UNREADABLE`, `SECRETS_BAD_LINE line <n>`, `SECRETS_UNKNOWN_KEY line <n>`, `SECRETS_DUPLICATE_KEY <name>`, `SECRETS_MISSING_KEY <name>`, `SECRETS_EMPTY_VALUE <name>` |
+| `command_queue`, `result_queue` | the key may read the queue attributes | an exception class name, e.g. `ClientError` (wrong URL, key or policy - the AWS error code is not shown, G-9), `EndpointConnectionError` (network/proxy) |
+| `pm_read_only` | the PM login has no INSERT/UPDATE/DELETE on the 11 tables | `PM_WRITE_PERMISSION` (ask the DBA to remove the grant), `PM_PERMISSION_UNVERIFIED`, `PM_PERMISSION_CHECK_FAILED` (connection/login) |
+| `ehr_read` | the EHR answers `SYSTIMESTAMP` | `EHR_SERVER_TIME_FAILED` (login, TNS, thick-mode client), `EHR_SERVER_TIME_INVALID` |
+| `work_dir` | the work folder is writable | an OS error class name |
+
+   After a `config`/`secrets` FAIL the other lines read `FAIL <name> SKIPPED`; if the runtime cannot be built (e.g. a
+   package missing, `PM_TLS_UNAVAILABLE`) every check line carries that code. Exit code 0 = all PASS, 1 = a check
+   failed, 2 = config/secrets error. Every line must say PASS before step 7.
+7. Double-click **`3_install_task.cmd`**: registers the per-user scheduled task **"Oregon Sync Agent"** (logon trigger,
+   `pythonw -m oregon_sync.agent.main run`, working folder = the bundle) via `schtasks /Create /XML`; if Task Scheduler
+   refuses, adds the HKCU Run value `OregonSyncAgent`. It prints which one it used. **Neither has been tried on the client
+   machine.** Start now: `schtasks /Run /TN "Oregon Sync Agent"` (task) or sign out and in (Run entry).
+8. Confirm it runs: `%LOCALAPPDATA%\oregon_sync\agent.log` has `agent_started client=oregano`.
+
+**Stop / uninstall.** `4_stop.cmd` creates `%LOCALAPPDATA%\oregon_sync\STOP`; the agent finishes the current command and
+exits (`agent_stopped reason=STOP`). Delete the STOP file before the next start (the agent refuses to start while it
+exists). `5_uninstall.cmd` removes the task and the Run entry; the bundle folder and `%LOCALAPPDATA%\oregon_sync` stay.
+
+**Where things are.** `%LOCALAPPDATA%\oregon_sync\`: `agent.log` (5 MB x 3 rotations, counts and codes only),
+`journal.jsonl` (finished commands, so a redelivered message is answered without re-running), `agent.lock` (one agent per
+Windows user: a second start exits with "another agent is already running"), `STOP`, `work\` (temp files, removed after
+every command), `.env.config`.
+
+**RDP.** Disconnecting the RDP session keeps the agent running; **signing out stops it** (commands then wait in the queue;
+after 7,200 s without a result the controller marks the run `agent_unavailable`). There is no startup retry if VPN/AWS
+is down at logon (ledger minor): if `agent.log` shows `agent_stopped code=...` right after logon, start it again.
+
+---
+
+## 6. Synthetic dry run on the real infrastructure
+
+Goal: prove the AWS side, the controller image, the box load, the link SQL and the ETL with synthetic data before any real
+data flows. Tool: `oregon_sync/tools/make_synthetic_source.py` (12 synthetic patients, an EHR schema, a document drop
+with 3 rejects; it writes only into a SQL Server database named `oregon_sync_test*` and the `ML` schema of an Oracle XE).
+
+**Constraints found in the code (plan around them):**
+- The controller always stages into `oregano_stage` (`Box` default; no setting) and reads the ETL export of client
+  `oregano`; a second client code would not work (the box role reads `oregano/*` only, `run_etl.py` accepts only
+  `oregano`). The dry run therefore uses the **production stack and staging database, before go-live**, and both are
+  cleaned afterwards (G-6).
+- Approving the dry-run migration load writes the `migration_done` mark, after which a real migration is refused
+  (`MIGRATION_DONE`) without a state reset. **Recommendation: dry-run Phase 1 only and reject its load**; prove Phase 2
+  with the targeted checks of section 9 and the first production delta (every delta waits for approval; a rejected delta
+  leaves the marks, so the next cycle finds the same changes). A full Phase 2 dry run needs a state reset afterwards
+  (`teardown-sync`, an admin deletes the retained table, `deploy-sync`, re-attach the agent policy, push the image again).
+- The synthetic sources must be reachable by the agent. Recommended: run the agent from a **workstation of ours** (not
+  the client machine) with SQL Server 2022 and Oracle 11g XE containers, using the agent bundle and the agent IAM key;
+  the client-machine agent must not run at the same time (both would take commands from the same queue). Rotate the key
+  afterwards (11.4).
+
+**Steps** (workstation; Docker; the bundle unpacked; Python with the bundle's requirements):
+1. Containers: SQL Server 2022 (`docker run -d -p 14330:1433 -e ACCEPT_EULA=Y -e MSSQL_SA_PASSWORD=<pw>
+   mcr.microsoft.com/mssql/server:2022-latest`, as in `test_pm_source_docker.py`) and an Oracle 11g XE image (**not
+   confirmed**: no image is named in the repo) with a user `ML`.
+2. Load the synthetic source (passwords from the environment only):
+   ```powershell
+   $env:OREGON_SYNC_TEST_MSSQL_PASSWORD = '<pw>'; $env:OREGON_SYNC_TEST_ORACLE_PASSWORD = '<ml pw>'
+   py -m oregon_sync.tools.make_synthetic_source pm --server localhost --port 14330 --user sa --database oregon_sync_test_dryrun
+   py -m oregon_sync.tools.make_synthetic_source ehr --dsn localhost:1521/XE
+   py -m oregon_sync.tools.make_synthetic_source attachments --out C:\oregon_synthetic_drop
+   ```
+   (create the database `oregon_sync_test_dryrun` first; the generator refuses any other name.) In the XE, create a
+   read-only user `ONASMARTLINKS` with SELECT on every `ML` table (the runner's fixed login - standard Oracle SQL as
+   SYSTEM, not part of the app), add the XE to a `tnsnames.ora` (`TNS_ADMIN`) under an alias, and put an Oracle Instant
+   Client on `PATH` (thick mode for 11g).
+3. `agent_config.dryrun.json`: as section 5 with `pm_server` `localhost`, `pm_port` 14330, `pm_database`
+   `oregon_sync_test_dryrun`, `pm_user` `sa`, `pm_allow_unencrypted` `true`, `ehr_tns_alias` = the XE alias,
+   `attachments_root` `C:\oregon_synthetic_drop`, `manifest_file` `C:\oregon_synthetic_drop\metadata.csv`, `window`
+   `06:00-05:59` (almost all day). Then
+   `py -m oregon_sync.agent.main check --config agent_config.dryrun.json` (all PASS except `pm_read_only`, which fails with
+   `PM_WRITE_PERMISSION` for `sa` - expected here) and `py -m oregon_sync.agent.main run --config agent_config.dryrun.json`.
+4. Box: `00_stage_init.sql` once (section 7.2). Manifest hash (lower case):
+   `(Get-FileHash -Algorithm SHA256 C:\oregon_synthetic_drop\metadata.csv).Hash.ToLower()`.
+5. `controller start-run --phase migration --manifest-sha256 <hash>`; follow `controller status` to `status=building
+   ... waiting_for=etl-done`.
+6. **Verify before any real data flows** (box, `.\deploy.ps1 -Action shell -Client oregano`; counts only):
+   - `SELECT table_name, rows_landed, rows_loaded, conversion_nulls FROM stage.batch_log` in `oregano_stage`: landed =
+     loaded for every table; `conversion_nulls` 0 for PM tables.
+   - Character fidelity: the synthetic first name `Zoë` arrives as `Zoë` (not `Zo?`), the CRLF appointment note keeps
+     its line break, `Middle` is `''` for one patient and NULL for another, the address starting with a backslash keeps
+     exactly one backslash (synthetic data: these values may be looked at).
+   - The controller log has `stage_load ... nuls_dropped=0` per batch.
+   - `20_appt_clinical_link.sql` runs and prints one count row per segment.
+   - `python etl\run_etl.py oregano --src-db oregano_stage` completes (note run N); `controller etl-done --etl-run N`;
+     `controller status` reaches `awaiting_approval load_id=L00x`.
+   - `reconciliation.json`: `balanced: true`; `documents.not_uploaded` = 1 each of `rejected/DUPLICATE_DOCUMENT_ID`,
+     `rejected/FILE_MISSING`, `rejected/ID_SCIENTIFIC_NOTATION`; `population.excluded_by` = `no_patient_id 1`,
+     `not_included 1`. (The ETL's own rules may exclude more synthetic rows than the test stand-in - read the counts.)
+7. `controller reject-load L00x --by "<name>" --reason DRY_RUN` (run -> failed; a new migration may start).
+8. Clean up (G-6): stop the workstation agent (`STOP` file), drop and re-create `oregano_stage` on the box (drop the
+   database with sqlcmd as sa, then `00_stage_init.sql`), have an admin delete the dry-run prefixes
+   `oregano/sync/<dry-run run id>/`, `oregano/sync/documents/` (synthetic documents only at this point) and
+   `oregano/athena-loads/L00x/` (the deployer has no `s3:DeleteObject`), rotate the agent key. The load counter is not
+   reset: the production migration load will be the next number (e.g. `L002`), not `L001`.
+
+The same scenario runs automatically in `oregon_sync/tests/test_e2e.py` once Docker is available (section 9, D-1).
+
+---
+
+## 7. Phase 1 production run
+
+### 7.1 Before the night
+- Section 9 groups A-C ticked; D-2 decided (and the ETL changed if "populate").
+- Agent installed and `2_check.cmd` all PASS; `controller status` prints `run=none` and the marks line.
+- The document drop and `metadata.csv` final (any later change fails the attachments steps with `MANIFEST_CHANGED`).
+  Hash: `(Get-FileHash -Algorithm SHA256 <drop>\metadata.csv).Hash.ToLower()` on the client machine (the controller wants
+  64 lower-case hex characters, else `BAD_MANIFEST_SHA256`).
+
+### 7.2 Box: the staging database (once per box, before the run reaches `loading`)
+As `etl/RUNBOOK.md` "Sync staging run": copy `etl/sql/stage/00_stage_init.sql` (and `20_appt_clinical_link.sql`) to
+`s3://<bucket>/oregano/inbound/sql/`, then in a box shell (`.\deploy.ps1 -Action shell -Client oregano`), with the sa
+password fetched on the box exactly as the script header shows:
+```
+sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i /tmp/sql/00_stage_init.sql
+```
+
+### 7.3 Start (at the start of the night window)
+```
+controller start-run --phase migration --manifest-sha256 <hash>      # prints: started run=R<yyyymmddhhmmss> phase=migration
+```
+Start it at the beginning of the window: the bootstrap commands (`ping`, `list_patients`, `snapshot_pm` - a full
+fingerprint read of about 3.2 million PM rows -, `snapshot_ehr_mark`) are **not** limited to the window; only the
+`extract_*` commands are. Refusals: `MIGRATION_DONE` (a migration was already approved), `MIGRATION_AWAITING_APPROVAL`,
+`RUN_ACTIVE`, `BAD_MANIFEST_SHA256` (exit 2).
+
+### 7.4 What `status` shows, stage by stage
+| Run status | Lines to read |
+|---|---|
+| `planning` | `outstanding_bootstrap=list_patients,snapshot_pm,...`, `bootstrap_done=...`; `last_result_at` moves as answers come |
+| `extracting` | `batches=N`; `step=pm planned=.. sent=.. verified=..` (also `ehr`, `attachments`); `outstanding_steps=B0001/pm,...`; at most 3 batches in flight |
+| `loading` | `batches_loaded=n/N` (one batch per controller tick) |
+| `building` | `batches_loaded=N/N waiting_for=etl-done`, later `etl_run=N`, then `load_id=L00x`; `build_refused=<CODE>` if a build was refused |
+| `awaiting_approval` | `load_id=L00x` |
+| `delivered` | after `approve-load` |
+Every output also carries `mark_pm=.. mark_ehr=.. mark_migration_done=.. mark_last_load=.. pending_marks=..`.
+
+**Expected durations: UNKNOWN** (nothing was ever run against the real databases). Sizes from M0: about **98,160
+patients -> 197 batches of 500**; about **3.2 million PM rows** per snapshot (PatientVisitDiags 985k the largest), 486,689
+PM appointments. The agent runs one command at a time; extracts run only inside the window and are refused outside it
+(`OUTSIDE_WINDOW`, retried after 15 minutes without losing an attempt), so Phase 1 may span several nights. Record the
+first night's timings (start/end per command kind from `agent.log`) - they are the first real numbers.
+
+### 7.5 Abnormal states and what to do
+| You see | Meaning | Do |
+|---|---|---|
+| `status=agent_unavailable` | no result for 7,200 s while commands were outstanding (agent signed out, stopped, VPN down - or one extract running longer than 2 h, G-7). The controller exited 3 once; ECS restarted it; it now idles | fix the agent (`agent.log`, STOP file, RDP sign-out). It resumes by itself when the agent answers an outstanding command; or `controller resume` |
+| controller log `stage_load_retry ... code=<CODE> attempt=n` | a batch load failed; next attempt after 5 / 15 / 45 minutes | fix the cause if it repeats (box stopped, `00_stage_init` not run, `PYTHON_TOO_OLD`, ...) |
+| `status=failed failed_in=loading` | the 4th consecutive failed load of one batch; log `stage_load_failed ... code=` | fix the cause, then `controller resume` (back to `loading`, nothing is extracted again) |
+| `build_refused=<CODE>` | the load build was refused (e.g. `EXPORT_FILE_MISSING`, `KEY_COLUMN_MISSING`, `CSV_PARSE`); log `load_refused ... code= file=` | fix the cause, then `controller etl-done --etl-run N` again (same or newer N) |
+| `status=failed` (no `failed_in`) | an extract step failed for good (`BAD_PARAMS`, `MANIFEST_CHANGED`, or 3 attempts) or a bootstrap kind failed 3 times; log `run_failed run=... steps=B0001/pm` / `bootstrap_failed` | fix, then a new `controller start-run --phase migration ...` (allowed: nothing was approved) |
+| a command that never finishes (same `outstanding_steps` for hours, agent busy or crashing on it) | poison command | `controller fail-run --reason POISON_EHR_BATCH` (any identifier-shaped code), fix, start a new run |
+
+### 7.6 The ETL step and the load
+Follow `etl/RUNBOOK.md` **"Sync staging run (Phase 1)"**: `20_appt_clinical_link.sql` on the box, then
+```
+python etl\run_etl.py oregano --src-db oregano_stage          # note the run number N it prints
+controller etl-done --etl-run N                                # refused ETL_EXPORT_MISSING if run_N was not exported
+controller status                                              # status=awaiting_approval ... load_id=L00x
+```
+
+### 7.7 Review `reconciliation.json`
+`s3://<bucket>/oregano/athena-loads/L00x/reconciliation.json` (counts only; the files next to it are PHI):
+- `files.<name>.csv`: `rows` (data rows), `manifest_rows` (= rows when hashed), `distinct_keys`, `duplicate_keys`,
+  `key`; `note` on the appointment files when the composite key was used (D-2); `hashed: false` for `provider_worksheet`.
+- `clinical.<EHR output>`: `rows_in` (rows of every batch file) = `rows_out` (rows written) + `excluded_rows`,
+  `batches`. Clinical rows and documents of a patient who is not in the exported demographicsmatch (excluded by the ETL)
+  are counted, never delivered; totals in `excluded` (`excluded_patients`, `excluded_clinical_rows`).
+- `documents`: `rows_in` = `uploaded` + sum of `not_uploaded` (`status/REASON` counts) + `excluded_rows`,
+  `uploaded` = `rows_out`.
+- `staging.<table>`: `landed` / `loaded` / `nulled` summed over the batches.
+- `population`: per patient file `in_run` / `not_in_run` (must be 0; clientrecordnumber also `other_category`, e.g. the
+  Legacy EHR ID rows); `patients` = `exported` + `excluded`; `excluded_by` = `no_patient_id`, `not_included` (obsolete),
+  `dropped_by_etl`; `unlisted`.
+- `balanced: true` only when all of the above hold and `exported > 0`. **`balanced: false`** = something does not add up
+  (rows lost, wrong or old ETL run - e.g. the ETL read the restored copy instead of `oregano_stage`): find out why before
+  anything else. `approve-load` refuses it (`LOAD_UNBALANCED`) unless `--allow-unbalanced` is given after review.
+
+### 7.8 Approve or reject
+```
+controller approve-load L00x --by "<name>"              # copies the load's athena files to L00x/approved/; prints files=<n>
+controller reject-load L00x --by "<name>" --reason WRONG_ETL_RUN   # run failed; a new migration run may start
+```
+`approve-load` copies exactly the files recorded on the load (never `_hashes/`, `_state/` or the report), marks the load
+approved, commits the marks (pm, ehr, `last_load`, `migration_done`) and moves the run to `delivered`. Repeating it after a
+crash finishes the remaining steps. After it, a new migration is refused (`MIGRATION_DONE`) and **the first delta starts
+on the next controller tick** (no delta run yet, G-8): import L001 into athena before you approve L002.
+
+**Delivery to athena is manual and out of scope of the app:** download `oregano/athena-loads/L00x/approved/` (PHI) and
+deliver it the agreed way. `approved/` also contains `provider_worksheet.csv` and `clinical/EHR_S00_patient_scope.csv`,
+which are not athena import files (G-10). `documents.csv` lists only uploaded documents; their files stay under
+`oregano/sync/documents/<sha[:2]>/<sha><ext>` (its `s3_key` column) and must be delivered separately.
+
+---
+
+## 8. Phase 2 - delta cycles
+
+**How the scheduler works.** The service loop starts a delta run by itself when the migration was approved, no run is in
+progress (`planning`, `extracting`, `agent_unavailable`, `loading`, `building`, `awaiting_approval` all block), and either
+`SYNC_INTERVAL_HOURS` (default 24) passed since the latest delta run started (no delta yet: due at once) or
+`controller sync-now` was asked (the request is cleared once its delta started; refused `NO_MIGRATION` before the
+migration was approved). `start-run --phase delta` does the same by hand. Deltas run at any time (`phase: delta` bypasses
+the window) and have no attachments step unless started by hand with `--manifest-sha256`: documents added after go-live
+are not delivered by scheduled deltas.
+
+**Per cycle:** follow `etl/RUNBOOK.md` **"Delta cycle (Phase 2)"**: `controller status` (`phase=delta status=building
+waiting_for=etl-done`, `touched patients=.. from_pm=.. from_ehr=.. both=.. new=.. unknown_ehr_ids=.. invalid_ehr_ids=..
+excluded_ehr_ids=..`), the ETL on the full staging database, `controller etl-done --etl-run N`, review, approve or reject.
+`unknown_ehr_ids` > 0 = EHR-changed ids that are not in the current PM patient list (worth a look, counts only).
+
+**Re-baseline.** `failed_in=planning` (controller log: `PM_BASELINE_MISSING`, `PM_SNAPSHOT_MISSING`,
+`PATIENT_LIST_MISSING`, `CHANGED_IDS_MISSING` or a snapshot code) means the previous snapshot, a patient list or the
+changed-ids file could not be used. Then `controller sync-now --full-snapshot`: that delta ignores the previous snapshot
+and re-extracts every listed patient (long - about the Phase 1 volume; the load still sends only real changes); `status`
+shows `full_snapshot=true`.
+
+**Outcomes.**
+- `outcome=empty`: nothing to send (or no patient touched: straight after the bootstrap, no ETL needed). The marks move
+  by themselves; nothing to approve.
+- `awaiting_approval`: review `reconciliation.json` - per file `added`, `changed`, `removed`, `unchanged`, `to_send`,
+  `sent`, `key`; `appointments` (`added`, `changed`, `deleted`, `to_send_<file>`, `sent_<file>`, `to_cancel`,
+  `cancellations`) or a `note`; `clinical`; `notes`; `appointments_pending`; `balanced`.
+- `appointments: not diffed - unsafe key (...)` + `warning: appointments not diffed - changes pending ...`: D-2 not done.
+- `key changed since baseline`: a file's key columns differ from the baseline load: not compared, `balanced: false`; the
+  baseline is carried forward. A load with nothing else to send can be approved only with `--allow-unbalanced` (no files
+  copied, marks move).
+- `--allow-unbalanced`: approve anyway after review; the refused file's changes are not delivered by this cycle.
+- **Rejected delta** (`reject-load`): marks stay; the next cycle diffs against the same baseline and finds the same
+  changes again (plus new ones).
+- `clientrecordnumber.csv` in a delta holds **new patients only - import it as insert, never as update** (athena blanks
+  CRNs missing from an update-mode CRN file).
+- `appointment_cancel.csv`: appointments deleted in PM, `Appointment Cancel Reason` = `deleted in source`.
+- Patients or encounters gone from the export are counted `removed` and not sent; deleted clinical entries are not
+  detected (D-6).
+
+---
+
+## 9. First-run verification checklist
+
+Tick each on the first real use. "Fails" column = what to do. Paste back counts/codes only.
+
+**A. AWS and IAM**
+| # | Check | How | If it fails |
+|---|---|---|---|
+| A-1 | Template valid, stack deploys | `validate-template`, `deploy-sync`, `sync-status` (section 3) | stack events -> fix template/policy; paste back event reasons |
+| A-2 | Box instance tag `Workload=data-migration` | EC2 console / `aws ec2 describe-instances` on the box id | the controller cannot start/stop/describe it: tag the box (admin) |
+| A-3 | No existing role name contains `-sync-` besides the stack's | IAM console role search | rename or exempt (admin), else the Deny guard blocks it |
+| A-4 | Box role can read `oregano/sync/*` | first batch load: no `S3_COPY_FAILED` | widen the box role read scope (box stack) |
+| A-5 | Controller task role: DynamoDB `BatchWriteItem`, `ssm:DescribeInstanceInformation`, S3 on `oregano/extracts/*` | first `start-run` / first load / first `etl-done` without `AccessDenied` in the log | fix the role (boundary first) |
+| A-6 | Box sa secret readable on the box (KMS key) | first load: no `SQL_FAILED MSG=18456` | grant the box role decrypt (admin) |
+| A-7 | Agent key + policy | `2_check.cmd` `command_queue` / `result_queue` PASS | wrong URL/key/policy |
+| A-8 | Real SQS/S3/DynamoDB/SSM behaviour | first run end to end | logs (codes) |
+
+**B. Controller image and ECS**
+| # | Check | How | If it fails |
+|---|---|---|---|
+| B-1 | Image builds (CRLF checkout: there is no `.gitattributes eol=lf`) | `docker build` (section 4) | convert the Dockerfile to LF and rebuild |
+| B-2 | `/tmp` writable for uid 10001 under the read-only root | first load build writes temp files: no `PermissionError` / `OSError` in the log | fix the volume / Dockerfile |
+| B-3 | One controller only | `sync-status`: `running=1` during deployments too | check the deployment settings |
+| B-4 | Fargate ephemeral storage vs the largest export | the largest file (`PatientVisitDiags`-sized exports, clinical concatenations) streams through `/tmp`; default Fargate storage 20 GiB (task definition sets none) | add `EphemeralStorage` to the task definition (template change) |
+| B-5 | One-off sub-commands and their output | `controller status` and read its log stream | G-3 |
+| B-6 | No deploy while `loading` or `building` | look at `status` before every deploy | wait, or accept a restarted step |
+
+**C. Agent on the client machine**
+| # | Check | How | If it fails |
+|---|---|---|---|
+| C-1 | `pip install` on Python 3.15 | `setup.cmd` prints `OK - packages installed` | paste back the pip messages |
+| C-2 | Scheduled task (per-user XML) or Run-key fallback | `3_install_task.cmd` message; after logon `agent_started` in `agent.log` | try the fallback; on-site adjustment |
+| C-3 | Thick-mode Oracle client and TNS found | `2_check.cmd` `ehr_read` PASS | set `TNS_ADMIN`, check the Oracle client folder |
+| C-4 | PM read-only login | `pm_read_only` PASS | DBA removes write grants |
+| C-5 | python-tds exception types for transient PM faults | watch `agent.log` during the first night: a PM network blip should end as `transient code=...` (retried), not `status=failed code=QUERY_FAILED` | ledger minor (Task 2.4): the pytds exception map is unknown; report the class names seen |
+| C-6 | The 7,200 s silence rule vs the longest extract | longest single command in `agent.log` (EHR batch of 500, `snapshot_pm`) | if > 2 h, expect `agent_unavailable` flips that resume by themselves (G-7) |
+| C-7 | RDP disconnect keeps the agent alive | disconnect, wait, check `agent.log` keeps polling | keep the session signed in |
+| C-8 | Free disk for the work folder | check free space on the client machine by hand (the `ping` result carries `free_gb`, but nothing logs or shows it - not confirmed where to read it); work files are removed after each command | move `work_dir` |
+
+**D. Data, SQL and loads**
+| # | Check | How | If it fails |
+|---|---|---|---|
+| D-1 | Docker tests, once Docker is available | containers as in section 6; set `OREGON_SYNC_TEST_MSSQL_HOST`, `_PORT`, `_USER`, `_PASSWORD` (and `OREGON_SYNC_TEST_ORACLE_DSN`, `_PASSWORD`, optional `_LIB_DIR` for the e2e test); `py -B -m pytest oregon_sync etl/tests -q -m docker -p no:cacheprovider` | fix and re-run; includes the money format expectation `TotalFee` = `120.5000` (depends on pytds' scale - ledger minor) and `etl/tests/test_appt_link.py` (the link SQL) |
+| D-2 | `changed_patients.sql` parses on 11g and is cheap | in SQL Developer on the client machine: `EXPLAIN PLAN FOR` the statement (with a `:since` value), read the plan for full scans of the ten tables; run once with a recent `:since` and time it | if slow: ask the DBA about indexes on `DB_UPDATED_DATE`/`DB_CREATE_DATE`, or narrow; before enabling Phase 2 |
+| D-3 | EHR DB server clock / time zone vs the watermark | after the migration approval `status` shows `mark_ehr=<server time at the bootstrap>`; compare it with the run's `started_at` (UTC) and the local time then; ask the DBA whether `DB_UPDATED_DATE` is written in the same clock/zone as `SYSTIMESTAMP`. `since` = watermark - 1 h | if the clocks or zones disagree, widen the overlap (code change) |
+| D-4 | PM SQL against the real server (SQL Server version, PK casing, `ApptKind = 1`) | first `list_patients`, `snapshot_pm`, `extract_pm` results ok; `_columns` reference file complete (else `PM_COLUMNS_INCOMPLETE`) | log codes (`PM_*`); version unknown (T-SQL needs 2008+) |
+| D-5 | BULK INSERT / code page / UTF-8 | first batch: `stage.batch_log` landed = loaded; a non-ASCII name intact (dry run, section 6) | `LOAD_FILE_ROWS`, `LOAD_FILE_SHAPE`, `SQL_FAILED MSG=n`: report the code; `CODEPAGE='RAW'` + `Latin1_General_100_CI_AS_SC_UTF8` landing columns are the ruling to verify |
+| D-6 | Character fidelity (code-page `?` substitution, silent truncation to `(n)`) | not counted by the loader (ledger minor): spot-check synthetic values in the dry run | report; loader change |
+| D-7 | `mssql` account reads the batch files, python3 >= 3.10 on the box | first load: no `PYTHON_TOO_OLD`, no access error | install python3.10+, fix permissions |
+| D-8 | NUL characters | log `stage_load ... nuls_dropped=<n>` | n > 0 is allowed (they are removed); report the count |
+| D-9 | Link SQL counts plausible | `20_appt_clinical_link.sql` count rows per segment; M0 expected about 83% of office-visit notes linked | report counts; D-4 decision |
+| D-10 | ETL against the staging database | `run_etl.py ... --src-db oregano_stage` completes; its own recon (`etl.recon`) balances | `etl/RUNBOOK.md` "When a run fails"; the ETL issue count "not a patient appointment" reads 0 by design (non-patient appointments are not extracted) |
+| D-11 | Time zone of EHR dates vs PM `ApptStart`; PM facility names vs EHR location names | link counts (`same_day_location` may never fire) | accept or adjust the link SQL |
+| D-12 | Retention of `oregano/athena-loads/` and `oregano/sync/` | the bucket lifecycle expires only objects tagged `retention=transient`; the app writes untagged objects -> kept. Deltas need the previous load's `_hashes/` and `_state/` | never delete a load folder while deltas run; delete only after cutover sign-off |
+| D-13 | Extracts made before commit `13fbdc1` (NULL as empty) | there should be none in production | re-extract, never load them |
+| D-14 | "Extraction Date" in S01-S04 / S07 | compare a re-extracted patient's clinical rows across days in the first deltas: every row of a touched patient whose extraction day differs from the baseline's counts as `changed` and is re-sent (G-2) | review the clinical counts of each delta; decide (G-2) |
+
+---
+
+## 10. Cutover freeze
+
+1. Announce the freeze; the client stops entering data in the old systems.
+2. `controller sync-now`; let the cycle run (ETL, `etl-done`), review and approve the last delta (or confirm
+   `outcome=empty`).
+3. **Stop the schedule.** The code has no pause switch (G-5): set the service to zero tasks, which stops the loop and
+   therefore any new cycle:
+   ```
+   aws ecs update-service --cluster <cluster-arn> --service slh-migration-oregano-sync-controller --desired-count 0 `
+       --profile slh-migration-deployer --region us-east-1
+   ```
+   Do this only when `status` shows a finished run (`delivered` or `outcome=empty`); one-off sub-commands still work.
+4. Stop the agent: `4_stop.cmd` on the client machine (it finishes the current command), then `5_uninstall.cmd`.
+5. Deliver the last approved files to athena (manual).
+
+---
+
+## 11. Operations reference
+
+### 11.1 Controller sub-commands (`python -m oregon_sync.controller.main <sub-command>`, run as `controller <sub-command>`)
+Exit codes for all: **0** done, **1** unexpected error (logged by class name), **2** refused request or configuration error
+(`<sub-command> refused: <CODE> [<detail>]` on stderr), **3** (`run` only) agent judged silent.
+
+| Sub-command | Purpose |
+|---|---|
+| `run` | the service loop (image default): results in, commands out, stages, scheduler, until SIGTERM |
+| `start-run --phase migration\|delta [--manifest-sha256 X]` | create a run and send the bootstrap commands; `X` adds the attachments step |
+| `status [--run R]` | counts and ids of the active (or given) run, marks, outstanding commands |
+| `etl-done --etl-run N [--run R]` | the ETL run N is exported (`oregano/extracts/run_N/demographicsmatch.csv` must exist): build the load |
+| `sync-now [--full-snapshot]` | ask the loop for a delta cycle as soon as no run is in progress; `--full-snapshot`: ignore the previous PM snapshot, re-extract every listed patient (re-baseline) |
+| `approve-load L00x --by "<name>" [--allow-unbalanced]` | copy the load's files to `approved/`, approve, move marks, run delivered |
+| `reject-load L00x --by "<name>" --reason CODE` | load rejected, its run failed (`failed_in=approval`) |
+| `resume [--run R]` | `agent_unavailable` -> planning / extracting; failed in loading -> loading |
+| `fail-run [--run R] --reason CODE` | mark a run failed (e.g. a poison command) |
+`--by`: 1-64 characters `[A-Za-z0-9 ._@-]`; `--reason`: `[A-Za-z_][A-Za-z0-9_]{0,63}`.
+
+Agent (`py -m oregon_sync.agent.main check|run [--config FILE] [--secrets FILE]`): **0** normal stop / all checks pass,
+**1** a check failed / STOP present / already running / stopped on an unexpected error, **2** config or secrets error or the
+runtime could not be wired. Synthetic generator: 0 ok, 2 `refused: <CODE>` (not a test database).
+
+### 11.2 Run statuses (`items.RUN_STATUSES`)
+| Status | Entered by | Left by |
+|---|---|---|
+| `planning` | `start-run` (operator) or the scheduler (delta); `resume` / a returning result while the bootstrap is incomplete | bootstrap complete -> `extracting` (delta: `extracting` or `empty`); silence -> `agent_unavailable`; a bootstrap kind failed 3 times -> `failed`; a delta planning fault -> `failed` (`failed_in=planning`; a transient one is retried); `fail-run` |
+| `extracting` | bootstrap complete; `resume` / a returning result | every step verified -> `loading`; a step failed -> `failed`; silence -> `agent_unavailable`; `fail-run` |
+| `agent_unavailable` | controller: 7,200 s without a result while commands are outstanding (exit 3 once) | a result for an outstanding command or `resume` -> `planning`/`extracting`; `fail-run` |
+| `loading` | every step verified; `resume` of a run failed in loading | all batches staged -> `building`; 4th failed load of a batch -> `failed` (`failed_in=loading`); `fail-run` |
+| `building` | loading done | load built -> `awaiting_approval`; delta with nothing to send -> `empty`; an already rejected load -> `failed` (`approval`); `fail-run`. A refused build stays here (`build_refused`) |
+| `awaiting_approval` | load built | `approve-load` -> `delivered`; `reject-load` -> `failed` (`approval`); `fail-run` -> `failed` (`operator`), refused with `APPROVAL_IN_PROGRESS` once approval began |
+| `delivered` | `approve-load` (after the marks) | final |
+| `empty` | delta: no touched patient, or an empty delta load | final (marks committed) |
+| `failed` | see above | final; `resume` only for `failed_in=loading` (active run) |
+
+`failed_in` (shown by `status`): `planning`, `loading`, `approval`, `operator`, or absent (extraction / bootstrap).
+Load statuses (`items.LOAD_STATUSES`): `awaiting_approval` (built), `approved` (`approve-load`), `rejected` (`reject-load`),
+`empty` (delta with nothing to send); `building` is defined but not written by the current code. Batch step statuses:
+`planned`, `sent`, `verified`, `failed` (`uploaded` defined, not used).
+
+### 11.3 Codes an operator can see
+**Controller refusals** (stderr, exit 2): `RUN_ACTIVE`, `MIGRATION_DONE`, `MIGRATION_AWAITING_APPROVAL`, `NO_MIGRATION`,
+`APPROVAL_IN_PROGRESS` (approval started; finish it with `approve-load`), `BAD_MANIFEST_SHA256`, `NO_RUN`, `BAD_ETL_RUN`,
+`NOT_BUILDING`, `ETL_EXPORT_MISSING` (`run_N/demographicsmatch.csv` not in S3), `BAD_LOAD_ID`, `BAD_APPROVER`, `NO_LOAD`,
+`NOT_AWAITING_APPROVAL`, `LOAD_UNBALANCED`, `RUN_FAILED`, `RUN_NOT_AWAITING_APPROVAL`, `EMPTY_LOAD`,
+`LOAD_FILE_MISSING <file>`, `BAD_REASON`, `NOT_RESUMABLE`, `NOT_ACTIVE`, `NOT_AGENT_UNAVAILABLE`, `RUN_FINISHED`; plus
+`Controller not started: missing environment variable <NAME>` (exit 2).
+
+**Load build refusals** (`status: build_refused=<CODE>`, log `load_refused ... file=`): `EXPORT_FILE_MISSING`,
+`OBJECT_MISSING`, `GZIP_CORRUPT`, `CSV_PARSE`, `CSV_ENCODING`, `CSV_HEADER_MISSING`, `CSV_ROW_WIDTH`, `DUPLICATE_HEADER`,
+`KEY_COLUMN_MISSING`, `EHR_HEADER_MISMATCH`, `EHR_SEGMENT_UNKNOWN`, `ATTACHMENT_COLUMNS_MISSING`,
+`ATTACHMENT_HEADER_MISMATCH`, `APPOINTMENT_HEADER_MISMATCH`, `PATIENT_LIST_INVALID`, `MANIFEST_KEY_MISSING`,
+`NO_BASELINE`, `BAD_FILE_NAME`, `RUN_NOT_READY`, or an AWS error code / exception class name for a permanent AWS/IO error.
+
+**Box load faults** (log `stage_load_retry` / `stage_load_failed ... code=`): `BOX_NOT_READY`, `BOX_TERMINATED`,
+`BOX_BUSY`, `STALE_CLEANUP_FAILED`, `S3_COPY_FAILED`, `GUNZIP_FAILED`, `PYTHON_TOO_OLD`, `LOAD_FILE_SET`, `LOAD_FILE_SHAPE`,
+`LOAD_FILE_ROWS` (landed rows differ from the file's), `LOAD_CONVERSION` (a PM value did not convert), `LOAD_INCOMPLETE`,
+`LOAD_ROW_MISMATCH`, `STAGE_SCHEMA_DRIFT`, `STAGE_KEY_MISSING`, `STAGE_COLUMNS_MISSING`, other `STAGE_*`, `BUILD_FAILED`,
+`SQL_FAILED MSG=<n>`, `SSM_<STATUS>` (e.g. `SSM_FAILED`), `SSM_INVOCATION_MISSING`, `SSM_WAIT_EXCEEDED`, `SCRIPT_TOO_LARGE`,
+`BAD_PARAMS`, or an AWS error code.
+
+**Bootstrap / delta planning** (log `bootstrap_failed ... code=`, `delta_diff_failed ... code=`): `NO_PATIENT_LIST`,
+`NO_ARTIFACTS`, `BAD_WATERMARK`, `NO_SNAPSHOT_TABLES`, `NO_IDS_ARTIFACT`, `BAD_IDS`, `ARTIFACT_MISSING`,
+`ARTIFACT_MISMATCH`, `STATUS_<status>`, the agent's error code, `PM_BASELINE_MISSING`, `PM_SNAPSHOT_MISSING`,
+`PATIENT_LIST_MISSING`, `CHANGED_IDS_MISSING`, `BAD_GZIP`, `BAD_HEADER`, `BAD_ROW`, `DUPLICATE_ID`,
+`BAD_SNAPSHOT_HEADER`, `BAD_SNAPSHOT_ROW`, `SNAPSHOT_NOT_SORTED`, `DUPLICATE_TABLE`, `BAD_IDS_HEADER`, `BAD_IDS_ROW`,
+`BAD_OVERLAP`.
+
+**Agent result codes** (controller log, agent `agent.log` `command kind=... status=failed code=...`): `BAD_PARAMS`,
+`OUTSIDE_WINDOW`, `QUERY_FAILED` (with `source_code=PM_LIST_FAILED | PM_EXTRACT_FAILED | PM_SNAPSHOT_FAILED |
+PM_COLUMNS_INCOMPLETE | PM_SNAPSHOT_UNSORTED | EHR_EXTRACT_FAILED | EHR_CHANGED_PATIENTS_FAILED | EHR_SERVER_TIME_FAILED |
+...` in `agent.log`), `MANIFEST_CHANGED`, `NOT_UTF8` / `MISSING_COLUMNS` reported as `BAD_PARAMS` (manifest unusable), an
+exception class name. Document item reasons: `REQUIRED_BLANK`, `ID_SCIENTIFIC_NOTATION`, `DUPLICATE_DOCUMENT_ID`,
+`PATH_OUTSIDE_ROOT`, `NAME_PATH_MISMATCH`, `FILE_MISSING`, `FILE_EMPTY`, `FILE_TOO_LARGE`, `FILE_LOCKED`, `UPLOAD_FAILED`.
+Agent start: `Agent not started: <CODE> <key>` (exit 2), `agent_not_started code=` / `agent_stopped code=` in the log.
+
+### 11.4 Logs and rotation
+- Controller: CloudWatch `/slh-migration/oregano-sync/controller` (90 days; ids, counts, codes, class names only).
+- Agent: `%LOCALAPPDATA%\oregon_sync\agent.log`. Box scripts: `@@` markers only, surfaced as codes in the controller log.
+- **Agent AWS key:** the admin creates a second key for `slh-migration-oregano-sync-agent`; the operator replaces
+  `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` in `.env.config`, runs `4_stop.cmd`, deletes the STOP file, starts the
+  agent (`schtasks /Run /TN "Oregon Sync Agent"`), runs `2_check.cmd`; then the admin deactivates and deletes the old key.
+  The agent reads the secrets only at start, so the restart is required. Do it between runs (a stopped agent during a
+  run only delays it; > 2 h makes it `agent_unavailable`).
+- **PM / EHR passwords:** the same: change at the database side, update `PM_PASSWORD` / `EHR_PASSWORD`, restart, check.
+- Box `sa`: fetched on the box from Secrets Manager at each load; rotation is the box stack's business (not confirmed).
+
+### 11.5 Teardown (after cutover sign-off)
+1. Admin: detach `AgentPolicyArn` from `slh-migration-oregano-sync-agent`, delete its access keys and the user (else
+   `teardown-sync` refuses: "Nothing deleted: ... is still attached").
+2. `.\deploy.ps1 -Action teardown-sync -Client oregano` (shows queue depths and images, asks to type the stack name).
+   Deletes the queues (unprocessed messages lost), the ECR repository and its images, the service, task definition,
+   roles, agent policy and **the log group** (G-11).
+3. The state table `slh-migration-oregano-sync-state` is **retained** (deletion protection, `DeletionPolicy: Retain`):
+   an admin deletes it once confirmed unneeded (a later `deploy-sync` fails "already exists" until then).
+4. S3: `oregano/sync/`, `oregano/athena-loads/` and `oregano/extracts/` hold PHI and are not touched by any teardown:
+   delete after sign-off (admin; the deployer cannot delete objects).
+5. Box: drop `oregano_stage`. Client machine: `4_stop.cmd`, `5_uninstall.cmd`, delete the bundle folder and
+   `%LOCALAPPDATA%\oregon_sync` (it holds `.env.config`).
+
+---
+
+## 12. Known gaps and deferred items
+
+Found while writing this runbook (the code does not support what an operator needs, or behaves differently):
+- **G-1** Appointment key decision timing (D-2): after a composite-keyed L001, switching the ETL to `Appointment Record
+  Number 1` makes every later delta `key changed since baseline` for appointments, and the carried baseline keeps the
+  composite key; no re-baseline path exists (`MIGRATION_DONE`). Read from `delta_loads.py`, not tested.
+- **G-2** The signed-off S01-S04 and S07 queries emit `"Extraction Date"` = `TO_CHAR(SYSDATE, ...)`. The row hash covers
+  the whole row, so every clinical row of a touched patient extracted on a different day than its baseline row is
+  `changed` and re-sent in the delta. No code handles it (exclude the column from the hash, or drop it from the queries -
+  a decision).
+- **G-3** No identity in the repo can read the one-off task output: the deployer policy has no `logs:GetLogEvents` /
+  `FilterLogEvents`. Needed for every `controller <sub-command>`.
+- **G-4** Pushing the controller image needs ECR push rights and `ecr:GetAuthorizationToken`, not in the deployer's
+  `Sync*` statements (stated in `aws/README.md`).
+- **G-5** No switch to pause the schedule; `SYNC_INTERVAL_HOURS` is not in the task definition (default 24 only, a
+  template change to alter). Cutover uses `--desired-count 0` (section 10).
+- **G-6** A dry run cannot be isolated: staging database fixed to `oregano_stage`, one client code, one state table; the
+  deployer has no `s3:DeleteObject` for clean-up; the load counter is not reset.
+- **G-7** One command longer than 7,200 s while others are queued marks the run `agent_unavailable` (exit 3, ECS
+  restart) until its result arrives (ledger, Task 4.3).
+- **G-8** The first delta starts on the next tick after the migration approval (no delta run yet); import L001 into
+  athena before approving L002.
+- **G-9** `2_check.cmd` shows a class name (`ClientError`) for AWS refusals, not the AWS error code.
+- **G-10** `provider_worksheet.csv`, `clinical/EHR_S00_patient_scope.csv` and the lookup outputs
+  `clinical/EHR_S05_vitals_B.csv` / `clinical/EHR_S06_social_history_B.csv` are copied to `approved/` of the full load
+  though they are not import files (ledger M5 minor).
+- **G-14** The `ping` result's `free_gb` is not logged or shown anywhere (C-8).
+- **G-11** `teardown-sync` deletes the controller log group (HIPAA audit trail) - consider `Retain` (ledger 3.1 minor).
+- **G-12** The task brief's description of D-2 consequences ("deltas need `--allow-unbalanced`", "an appointment-only
+  delta cannot be approved") is outdated since commit `3a96d02` (section 1).
+- **G-13** Not confirmed: an Oracle 11g XE image for the docker tests and the dry run; the controller's
+  `SYNC_BOX_SA_SECRET_ARN` variable is set by the task definition but not read by the controller (the box reads its own
+  `restore.env`).
+
+Deferred minors from the build ledger that an operator can hit (de-duplicated):
+- Agent: one unpaired surrogate aborts a whole PM extract (strict UTF-8); PM transient classification weak and EHR
+  `QueriesFailed` never transient (C-5); `work_dir` and local paths may not contain `tsclient`; the Run-key line breaks on
+  `& | < > ^` in the bundle/python path; a leftover HKCU Run value can sit next to a working task (the lock makes it
+  harmless); no startup retry if VPN/AWS is down at logon; `cmd /c start` flashes a console; boto3 clients never closed;
+  `receive` does not pass `VisibilityTimeout` (the queue's 900 s applies); a handler that keeps raising connection errors
+  is redelivered until the DLQ (5 receives); a DOCUMENT_ID literally `row-7` is indistinguishable from the fallback ref.
+- Attachments: trailing dot/space path components pass the lexical gate (caught by the resolve check); device names
+  (`CON`, `NUL`, ...) end as `FILE_MISSING`; a malformed manifest CSV raises a raw `csv.Error`; attachment rejects repeat
+  on every batch (the controller does not sum them).
+- Preflight: the encryption line is FAIL even with `--pm-allow-unencrypted`; a session error prints a traceback instead
+  of a FAIL line.
+- Controller: a bad patient file on restart crash-loops with exit 1; bootstrap re-sends share one timer; a timed-out
+  re-send rebuilds params from the current patient ids; `StaleState` on `resume` / `fail-run` / `approve-load` exits 1,
+  not 2 (repeat the command); a crash between `put_batch` and the run write can leave a run `agent_unavailable` after the
+  agent answered (`controller resume`); `ImageTag` default `latest` on a mutable repository; the deploy guard covers EC2
+  replacements only (not a queue replacement); no population check for delta loads; delta runs do not update patient
+  states; removed patients are re-extracted (nothing found, staging rows deleted); scheduled deltas have no attachments
+  step; an L001 approved by a controller older than M6 must be approved once more so the `last_load` mark is written
+  (`etl/RUNBOOK.md`).
+- Staging / box: polling without jitter, throttling not retried; `LOAD_INCOMPLETE` wording after COMMIT; a visit moved to
+  a patient outside the batch disappears until that patient is re-batched; character fidelity not counted (D-6); staging
+  tables created before the index change get no owner indexes; no extract-format version marker; EHR rows with an empty
+  `Client Record Number 1` accumulate; the run-level `_columns.csv` on the box is never removed; invalid UTF-8 surfaces as
+  `BUILD_FAILED TYPE=UnicodeDecodeError`; a NUL between an unquoted CR and LF yields `LOAD_FILE_SHAPE`.
+- Loads: EHR date time zone vs PM `ApptStart` unknown; PM facility vs EHR location names may never match (D-11); a
+  re-extract of extracts older than `13fbdc1` is required (D-13); deleted clinical entries not detected (D-6).
+- ETL tests: 3 tests of `etl/tests` fail only under `-W error` (pre-existing, `PytestUnraisableExceptionWarning`).
