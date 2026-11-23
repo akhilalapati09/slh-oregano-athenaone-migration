@@ -115,11 +115,12 @@ controller before starting the new one (`MaximumPercent 100`, `MinimumHealthyPer
 service (`DesiredCount: 0`). Two task-role actions cannot be resource-scoped and use `*` (commented in the template):
 `ssm:GetCommandInvocation`, `ec2:DescribeInstances`. The execution role also uses `*` for `ecr:GetAuthorizationToken`.
 
-**Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary`
-(`sync-boundary-policy.json`). It is account-wide for `slh-migration-*` resources (every client's sync
-prefixes, any `Workload=data-migration` instance, any `slh-migration-*` secret), so it guards against escalation to admin; it is not a per-client fence. The deployer may create or change
-`slh-migration-*-sync-*` roles only with that boundary (an explicit Deny covers every other way to grant them rights, including
-names that also match the older EC2 role pattern), cannot remove it, and has no rights on the boundary policy itself.
+**Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary` (`sync-boundary-policy.json`). It
+is account-wide for `slh-migration-*` resources (every client's sync prefixes, any `Workload=data-migration` instance,
+any `slh-migration-*` secret), so it guards against escalation to admin; it is not a per-client fence. The deployer may
+create or change `slh-migration-*-sync-*` roles only with that boundary (an explicit Deny covers every other way to
+grant them rights, including names that also match the older EC2 role pattern), cannot remove it, and has no rights on
+the boundary policy itself.
 Changing `PermissionsBoundaryArn` on a stack update is blocked by that Deny on purpose and needs the AWS admin.
 
 ### Admin steps (AWS administrator, once)
