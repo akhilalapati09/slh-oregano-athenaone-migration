@@ -53,3 +53,11 @@ def test_bad_sha_rejected(sha):
 def test_bad_suffix_rejected(suffix):
     with pytest.raises(ValueError):
         keys.document_key("acme", SHA, suffix)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("D-1.a_b", True), ("DOC123", True), ("Smith J letter", False), ("a/b", False), ("", False), (".", False),
+    ("..", False), (5, False), (None, False),
+])
+def test_is_id(value, expected):
+    assert keys.is_id(value) is expected

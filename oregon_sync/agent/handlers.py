@@ -39,6 +39,7 @@ AGENT_VERSION = 1
 MAX_BATCH_IDS = 500
 MAX_INLINE_IDS = 5000
 MAX_ITEMS = 1000
+MAX_REF_CHARS = 64
 RUN_BATCH = "run"  # batch component of run-level control files
 SOURCE_ERRORS = (PmSourceError, ehr.EhrSourceError)
 METADATA_EXTRA = ("s3_key", "sha256", "status", "reason")
@@ -82,16 +83,6 @@ def in_window(now: time, window: tuple[time, time]) -> bool:
     return start <= now < end if start < end else now >= start or now < end
 
 
-def _is_component(value: object) -> bool:
-    """Usable as one S3 key / folder name component (the keys module's id rule)."""
-    if not isinstance(value, str):
-        return False
-    try:
-        keys.batch_prefix(value, value, value)
-    except ValueError:
-        return False
-    return True
-
 
 def _check_keys(params: dict, required: tuple[str, ...], optional: tuple[str, ...] = ()) -> None:
     if not set(required) <= params.keys() <= set(required) | set(optional):
@@ -99,7 +90,7 @@ def _check_keys(params: dict, required: tuple[str, ...], optional: tuple[str, ..
 
 
 def _batch_id(params: dict) -> str:
-    if not _is_component(params["batch_id"]):
+    if not keys.is_id(params["batch_id"]):
         raise Refused("BAD_PARAMS")
     return params["batch_id"]
 
@@ -131,6 +122,12 @@ def _require_window(params: dict, ctx: AgentContext) -> None:
 def _source_transient(exc: BaseException) -> bool:
     cause = exc.__cause__
     return cause is not None and (is_transient(cause) or isinstance(cause, clinical_extract.Transient))
+
+
+def _ref(document_id: str, row: int) -> str:
+    """Item ref sent to AWS: the manifest DOCUMENT_ID only when it is a plain id (keys.is_id, at most MAX_REF_CHARS), so a
+    free-text cell (a name, a file name) never leaves the machine; otherwise the manifest row number."""
+    return document_id if keys.is_id(document_id) and len(document_id) <= MAX_REF_CHARS else f"row-{row}"
 
 
 def _now() -> str:
@@ -180,7 +177,7 @@ def _upload_tables(ctx: AgentContext, counts: dict[str, int], folder: Path, file
 def _handler(body: Callable[[Command, AgentContext, Path], Outcome]) -> Handler:
     def run(command: Command, ctx: AgentContext) -> Result:
         try:
-            if not _is_component(command.command_id) or not _is_component(command.run_id):
+            if not keys.is_id(command.command_id) or not keys.is_id(command.run_id):
                 raise Refused("BAD_PARAMS")
             with _work_dir(ctx.work_dir / command.command_id) as work:
                 outcome = body(command, ctx, work)
@@ -201,17 +198,30 @@ def _handler(body: Callable[[Command, AgentContext, Path], Outcome]) -> Handler:
     return run
 
 
-def _fit(result: Result) -> Result:
-    """Keep the first MAX_ITEMS items (counting the rest) when the result would exceed the message size limit."""
+def _encodes(result: Result) -> bool:
     try:
         encode(result)
-        return result
     except ProtocolError as exc:
-        if exc.code != "TOO_LARGE" or len(result.items) <= MAX_ITEMS:
+        if exc.code != "TOO_LARGE":
             raise
-    counts = {**result.counts, "items_truncated": len(result.items) - MAX_ITEMS}
-    return Result(result.command_id, result.run_id, result.kind, result.status, counts, result.artifacts,
-                  result.items[:MAX_ITEMS], result.data, result.error_code, result.finished_at)
+        return False
+    return True
+
+
+def _fit(result: Result) -> Result:
+    """The result unchanged when it fits the message size limit; else its first MAX_ITEMS items, halved until it encodes,
+    with counts["items_truncated"] = the number dropped. Still too large without items -> ProtocolError (TOO_LARGE)."""
+    if _encodes(result):
+        return result
+    keep = min(len(result.items), MAX_ITEMS)
+    while True:
+        counts = {**result.counts, "items_truncated": len(result.items) - keep}
+        fitted = Result(result.command_id, result.run_id, result.kind, result.status, counts, result.artifacts,
+                        result.items[:keep], result.data, result.error_code, result.finished_at)
+        if keep == 0 or _encodes(fitted):
+            encode(fitted)  # keep == 0 and still too large: raise TOO_LARGE
+            return fitted
+        keep //= 2
 
 
 # ---------- handlers ----------
@@ -283,8 +293,8 @@ def _extract_ehr(command: Command, ctx: AgentContext, work: Path) -> Outcome:
     params = command.params
     _check_keys(params, ("batch_id", "pm_patient_ids"), ("segments", "phase"))
     batch_id, ids = _batch_id(params), _id_list(params["pm_patient_ids"], str)
-    segments = params.get("segments", list(ehr.RUNNER_SEGMENTS))
-    if not isinstance(segments, list) or not segments or not set(segments) <= set(ehr.RUNNER_SEGMENTS):
+    segments = _id_list(params.get("segments", list(ehr.RUNNER_SEGMENTS)), str)  # strings first: set() needs hashables
+    if not set(segments) <= set(ehr.RUNNER_SEGMENTS):
         raise Refused("BAD_PARAMS")  # S10 is not extracted by the agent
     try:
         ehr.validated_ids(ids)
@@ -372,8 +382,9 @@ def _extract_attachments(command: Command, ctx: AgentContext, work: Path) -> Out
     artifact = _upload(ctx, path, key, rows)  # uploaded documents are listed there, not in the (240 KB) result
 
     # a manifest Reject has no patient id, so every reject is reported on every attachments command
-    items = [Item(r.document_id or f"row-{r.row}", "rejected", r.reason) for r in manifest.rejects]
-    items += [Item(doc.document_id, r.status, r.reason) for doc in docs if (r := outcomes[doc.row]).status != "uploaded"]
+    items = [Item(_ref(r.document_id, r.row), "rejected", r.reason) for r in manifest.rejects]
+    items += [Item(_ref(doc.document_id, doc.row), r.status, r.reason)
+              for doc in docs if (r := outcomes[doc.row]).status != "uploaded"]
     counts = {status: sum(1 for i in items if i.status == status) for status in ("rejected", "failed")}
     counts = {"uploaded": sum(1 for r in outcomes.values() if r.status == "uploaded"), **counts}
     return Outcome(counts, [artifact], items, partial=bool(items))

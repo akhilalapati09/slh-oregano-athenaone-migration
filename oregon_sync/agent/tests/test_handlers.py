@@ -19,7 +19,7 @@ from oregon_sync.agent.sources.ehr import RUNNER_SEGMENTS, EhrSourceError
 from oregon_sync.agent.sources.pm import PM_REFERENCE, PM_TABLES, PatientRef, PmSourceError
 from oregon_sync.agent.uploader import UploadError
 from oregon_sync.common import keys
-from oregon_sync.common.protocol import KINDS, Command, decode_result, encode
+from oregon_sync.common.protocol import KINDS, MAX_BODY_BYTES, Command, Item, Result, decode_result, encode
 
 CLIENT, RUN = "acme", "run1"
 IN_WINDOW = datetime(2026, 11, 23, 20, 0)
@@ -253,7 +253,8 @@ def test_extract_ehr_artifacts_per_file(tmp_path):
     result = _run("extract_ehr", _ctx(tmp_path, ehr=ehr, uploader=uploader), batch_id="b0001",
                   pm_patient_ids=["TP-1001", "TP-1002"], segments=["S01", "S09"])
     assert ehr.calls == ["extract:S01,S09"]
-    assert uploader.uploaded_keys() == [keys.part_key(CLIENT, RUN, "b0001", "ehr", f"EHR_{s}_query.csv.gz") for s in ("S01", "S09")]
+    expected = [keys.part_key(CLIENT, RUN, "b0001", "ehr", f"EHR_{s}_query.csv.gz") for s in ("S01", "S09")]
+    assert uploader.uploaded_keys() == expected
     assert result.counts == {"EHR_S01_query": 1, "EHR_S09_query": 2} and result.status == "ok"
 
 
@@ -482,7 +483,71 @@ def test_attachments_not_configured_or_bad_manifest(tmp_path):
     assert (result.status, result.error_code) == ("failed", "BAD_PARAMS")
 
 
-def test_attachments_items_truncated_when_too_large(tmp_path):
-    docs = [_doc("TP-1001", f"DOC-{i:05d}-{'x' * 150}", f"m{i}.pdf", None) for i in range(1500)]
+
+# ---------- fix round 1: unhashable / nested params, free-text refs, size guarantee ----------
+
+@pytest.mark.parametrize("kind, params", [
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": [{}]}),
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": [["S01"]]}),
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": [None]}),
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": {"S01": 1}}),
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": [{}]}),
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": [["TP-1001"]]}),
+    ("extract_ehr", {"batch_id": {}, "pm_patient_ids": ["TP-1001"]}),
+    ("extract_pm", {"batch_id": "b1", "patient_profile_ids": [[1]]}),
+    ("extract_pm", {"batch_id": "b1", "patient_profile_ids": [{}]}),
+    ("extract_pm", {"batch_id": "b1", "patient_profile_ids": [1.0]}),
+    ("extract_pm", {"batch_id": "b1", "patient_profile_ids": {"1": 1}}),
+    ("extract_pm", {"batch_id": "b1", "patient_profile_ids": [False, 2]}),
+    ("extract_pm", {"batch_id": ["b1"], "patient_profile_ids": [1]}),
+    ("extract_attachments", {"batch_id": "b1", "pm_patient_ids": [{}], "manifest_sha256": "0" * 64}),
+    ("extract_attachments", {"batch_id": "b1", "pm_patient_ids": [["P"]], "manifest_sha256": "0" * 64}),
+    ("extract_attachments", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "manifest_sha256": {}}),
+    ("changed_ehr", {"since": ["2026-11-22T19:00:00"]}),
+    ("changed_ehr", {"since": {}}),
+])
+def test_unhashable_or_nested_params_are_bad_params(tmp_path, kind, params):
+    pm, ehr = FakePm(), FakeEhr()
+    drop = _drop_with_files(tmp_path, [_doc("TP-1001", "D1", "a.pdf")])
+    result = _run(kind, _ctx(tmp_path, pm=pm, ehr=ehr, drop=drop), **params)
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS") and pm.calls == [] and ehr.calls == []
+
+
+@pytest.mark.parametrize("doc_id", ["Smith J letter", "D" * 300, "TESTPATIENT,01-15-1970", "x" * 65])
+def test_free_text_or_long_document_ids_never_reach_the_result(tmp_path, monkeypatch, doc_id):
+    real = h.sha256_file
+
+    def locked(path: Path, *args):
+        if path.name == "a.pdf":
+            raise PermissionError(13, "locked")
+        return real(path, *args)
+
+    monkeypatch.setattr(h, "sha256_file", locked)
+    docs = [_doc("TP-1001", doc_id, "gone.pdf", None), _doc("TP-1001", doc_id + "b", "a.pdf")]
     result, _, _ = _attach(tmp_path, docs)
-    assert len(result.items) == 1000 and result.counts["items_truncated"] == 500 and result.counts["rejected"] == 1500
+    body = encode(result)
+    assert doc_id not in body and "Smith" not in body
+    assert sorted((i.ref, i.status, i.reason) for i in result.items) == [
+        ("row-1", "rejected", "FILE_MISSING"), ("row-2", "failed", "FILE_LOCKED")]
+
+
+def test_valid_document_id_up_to_64_chars_is_the_ref(tmp_path):
+    doc_id = "D" * 64
+    result, _, _ = _attach(tmp_path, [_doc("TP-1001", doc_id, "gone.pdf", None)])
+    assert [i.ref for i in result.items] == [doc_id]
+
+
+def test_thousands_of_rejects_still_give_an_encodable_result(tmp_path):
+    docs = [_doc("TP-1001", f"DOC-{i:05d}-{'x' * 50}", f"m{i}.pdf", None) for i in range(4000)]
+    result, _, _ = _attach(tmp_path, docs)
+    assert len(encode(result).encode("utf-8")) <= MAX_BODY_BYTES
+    assert result.counts["rejected"] == 4000 and len(result.items) == 1000 and result.counts["items_truncated"] == 3000
+
+
+def test_fit_shrinks_below_max_items_until_the_result_encodes():
+    items = tuple(Item("R" * 300 + str(i), "rejected", "FILE_MISSING") for i in range(1500))
+    result = Result("c1", RUN, "extract_attachments", "partial", {"rejected": 1500}, items=items, finished_at="x")
+    fitted = h._fit(result)
+    assert len(encode(fitted).encode("utf-8")) <= MAX_BODY_BYTES
+    assert 0 < len(fitted.items) < 1000 and fitted.counts["items_truncated"] == 1500 - len(fitted.items)
+    assert fitted.items == items[: len(fitted.items)]

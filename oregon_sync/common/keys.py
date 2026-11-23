@@ -24,6 +24,11 @@ def _id(value: str, what: str) -> str:
     return _check(value, _ID, what)
 
 
+def is_id(value: object) -> bool:
+    """True when value is usable as one key component (letters, digits, '_', '.', '-'; not '.' or '..')."""
+    return isinstance(value, str) and bool(_ID.fullmatch(value)) and value not in (".", "..")
+
+
 def batch_prefix(client: str, run_id: str, batch_id: str) -> str:
     return f"{_id(client, 'client')}/sync/{_id(run_id, 'run_id')}/batches/{_id(batch_id, 'batch_id')}/"
 
