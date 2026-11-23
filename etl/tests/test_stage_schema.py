@@ -70,8 +70,23 @@ def test_stage_init_bookkeeping_columns_are_the_ones_the_loader_writes():
     assert table_columns(sql, "stage.source_columns") == [
         "run_id", "table_name", "column_name", "ordinal_position", "data_type", "character_maximum_length",
         "numeric_precision", "numeric_scale", "datetime_precision", "is_nullable"]
-    loader = stage_schema.source_columns_sql("r1", "/data/sync/r1/_columns.csv")
+    loader = stage_schema.source_columns_sql("r1", "/data/sync/r1/_columns.csv", 1)
     assert ", ".join(table_columns(sql, "stage.source_columns")) in " ".join(loader.split())
+
+
+def test_stage_init_run_command_fetches_the_password_on_the_box_and_has_no_other_sqlcmd_variable():
+    """The header gives the exact command (SA_ENV convention: password from Secrets Manager into SQLCMDPASSWORD, never
+    typed). sqlcmd substitutes $(...) even inside comments, so the command uses backticks and the file has no $( but
+    $(STAGE_DB)."""
+    sql = init_sql()
+    header = sql.split("*/", 1)[0]
+    assert "SEC=`grep SA_SECRET_ARN /etc/slh-migration/restore.env | cut -d\"'\" -f2`" in header
+    assert ("SQLCMDPASSWORD=`aws secretsmanager get-secret-value --region us-east-1 --secret-id \"$SEC\" --query SecretString "
+            "--output text`") in " ".join(line.strip().rstrip("\\").strip() for line in header.splitlines())
+    assert "export SQLCMDPASSWORD" in header and "unset SQLCMDPASSWORD" in header
+    assert '/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i 00_stage_init.sql' \
+           in header
+    assert set(re.findall(r"\$\([^)]*\)", sql)) == {"$(STAGE_DB)"}
 
 
 def test_stage_init_lines_fit():

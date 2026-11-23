@@ -1,8 +1,14 @@
 /* 00_stage_init - the staging database of the Oregon migration sync on the box (default name oregano_stage). The sync
    loader (oregon_sync/controller/box.py) lands each batch's PM / EHR files here; the ETL then runs against it with
    python etl/run_etl.py <client> --src-db oregano_stage.
-   Idempotent, run once by the operator on the box against master (sa password fetched on the box, never typed):
-     sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i 00_stage_init.sql
+   Idempotent, run once by the operator in a root shell on the box (SSM session), in the folder holding this file. The sa
+   password is fetched on the box from Secrets Manager as the existing tooling does (SA_ENV), never typed or printed:
+     SEC=`grep SA_SECRET_ARN /etc/slh-migration/restore.env | cut -d"'" -f2`
+     SQLCMDPASSWORD=`aws secretsmanager get-secret-value --region us-east-1 --secret-id "$SEC" \
+       --query SecretString --output text`; export SQLCMDPASSWORD
+     /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -d master -v STAGE_DB="oregano_stage" -i 00_stage_init.sql
+     unset SQLCMDPASSWORD
+   Backticks, not dollar-parenthesis: sqlcmd would read that as a scripting variable even inside this comment.
    Creates only the database, the schemas and the loader's bookkeeping tables: the PM tables (dbo.<Table>, same columns as
    the source) and the EHR segment tables (ehr.<segment file>) are created by the loader from the schema shipped with
    each run. land.* holds one batch's raw text while it loads. No PHI here. */
