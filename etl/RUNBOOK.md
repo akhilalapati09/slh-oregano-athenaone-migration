@@ -79,8 +79,10 @@ controller approve-load L00x --by "<name>"                         # or: control
   (`Appointment Cancel Reason` = `deleted in source`); patients or encounters gone from the export are counted
   `removed` and not sent; deleted clinical entries are not detected (additions and changes only). Clinical rows and
   documents of a patient the ETL excludes (not in demographicsmatch) are never sent, only counted (`excluded`).
-- `clientrecordnumber.csv` holds new KEYS (number + category), imported as insert: a returning patient or a newly
-  linked EHR MRN yields an insert row for an existing patient.
+- `clientrecordnumber.csv` holds NEW keys only (number + category): a returning patient or a newly linked EHR MRN
+  yields an insert row for an existing patient. Import it in INSERT mode, never in update/replace mode: an update-mode
+  import of this partial file would blank every other patient's numbers. Confirm the import mode with athena before the
+  first delta import; until it is confirmed, the delta CRN file is NOT imported (see "EHR MRN" below).
 - Appointment deltas work ONLY if `Appointment Record Number 1` carries the PM appointment id from the migration load
   (L001) onwards. While it is empty (today's ETL), every delta says `appointments: not diffed - unsafe key (baseline
   carried forward; ...)` and `status` / `approve-load` print a warning: the appointment files of the last diffed state
@@ -109,7 +111,10 @@ controller approve-load L00x --by "<name>"                         # or: control
 athena's CRN import holds ONE category/number pair per row, so each patient gets **two rows**: custom field **Legacy Patient ID**
 = PM PatientId (`record_category`, also the match key in every other file) and **Legacy EHR ID** = athenaFlow EHR chart MRN
 (e.g. `593779-2470001`, `ehr_record_category`). Both custom fields must exist in athena (Gear > Practice Manager > Custom
-Fields) before import. athena blanks a CRN missing from a later CRN import, so always send the full file. Refresh the crosswalk before the go-live run:
+Fields) before import. The migration load (L001) sends the full file. A delta load sends NEW keys only and is imported in
+INSERT mode, never update/replace (an update-mode import of a partial file blanks the numbers of every patient missing from
+it); the import mode is confirmed with athena before the first delta import, and until then the delta CRN file is not
+imported. Refresh the crosswalk before the go-live run:
 
 1. On **ONA0067**, SQL Developer, connection `cpoemr`: run
    `@\\tsclient\C\Users\lovin\Akhil\Jobs\Oregano\sql\tools\ehr_mrn_export.sql` (F5). It writes

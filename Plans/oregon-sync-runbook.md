@@ -74,6 +74,7 @@ Each line: the options, the recommendation recorded in the build ledger, and wha
 | D-6 | Deleted clinical entries in deltas | accept (additions and changes only) / build detection | accepted limitation (`clinical: additions and changes only` in every delta's `reconciliation.json`) | nothing; an EHR entry deleted after the migration stays in athena |
 | D-7 | Agent credentials in `%LOCALAPPDATA%\oregon_sync\.env.config` (user decision 2026-11-23, replaces Windows Credential Manager) | keep / move to a vault | keep (user decision); the file is user-only by `icacls`, never in the bundle or S3 | nothing |
 | D-8 | Pre-existing escalation path in the older EC2 statements of the deployer policy (`IamRoleAndProfileByNamePattern` + `iam:PassRole` to EC2 + `ec2:RunInstances` + `ssm:SendCommand`) | give them the same boundary treatment / accept | follow-up for the AWS account admin (out of scope of the sync work) | nothing in the app; account security |
+| D-9 | Import mode of a delta `clientrecordnumber.csv` (NEW keys only; the migration load sends the full file) | INSERT mode / update-replace mode | INSERT mode only (ruling): an update/replace import of the partial file would blank every other patient's numbers | the first delta CRN import: confirm the mode with athena; until confirmed the delta CRN file is not imported |
 
 **D-1 in detail (what the code does at HEAD).** Appointment deltas work only if `Appointment Record Number 1` carries the
 PM appointment id **from the migration load (L001) onwards**. Rules (`delta_loads._Delta.appointments`, tested):
@@ -513,9 +514,10 @@ full request survives a later plain `sync-now` (full wins). A delta start withou
   when the patient is touched again, or with `sync-now --full-snapshot` once the key is settled.
 - **Rejected delta** (`reject-load`): marks stay; the next cycle diffs against the same baseline and finds the same
   changes again (plus new ones).
-- `clientrecordnumber.csv` in a delta holds **new keys only (number + category) - import it as insert, never as update**
-  (athena blanks CRNs missing from an update-mode file); a returning patient or a newly linked EHR MRN yields an insert row
-  for an existing patient.
+- `clientrecordnumber.csv` in a delta holds **NEW keys only (number + category)** and must be imported in **INSERT
+  mode, never in update/replace mode** (an update-mode import of this partial file would blank every other patient's
+  numbers); a returning patient or a newly linked EHR MRN yields an insert row for an existing patient. **Confirm the import
+  mode with athena before the first delta import; until it is confirmed, the delta CRN file is not imported** (D-9).
 - `appointment_cancel.csv`: appointments deleted in PM, `Appointment Cancel Reason` = `deleted in source`.
 - Patients or encounters gone from the export are counted `removed` and not sent; deleted clinical entries are not
   detected (D-6).
