@@ -1,0 +1,16 @@
+{
+  "client": "oregon",
+  "region": "us-east-1",
+  "bucket": "REPLACE-with-the-sync-bucket-name",
+  "command_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/oregon-sync-commands",
+  "result_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/oregon-sync-results",
+  "pm_server": "REPLACE-pm-sql-server-host",
+  "pm_port": 1433,
+  "pm_database": "REPLACE-pm-database-name",
+  "pm_user": "REPLACE-read-only-pm-login",
+  "pm_allow_unencrypted": true,
+  "ehr_tns_alias": "cpoemr.world",
+  "attachments_root": "REPLACE-folder-of-the-document-drop",
+  "manifest_file": "REPLACE-folder-of-the-document-drop\\metadata.csv",
+  "window": "19:00-06:00"
+}

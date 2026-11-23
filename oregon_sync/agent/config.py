@@ -1,0 +1,212 @@
+"""Agent settings: a JSON config file (no secrets allowed in it) and a KEY=VALUE secrets file kept in the user's profile.
+
+    config = load_config(Path("agent_config.json"))          # AgentConfig; ConfigError(code, key) if unusable
+    secrets = load_secrets(default_secrets_path())           # %LOCALAPPDATA%\\oregon_sync\\.env.config -> Secrets
+    tls = pm_tls(config, openssl_available=True)             # True: connect to PM with TLS (pm_cafile); False: plain
+
+The config rejects any key that looks like a secret (secret | password | key_id) and any unknown key. The secrets file holds
+exactly AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, PM_PASSWORD and EHR_PASSWORD ('#' comments and blank lines allowed, one
+pair of surrounding quotes stripped). ConfigError carries a code and a key NAME (or line number) only - never a value - and
+Secrets never shows its values in repr/str."""
+from __future__ import annotations
+
+import json
+import os
+import re
+from dataclasses import dataclass, field
+from datetime import time
+from pathlib import Path
+from typing import Any
+
+from oregon_sync.common import keys
+
+SECRET_KEY = re.compile(r"secret|password|key_id", re.IGNORECASE)
+SECRET_NAMES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD")
+REQUIRED = ("client", "region", "bucket", "command_queue_url", "result_queue_url", "pm_server", "pm_database", "pm_user",
+            "ehr_tns_alias")
+OPTIONAL = ("attachments_root", "manifest_file", "window", "pm_port", "pm_allow_unencrypted", "pm_cafile", "work_dir",
+            "state_dir")
+DEFAULT_WINDOW = "19:00-06:00"
+DEFAULT_PM_PORT = 1433
+WINDOW = re.compile(r"(\d{2}):(\d{2})-(\d{2}):(\d{2})")
+
+
+class ConfigError(ValueError):
+    def __init__(self, code: str, key: str = ""):
+        super().__init__(f"{code}: {key}" if key else code)
+        self.code = code
+        self.key = key
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    client: str
+    region: str
+    bucket: str
+    command_queue_url: str
+    result_queue_url: str
+    pm_server: str
+    pm_database: str
+    pm_user: str
+    ehr_tns_alias: str
+    attachments_root: Path | None
+    manifest_file: Path | None
+    window: tuple[time, time]
+    pm_port: int
+    pm_allow_unencrypted: bool
+    pm_cafile: Path | None
+    work_dir: Path
+    state_dir: Path
+
+
+@dataclass(frozen=True)
+class Secrets:
+    aws_access_key_id: str = field(repr=False)
+    aws_secret_access_key: str = field(repr=False)
+    pm_password: str = field(repr=False)
+    ehr_password: str = field(repr=False)
+
+
+def local_app_dir() -> Path:
+    """%LOCALAPPDATA%\\oregon_sync - the agent's state folder (journal, log, STOP file, secrets)."""
+    base = os.environ.get("LOCALAPPDATA")
+    return (Path(base) if base else Path.home() / "AppData" / "Local") / "oregon_sync"
+
+
+def default_secrets_path() -> Path:
+    return local_app_dir() / ".env.config"
+
+
+def parse_window(text: str) -> tuple[time, time]:
+    """'HH:MM-HH:MM' -> (start, end); the window may span midnight; start == end is refused (ambiguous)."""
+    match = WINDOW.fullmatch(text) if isinstance(text, str) else None
+    if not match:
+        raise ValueError("window")
+    h1, m1, h2, m2 = (int(g) for g in match.groups())
+    start, end = time(h1, m1), time(h2, m2)  # ValueError for 25:00 etc.
+    if start == end:
+        raise ValueError("window")
+    return start, end
+
+
+def _text(raw: dict[str, Any], key: str) -> str:
+    value = raw[key]
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError("CONFIG_BAD_VALUE", key)
+    return value.strip()
+
+
+def _path(raw: dict[str, Any], key: str) -> Path | None:
+    return Path(_text(raw, key)) if key in raw else None
+
+
+def _flag(raw: dict[str, Any], key: str) -> bool:
+    value = raw.get(key, False)
+    if not isinstance(value, bool):
+        raise ConfigError("CONFIG_BAD_VALUE", key)
+    return value
+
+
+def _port(raw: dict[str, Any]) -> int:
+    value = raw.get("pm_port", DEFAULT_PM_PORT)
+    if type(value) is not int or not 0 < value < 65536:
+        raise ConfigError("CONFIG_BAD_VALUE", "pm_port")
+    return value
+
+
+def _client(raw: dict[str, Any]) -> str:
+    client = _text(raw, "client")
+    try:
+        keys.batch_prefix(client, "run", "batch")  # the client name is the first component of every S3 key
+    except ValueError:
+        raise ConfigError("CONFIG_BAD_VALUE", "client") from None
+    return client
+
+
+def _window(raw: dict[str, Any]) -> tuple[time, time]:
+    try:
+        return parse_window(raw.get("window", DEFAULT_WINDOW))
+    except ValueError:
+        raise ConfigError("CONFIG_BAD_VALUE", "window") from None
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise ConfigError("CONFIG_MISSING") from None
+    try:
+        raw = json.loads(text)
+    except ValueError:
+        raise ConfigError("CONFIG_INVALID_JSON") from None
+    if not isinstance(raw, dict):
+        raise ConfigError("CONFIG_INVALID_JSON")
+    return raw
+
+
+def load_config(path: Path) -> AgentConfig:
+    raw = _read_json(path)
+    for key in raw:
+        if SECRET_KEY.search(key):
+            raise ConfigError("CONFIG_SECRET_KEY", key)
+        if key not in REQUIRED + OPTIONAL:
+            raise ConfigError("CONFIG_UNKNOWN_KEY", key)
+    for key in REQUIRED:
+        if key not in raw:
+            raise ConfigError("CONFIG_MISSING_KEY", key)
+    state_dir = _path(raw, "state_dir") or local_app_dir()
+    config = AgentConfig(
+        client=_client(raw), region=_text(raw, "region"), bucket=_text(raw, "bucket"),
+        command_queue_url=_text(raw, "command_queue_url"), result_queue_url=_text(raw, "result_queue_url"),
+        pm_server=_text(raw, "pm_server"), pm_database=_text(raw, "pm_database"), pm_user=_text(raw, "pm_user"),
+        ehr_tns_alias=_text(raw, "ehr_tns_alias"), attachments_root=_path(raw, "attachments_root"),
+        manifest_file=_path(raw, "manifest_file"), window=_window(raw), pm_port=_port(raw),
+        pm_allow_unencrypted=_flag(raw, "pm_allow_unencrypted"), pm_cafile=_path(raw, "pm_cafile"),
+        work_dir=_path(raw, "work_dir") or state_dir / "work", state_dir=state_dir,
+    )
+    if config.pm_cafile is None and not config.pm_allow_unencrypted:
+        raise ConfigError("PM_ENCRYPTION_NOT_CONFIGURED")
+    return config
+
+
+def pm_tls(config: AgentConfig, openssl_available: bool) -> bool:
+    """TLS when a CA file is configured (python-tds encrypts only with pyOpenSSL importable - otherwise it would silently
+    send the login in clear, so that is refused); plain only when explicitly allowed (load_config enforces one of the two)."""
+    if config.pm_cafile is None:
+        return False
+    if not openssl_available:
+        raise ConfigError("PM_TLS_UNAVAILABLE")
+    return True
+
+
+def _unquote(value: str) -> str:
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+        return value[1:-1]
+    return value
+
+
+def load_secrets(path: Path) -> Secrets:
+    try:
+        text = path.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        raise ConfigError("SECRETS_FILE_MISSING") from None
+    values: dict[str, str] = {}
+    for number, line in enumerate(text.splitlines(), start=1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, sep, value = line.partition("=")
+        name = name.strip()
+        if not sep or not name:
+            raise ConfigError("SECRETS_BAD_LINE", f"line {number}")
+        if name not in SECRET_NAMES:
+            raise ConfigError("SECRETS_UNKNOWN_KEY", name if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", name) else "")
+        if name in values:
+            raise ConfigError("SECRETS_DUPLICATE_KEY", name)
+        values[name] = _unquote(value.strip())
+    for name in SECRET_NAMES:
+        if name not in values:
+            raise ConfigError("SECRETS_MISSING_KEY", name)
+        if not values[name]:
+            raise ConfigError("SECRETS_EMPTY_VALUE", name)
+    return Secrets(*(values[name] for name in SECRET_NAMES))

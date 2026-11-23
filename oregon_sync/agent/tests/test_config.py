@@ -1,0 +1,166 @@
+"""Unit tests for oregon_sync/agent/config.py: the JSON agent config and the .env.config secrets file. Synthetic values only.
+   py -m pytest oregon_sync/agent/tests/test_config.py -q"""
+from __future__ import annotations
+
+import json
+import logging
+from datetime import time
+from pathlib import Path
+
+import pytest
+
+from oregon_sync.agent import config as cfg
+from oregon_sync.agent.config import ConfigError
+
+BASE = {
+    "client": "acme", "region": "us-east-1", "bucket": "acme-sync", "command_queue_url": "https://sqs/1/cmd",
+    "result_queue_url": "https://sqs/1/res", "pm_server": "pmhost", "pm_database": "PM", "pm_user": "reader",
+    "ehr_tns_alias": "cpoemr.world", "pm_allow_unencrypted": True,
+}
+SECRET_VALUES = {"AWS_ACCESS_KEY_ID": "AKIATESTPATIENT0001", "AWS_SECRET_ACCESS_KEY": "s3cr3t-TESTPATIENT/value",
+                 "PM_PASSWORD": "pm-pw-TESTPATIENT", "EHR_PASSWORD": "ehr-pw-TESTPATIENT"}
+
+
+def _config(tmp_path: Path, **overrides) -> Path:
+    path = tmp_path / "agent_config.json"
+    data = {**BASE, **overrides}
+    path.write_text(json.dumps({k: v for k, v in data.items() if v is not None}), encoding="utf-8")
+    return path
+
+
+def _secrets(tmp_path: Path, text: str) -> Path:
+    path = tmp_path / ".env.config"
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _secrets_text(**overrides) -> str:
+    return "\n".join(f"{k}={v}" for k, v in {**SECRET_VALUES, **overrides}.items()) + "\n"
+
+
+# ---------- config ----------
+
+def test_config_loads_with_defaults(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    config = cfg.load_config(_config(tmp_path))
+    assert config.client == "acme" and config.pm_port == 1433 and config.pm_cafile is None
+    assert config.window == (time(19, 0), time(6, 0))
+    assert config.state_dir == tmp_path / "local" / "oregon_sync"
+    assert config.work_dir == tmp_path / "local" / "oregon_sync" / "work"
+    assert config.attachments_root is None and config.manifest_file is None
+
+
+def test_config_optional_values_are_typed(tmp_path):
+    config = cfg.load_config(_config(
+        tmp_path, pm_port=14330, window="22:30-23:45", attachments_root=str(tmp_path / "drop"),
+        manifest_file=str(tmp_path / "drop" / "metadata.csv"), work_dir=str(tmp_path / "w"), state_dir=str(tmp_path / "s"),
+        pm_cafile=str(tmp_path / "ca.pem"), pm_allow_unencrypted=None))
+    assert config.pm_port == 14330 and config.window == (time(22, 30), time(23, 45))
+    assert config.attachments_root == tmp_path / "drop" and config.manifest_file == tmp_path / "drop" / "metadata.csv"
+    assert config.work_dir == tmp_path / "w" and config.state_dir == tmp_path / "s"
+    assert config.pm_cafile == tmp_path / "ca.pem" and config.pm_allow_unencrypted is False
+
+
+@pytest.mark.parametrize("key", ["aws_secret_access_key", "PM_PASSWORD", "aws_access_key_id", "EhrPassword", "my_Secret"])
+def test_config_rejects_secret_keys(tmp_path, key):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, **{key: "TESTPATIENT-value"}))
+    assert err.value.code == "CONFIG_SECRET_KEY" and err.value.key == key
+    assert "TESTPATIENT" not in str(err.value)
+
+
+def test_config_rejects_unknown_and_missing_keys(tmp_path):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, colour="blue"))
+    assert (err.value.code, err.value.key) == ("CONFIG_UNKNOWN_KEY", "colour")
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, bucket=None))
+    assert (err.value.code, err.value.key) == ("CONFIG_MISSING_KEY", "bucket")
+
+
+@pytest.mark.parametrize("key, value", [
+    ("client", "acme/../x"), ("client", ""), ("pm_port", "1433"), ("pm_port", True), ("pm_allow_unencrypted", "yes"),
+    ("window", "7pm-6am"), ("window", "19:00-19:00"), ("window", "25:00-06:00"), ("bucket", 5), ("work_dir", ""),
+])
+def test_config_rejects_bad_values(tmp_path, key, value):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, **{key: value}))
+    assert (err.value.code, err.value.key) == ("CONFIG_BAD_VALUE", key)
+
+
+def test_config_file_missing_or_not_json(tmp_path):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(tmp_path / "nope.json")
+    assert err.value.code == "CONFIG_MISSING"
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(bad)
+    assert err.value.code == "CONFIG_INVALID_JSON"
+
+
+def test_pm_encryption_policy(tmp_path):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, pm_allow_unencrypted=None))
+    assert err.value.code == "PM_ENCRYPTION_NOT_CONFIGURED"
+    assert cfg.pm_tls(cfg.load_config(_config(tmp_path)), openssl_available=False) is False
+    with_ca = cfg.load_config(_config(tmp_path, pm_cafile="ca.pem"))
+    assert cfg.pm_tls(with_ca, openssl_available=True) is True
+    with pytest.raises(ConfigError) as err:
+        cfg.pm_tls(with_ca, openssl_available=False)
+    assert err.value.code == "PM_TLS_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("19:00-06:00", (time(19), time(6))), ("00:00-23:59", (time(0), time(23, 59))), ("07:05-07:06", (time(7, 5), time(7, 6))),
+])
+def test_parse_window(text, expected):
+    assert cfg.parse_window(text) == expected
+
+
+# ---------- secrets ----------
+
+def test_secrets_file_loaded_values_never_printed(tmp_path, caplog, capsys):
+    caplog.set_level(logging.DEBUG)
+    path = _secrets(tmp_path, "# Oregon sync agent secrets\n\n" + _secrets_text(PM_PASSWORD='"pm-pw-TESTPATIENT"'))
+    secrets = cfg.load_secrets(path)
+    assert secrets.aws_access_key_id == SECRET_VALUES["AWS_ACCESS_KEY_ID"]
+    assert secrets.aws_secret_access_key == SECRET_VALUES["AWS_SECRET_ACCESS_KEY"]
+    assert secrets.pm_password == "pm-pw-TESTPATIENT" and secrets.ehr_password == SECRET_VALUES["EHR_PASSWORD"]
+    shown = repr(secrets) + str(secrets) + caplog.text + "".join(capsys.readouterr())
+    assert not [v for v in SECRET_VALUES.values() if v in shown]
+
+
+@pytest.mark.parametrize("text, code, key", [
+    (_secrets_text(EHR_PASSWORD=""), "SECRETS_EMPTY_VALUE", "EHR_PASSWORD"),
+    (_secrets_text(EHR_PASSWORD='""'), "SECRETS_EMPTY_VALUE", "EHR_PASSWORD"),
+    ("\n".join(f"{k}={v}" for k, v in SECRET_VALUES.items() if k != "PM_PASSWORD"), "SECRETS_MISSING_KEY", "PM_PASSWORD"),
+    (_secrets_text() + "EXTRA_THING=TESTPATIENT\n", "SECRETS_UNKNOWN_KEY", "EXTRA_THING"),
+    (_secrets_text() + "PM_PASSWORD=TESTPATIENT2\n", "SECRETS_DUPLICATE_KEY", "PM_PASSWORD"),
+    (_secrets_text() + "TESTPATIENT-no-equals\n", "SECRETS_BAD_LINE", "line 5"),
+])
+def test_secrets_file_errors_name_the_key_only(tmp_path, text, code, key):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_secrets(_secrets(tmp_path, text))
+    assert (err.value.code, err.value.key) == (code, key)
+    assert not [v for v in [*SECRET_VALUES.values(), "TESTPATIENT"] if v in str(err.value)]
+
+
+def test_secrets_file_missing(tmp_path):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_secrets(tmp_path / ".env.config")
+    assert err.value.code == "SECRETS_FILE_MISSING"
+
+
+def test_example_files_are_valid_and_hold_no_values():
+    agent = Path(cfg.__file__).resolve().parent
+    config = cfg.load_config(agent / "agent_config.example.json")
+    assert config.pm_allow_unencrypted is True and config.window == (time(19), time(6))
+    with pytest.raises(ConfigError) as err:  # every key present, every value empty
+        cfg.load_secrets(agent / "env.config.example")
+    assert (err.value.code, err.value.key) == ("SECRETS_EMPTY_VALUE", "AWS_ACCESS_KEY_ID")
+
+
+def test_default_secrets_path_is_in_local_appdata(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert cfg.default_secrets_path() == tmp_path / "oregon_sync" / ".env.config"
