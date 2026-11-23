@@ -551,7 +551,7 @@ Tick each on the first real use. "Fails" column = what to do. Paste back counts/
 | A-2 | Box instance tag `Workload=data-migration` | EC2 console / `aws ec2 describe-instances` on the box id | the controller cannot start/stop/describe it: tag the box (admin) |
 | A-3 | No existing role name contains `-sync-` besides the stack's | IAM console role search | rename or exempt (admin), else the Deny guard blocks it |
 | A-4 | Box role can read `oregano/sync/*` | first batch load: no `S3_COPY_FAILED` | widen the box role read scope (box stack) |
-| A-5 | Controller task role: DynamoDB `BatchWriteItem`, `ssm:DescribeInstanceInformation`, S3 on `oregano/extracts/*` | first `start-run` / first load / first `etl-done` without `AccessDenied` in the log | fix the role (boundary first) |
+| A-5 | Controller task role: DynamoDB `GetItem` / `PutItem` / `UpdateItem` / `Query` only, `ssm:DescribeInstanceInformation`, S3 on `oregano/extracts/*` (incl. HeadObject) | first `start-run` / first load / first `etl-done` without `AccessDenied` in the log | fix the role (boundary first) |
 | A-6 | Box sa secret readable on the box (KMS key) | first load: no `SQL_FAILED MSG=18456` | grant the box role decrypt (admin) |
 | A-7 | Agent key + policy | `2_check.cmd` `command_queue` / `result_queue` PASS | wrong URL/key/policy |
 | A-8 | Real SQS/S3/DynamoDB/SSM behaviour | first run end to end | logs (codes) |

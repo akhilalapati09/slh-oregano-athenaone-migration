@@ -128,7 +128,6 @@ class FakeState:
     def __init__(self):
         self.runs: dict[str, Run] = {}
         self.batch_map: dict[tuple[str, str], object] = {}
-        self.patients: dict[int, object] = {}
         self.marks: dict[str, str] = {}
         self.loads: dict[str, Load] = {}
         self.active: str | None = None
@@ -168,10 +167,6 @@ class FakeState:
                     expected_version)
         self.batch_map[(batch.run_id, batch.batch_id)] = batch
         self.batch_puts += 1
-
-    def set_patients(self, items):
-        for p in items:
-            self.patients[p.patient_profile_id] = p
 
     def get_mark(self, name):
         return self.marks.get(name)

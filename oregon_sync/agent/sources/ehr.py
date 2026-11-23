@@ -36,7 +36,6 @@ from pathlib import Path
 from ehr_bridge import clinical_extract
 
 RUNNER_SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09")
-SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09", "S10")
 SERVER_TIME_SQL = """SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL"""
 CHANGED_PATIENTS_FILE = Path(__file__).resolve().parent.parent / "sql" / "ehr" / "changed_patients.sql"
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")

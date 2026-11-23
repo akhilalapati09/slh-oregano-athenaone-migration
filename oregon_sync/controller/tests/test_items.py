@@ -7,9 +7,8 @@ import dataclasses
 import pytest
 
 from oregon_sync.controller.items import (
-    Batch, Load, PatientState, Run, StateError, batch_key, batch_to_item, bump, item_to_batch, item_to_load, item_to_patient,
-    item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item, validate_batch,
-    validate_load, validate_run,
+    Batch, Load, Run, StateError, batch_key, batch_to_item, bump, item_to_batch, item_to_load, item_to_run, load_key,
+    load_to_item, mark_key, run_key, run_to_item, validate_batch, validate_load, validate_run,
 )
 
 
@@ -21,8 +20,7 @@ RUN = Run("r1", "migration", "planning", None, "2026-01-01T00:00:00Z", 3)
 BATCH = Batch(
     "r1", "b001", (11, 12), {"pm": "sent", "ehr": "planned"}, {"pm": 2}, {"pm": "c-1"}, {"pm": 1700000000.5}, 0,
 )
-PATIENT = PatientState(11, "pm-9", "r1", None, "pending")
-LOAD = Load("L001", "building", {"a.csv": 10}, None, None, 1)
+LOAD = Load("L001", "awaiting_approval", {"a.csv": 10}, None, None, 1)
 
 
 # ---- pure serialisation -------------------------------------------------------------------------------------------------------
@@ -33,8 +31,6 @@ LOAD = Load("L001", "building", {"a.csv": 10}, None, None, 1)
     (BATCH, batch_to_item, item_to_batch),
     (dataclasses.replace(BATCH, patient_profile_ids=(), steps={}, attempts={}, command_ids={}, sent_at={}),
      batch_to_item, item_to_batch),
-    (PATIENT, patient_to_item, item_to_patient),
-    (dataclasses.replace(PATIENT, last_load_id="L002", status="loaded"), patient_to_item, item_to_patient),
     (LOAD, load_to_item, item_to_load),
     (dataclasses.replace(LOAD, approved_by="reviewer-1", approved_at="2026-01-02T00:00:00Z"), load_to_item, item_to_load),
 ])
@@ -88,7 +84,6 @@ def test_validate_run_accepts_full_run():
 def test_item_keys_follow_design():
     assert run_to_item(RUN)["pk"] == s("RUN#r1") and run_to_item(RUN)["sk"] == s("META")
     assert batch_to_item(BATCH)["sk"] == s("BATCH#b001")
-    assert patient_to_item(PATIENT)["pk"] == s("PATIENT#11") and patient_to_item(PATIENT)["sk"] == s("STATE")
     assert load_to_item(LOAD)["pk"] == s("LOAD#L001") and load_to_item(LOAD)["sk"] == s("META")
 
 
@@ -115,9 +110,6 @@ def test_keys_reject_free_text():
         batch_key("r1", "b 1")
     with pytest.raises(StateError):
         load_key("L#1")
-    for bad in ("11", -1, True, 1.5):
-        with pytest.raises(StateError):
-            patient_key(bad)
     with pytest.raises(StateError) as err:
         mark_key("other")
     assert err.value.code == "BAD_MARK"
@@ -219,3 +211,13 @@ def test_delta_run_fields_round_trip_and_validate():
 def test_load_appointments_pending_round_trip():
     load = dataclasses.replace(LOAD, appointments_pending="duplicate_keys")
     assert item_to_load(load_to_item(load)) == load and LOAD.appointments_pending is None
+
+
+# ---- final review minor 7h: statuses nothing sets are not valid ---------------------------------------------------------------
+
+def test_dead_statuses_are_refused():
+    from oregon_sync.controller import items
+    assert items.STEP_STATUSES == ("planned", "sent", "verified", "failed")
+    assert "building" not in items.LOAD_STATUSES and not hasattr(items, "PATIENT_STATUSES")
+    with pytest.raises(StateError):
+        validate_batch(dataclasses.replace(BATCH, steps={"pm": "uploaded"}))

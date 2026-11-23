@@ -25,12 +25,11 @@ def test_bootstrap_results_move_run_to_extracting_with_pending_marks(env):
     assert env.queue.in_flight == [] and len(env.queue.deleted) == 4
 
 
-def test_list_patients_sets_patient_states_and_plans_all_listed_patients(env):
+def test_list_patients_plans_all_listed_patients_and_keeps_no_patient_items(env):
+    from oregon_sync.controller import items, state
     bootstrap(env)
-    statuses = {pid: p.status for pid, p in env.state.patients.items()}
-    assert statuses == {900001: "pending", 900002: "pending", 900003: "excluded", 900004: "excluded"}
-    second = env.state.patients[900002]
-    assert second.pm_patient_id == "PMX900002" and second.last_run_id == run_of(env).run_id
+    assert not hasattr(env.state, "patients")                       # no PATIENT# item: PM PatientIds are not kept in state
+    assert not any(hasattr(state.StateStore, m) for m in ("set_patients", "get_patient")) and not hasattr(items, "PatientState")
     batches = env.state.batches(run_of(env).run_id)
     assert [b.patient_profile_ids for b in batches] == [(900001, 900002, 900003, 900004)]
     assert set(batches[0].steps) == {"pm", "ehr"}

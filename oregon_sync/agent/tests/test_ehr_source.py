@@ -90,7 +90,6 @@ def test_every_runner_segment_has_a_by_person_query():
         files = ce.segment_files(ce.SEGMENT_DIR, [seg])
         assert len(files) == 1, seg
         assert ce.query_jobs(files)[0]["per_patient"], seg
-    assert ehr.SEGMENTS == ehr.RUNNER_SEGMENTS + ("S10",)
     assert ce.segment_files(ce.SEGMENT_DIR, ["S10"]) == []          # per document (:sdid): not run by the runner
 
 
@@ -148,7 +147,7 @@ def test_extract_by_default_runs_s00_to_s09(tmp_path):
     assert sorted(p.name for p in out.iterdir()) == sorted(f"{k}.csv.gz" for k in keys)
 
 
-@pytest.mark.parametrize("segments", [ehr.SEGMENTS, ["S10"], ("S99",), ("s01",), ()])
+@pytest.mark.parametrize("segments", [ehr.RUNNER_SEGMENTS + ("S10",), ["S10"], ("S99",), ("s01",), ()])
 def test_extract_refuses_a_segment_the_runner_does_not_run(tmp_path, segments):
     db = FakeDb()
     with pytest.raises(EhrSourceError) as err:

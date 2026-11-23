@@ -628,7 +628,8 @@ def _state_store_dynamodb_actions():
 
 def test_task_role_and_boundary_allow_every_state_store_dynamodb_call(resources):
     used = _state_store_dynamodb_actions()
-    assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query", "dynamodb:BatchWriteItem"} <= used  # the scan works
+    assert {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:Query"} <= used  # the scan works
+    assert "dynamodb:BatchWriteItem" not in used and not _boundary_allows("dynamodb:BatchWriteItem")   # no PATIENT# items
     by_action = _by_action(_task_role_policy(resources))
     for action in sorted(used):
         assert by_action.get(action) == [("Allow", ["${StateTable.Arn}"], None)], action

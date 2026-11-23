@@ -2,7 +2,7 @@
 between dataclasses and DynamoDB attribute values. No AWS calls here.
 
     run_to_item(run)            # {"pk": {"S": "RUN#r1"}, "sk": {"S": "META"}, ...}
-    item_to_run(item) == run    # round trip for Run, Batch, PatientState and Load
+    item_to_run(item) == run    # round trip for Run, Batch and Load
 Errors carry ids, counts and codes only."""
 from __future__ import annotations
 
@@ -19,10 +19,9 @@ RUN_STATUSES = (
     "planning", "extracting", "loading", "building", "awaiting_approval", "delivered", "empty", "agent_unavailable", "failed",
 )
 STEPS = ("pm", "ehr", "attachments")
-STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
-PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
+STEP_STATUSES = ("planned", "sent", "verified", "failed")
 LOAD_COUNT_FIELDS = ("landed", "loaded", "nulled")
-LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected", "empty")
+LOAD_STATUSES = ("awaiting_approval", "approved", "rejected", "empty")
 FAILED_IN = ("planning", "extracting", "loading", "approval", "operator")   # where a run failed: delta planning, a step
                                                                             # failed, a stage, a rejected load, or fail-run
 MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id",
@@ -98,15 +97,6 @@ class Batch:
 
 
 @dataclass(frozen=True)
-class PatientState:
-    patient_profile_id: int
-    pm_patient_id: str
-    last_run_id: str
-    last_load_id: str | None
-    status: str
-
-
-@dataclass(frozen=True)
 class Load:
     load_id: str
     status: str
@@ -156,12 +146,6 @@ def run_key(run_id: str) -> tuple[str, str]:
 
 def batch_key(run_id: str, batch_id: str) -> tuple[str, str]:
     return f"RUN#{_check_id(run_id)}", f"BATCH#{_check_id(batch_id)}"
-
-
-def patient_key(patient_profile_id: int) -> tuple[str, str]:
-    if not isinstance(patient_profile_id, int) or isinstance(patient_profile_id, bool) or patient_profile_id < 0:
-        raise StateError("BAD_KEY", "patient profile id must be a non-negative int")
-    return f"PATIENT#{patient_profile_id}", "STATE"
 
 
 def mark_key(name: str) -> tuple[str, str]:
@@ -217,10 +201,6 @@ def validate_batch(batch: Batch) -> None:
 
 def validate_load(load: Load) -> None:
     _check_in(load.status, LOAD_STATUSES, "load status")
-
-
-def validate_patient(patient: PatientState) -> None:
-    _check_in(patient.status, PATIENT_STATUSES, "patient status")
 
 
 # ---- (de)serialisation --------------------------------------------------------------------------------------------------------
@@ -299,18 +279,6 @@ def item_to_batch(item: dict[str, Any]) -> Batch:
         {step: float(at) for step, at in a["sent_at"].items()}, a["version"], None if loaded_at is None else float(loaded_at),
         a.get("load_attempts", 0), a.get("load_counts", {}), None if failed_at is None else float(failed_at),
     )
-
-
-def patient_to_item(patient: PatientState) -> dict[str, Any]:
-    return _to_item(patient_key(patient.patient_profile_id), {
-        "patient_profile_id": patient.patient_profile_id, "pm_patient_id": patient.pm_patient_id,
-        "last_run_id": patient.last_run_id, "last_load_id": patient.last_load_id, "status": patient.status,
-    })
-
-
-def item_to_patient(item: dict[str, Any]) -> PatientState:
-    a = _from_item(item)
-    return PatientState(a["patient_profile_id"], a["pm_patient_id"], a["last_run_id"], a.get("last_load_id"), a["status"])
 
 
 def load_to_item(load: Load) -> dict[str, Any]:

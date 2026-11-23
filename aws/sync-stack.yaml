@@ -244,7 +244,7 @@ Resources:
                 Resource: !GetAtt ResultsQueue.Arn
               - Sid: StateTableItems
                 Effect: Allow
-                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query, dynamodb:BatchWriteItem]
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:Query]
                 Resource: !GetAtt StateTable.Arn
               - Sid: ObjectsInSyncAndAthenaLoads
                 Effect: Allow

@@ -25,7 +25,7 @@ from oregon_sync.controller.controlfiles import (
     RUN_BATCH, PatientListError, PatientRow, ResultRefused, invalid_pm_ids, parse_patients, patients_key,
 )
 from oregon_sync.controller.delta_runs import DeltaRuns
-from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, PatientState, Run, utc_iso
+from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, Run, utc_iso
 from oregon_sync.controller.verify import verify_artifact
 
 if TYPE_CHECKING:
@@ -135,14 +135,13 @@ class Bootstrap:
         return patients_key(self._client, run_id)
 
     def _list_patients(self, run: Run, batches: list[Batch], result: Result) -> tuple[Run, list[Batch]]:
-        """Patient states for every listed patient and batches over ALL of them (excluded ones too, so the ETL can explain the
-        exclusion). Re-applying it creates only the batches still missing, so a crash mid-way never duplicates one."""
+        """Batches over ALL listed patients (excluded ones too, so the ETL can explain the exclusion); no per-patient item is
+        kept in state (the list stays in S3). Re-applying it creates only the batches still missing, so a crash mid-way
+        never duplicates one."""
         key = self._patients_key(run.run_id)
         if key not in {a.s3_key for a in result.artifacts}:
             raise ResultRefused("NO_PATIENT_LIST")
         rows = parse_patients(self._objects.read(key))
-        self._state.set_patients(PatientState(r.patient_profile_id, r.patient_id, run.run_id, None,
-                                              "pending" if r.included else "excluded") for r in rows)
         self._pm_ids = (run.run_id, {r.patient_profile_id: r.patient_id or None for r in rows})
         existing = {b.batch_id for b in batches}
         planned = planner.plan_batches(run.run_id, [r.patient_profile_id for r in rows],

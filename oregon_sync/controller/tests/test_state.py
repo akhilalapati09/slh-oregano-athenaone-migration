@@ -10,7 +10,7 @@ from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
 from oregon_sync.controller.items import (
-    Batch, Load, PatientState, Run, StateError, batch_to_item, bump, load_to_item, patient_to_item, run_to_item,
+    Batch, Load, Run, StateError, batch_to_item, bump, load_to_item, run_to_item,
 )
 from oregon_sync.controller.state import StaleState, StateStore
 
@@ -29,9 +29,8 @@ def stub(ddb):
         stubber.assert_no_pending_responses()
 
 
-def make_store(ddb, sleeps=None):
-    sleeps = sleeps if sleeps is not None else []
-    return StateStore(ddb, TABLE, sleep=sleeps.append, jitter=lambda: 0.01)
+def make_store(ddb):
+    return StateStore(ddb, TABLE)
 
 
 def s(value):
@@ -46,8 +45,7 @@ RUN = Run("r1", "migration", "planning", None, "2026-01-01T00:00:00Z", 3)
 BATCH = Batch(
     "r1", "b001", (11, 12), {"pm": "sent", "ehr": "planned"}, {"pm": 2}, {"pm": "c-1"}, {"pm": 1700000000.5}, 0,
 )
-PATIENT = PatientState(11, "pm-9", "r1", None, "pending")
-LOAD = Load("L001", "building", {"a.csv": 10}, None, None, 1)
+LOAD = Load("L001", "awaiting_approval", {"a.csv": 10}, None, None, 1)
 
 
 # ---- conditional writes -------------------------------------------------------------------------------------------------------
@@ -110,7 +108,6 @@ def test_bad_status_rejected_before_any_call(ddb, stub):
         lambda: store.put_batch(dataclasses.replace(BATCH, steps={"pm": "finished"}), None),
         lambda: store.put_batch(dataclasses.replace(BATCH, steps={"mail": "sent"}), None),
         lambda: store.put_batch(dataclasses.replace(BATCH, attempts={"mail": 1}), None),
-        lambda: store.set_patients([dataclasses.replace(PATIENT, status="gone")]),
     ]
     for case in cases:
         with pytest.raises(StateError) as err:
@@ -139,14 +136,10 @@ def test_get_run_found_and_missing(ddb, stub):
     assert store.get_run("r1") is None
 
 
-def test_get_load_and_patient(ddb, stub):
+def test_get_load(ddb, stub):
     stub.add_response("get_item", {"Item": load_to_item(LOAD)}, {
         "TableName": TABLE, "Key": {"pk": s("LOAD#L001"), "sk": s("META")}, "ConsistentRead": True})
-    stub.add_response("get_item", {}, {
-        "TableName": TABLE, "Key": {"pk": s("PATIENT#11"), "sk": s("STATE")}, "ConsistentRead": True})
-    store = make_store(ddb)
-    assert store.get_load("L001") == LOAD
-    assert store.get_patient(11) is None
+    assert make_store(ddb).get_load("L001") == LOAD
 
 
 def test_batches_follow_pagination_and_sort(ddb, stub):
@@ -253,58 +246,6 @@ def test_put_run_writes_controller_fields(ddb, stub):
         "TableName": TABLE, "Item": run_to_item(run), "ConditionExpression": "attribute_not_exists(pk)"})
     make_store(ddb).put_run(run, None)
     assert run_to_item(run)["bootstrap"] == {"M": {"c-1": s("ping")}}
-
-
-# ---- batch write --------------------------------------------------------------------------------------------------------------
-
-def patients(count):
-    return [dataclasses.replace(PATIENT, patient_profile_id=i) for i in range(count)]
-
-
-def requests(items):
-    return [{"PutRequest": {"Item": patient_to_item(p)}} for p in items]
-
-
-def test_batch_write_chunks_of_25(ddb, stub):
-    items = patients(30)
-    stub.add_response("batch_write_item", {"UnprocessedItems": {}}, {"RequestItems": {TABLE: requests(items[:25])}})
-    stub.add_response("batch_write_item", {"UnprocessedItems": {}}, {"RequestItems": {TABLE: requests(items[25:])}})
-    make_store(ddb).set_patients(items)
-
-
-def test_batch_write_retries_unprocessed_items(ddb, stub):
-    items = patients(3)
-    sleeps: list[float] = []
-    stub.add_response("batch_write_item", {"UnprocessedItems": {TABLE: requests(items[1:])}},
-                      {"RequestItems": {TABLE: requests(items)}})
-    stub.add_response("batch_write_item", {"UnprocessedItems": {TABLE: requests(items[2:])}},
-                      {"RequestItems": {TABLE: requests(items[1:])}})
-    stub.add_response("batch_write_item", {"UnprocessedItems": {}}, {"RequestItems": {TABLE: requests(items[2:])}})
-    make_store(ddb, sleeps).set_patients(items)
-    assert sleeps == [0.05 + 0.01, 0.1 + 0.01]
-
-
-def test_unprocessed_after_max_rounds_raises(ddb, stub):
-    items = patients(2)
-    for _ in range(5):
-        stub.add_response("batch_write_item", {"UnprocessedItems": {TABLE: requests(items[1:])}})
-    sleeps: list[float] = []
-    with pytest.raises(StateError) as err:
-        make_store(ddb, sleeps).set_patients(items)
-    assert err.value.code == "UNPROCESSED_ITEMS"
-    assert "1" in str(err.value) and "pm-9" not in str(err.value)
-    assert len(sleeps) == 4
-
-
-def test_set_patients_collapses_duplicate_ids_last_wins(ddb, stub):
-    first, second, third = patients(3)
-    dup = dataclasses.replace(first, status="loaded")
-    stub.add_response("batch_write_item", {"UnprocessedItems": {}}, {"RequestItems": {TABLE: requests([dup, second, third])}})
-    make_store(ddb).set_patients([first, second, third, dup])
-
-
-def test_set_patients_empty_makes_no_call(ddb, stub):
-    make_store(ddb).set_patients([])
 
 
 # ---- counter ------------------------------------------------------------------------------------------------------------------

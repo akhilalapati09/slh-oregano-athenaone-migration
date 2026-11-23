@@ -1,4 +1,4 @@
-"""DynamoDB state store for the controller: runs, batches, patients, marks and loads in one single-table design (pk/sk strings).
+"""DynamoDB state store for the controller: runs, batches, marks and loads in one single-table design (pk/sk strings).
 The low-level boto3 DynamoDB client is injected (built elsewhere with timeouts and retries); this module never builds one.
 
     store = StateStore(boto3.client("dynamodb", config=cfg), "slh-migration-x-sync-state")
@@ -7,22 +7,15 @@ The low-level boto3 DynamoDB client is injected (built elsewhere with timeouts a
 StaleState means another writer got there first: reload and decide, never overwrite. Errors carry ids, counts and codes only."""
 from __future__ import annotations
 
-import random
-import time
-from collections.abc import Callable, Iterable
 from typing import Any
 
 from botocore.exceptions import ClientError
 
 from oregon_sync.controller.items import (
-    MARK_ATTRIBUTES, Batch, Load, PatientState, Run, StateError, batch_key, batch_to_item, item_to_batch, item_to_load,
-    item_to_patient, item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item,
-    validate_batch, validate_load, validate_patient, validate_run,
+    MARK_ATTRIBUTES, Batch, Load, Run, StateError, batch_key, batch_to_item, item_to_batch, item_to_load, item_to_run,
+    load_key, load_to_item, mark_key, run_key, run_to_item, validate_batch, validate_load, validate_run,
 )
 
-BATCH_WRITE_LIMIT = 25
-MAX_WRITE_ROUNDS = 5
-BACKOFF_BASE_SECONDS = 0.05
 _COUNTER_KEY = ("COUNTER#load", "STATE")
 _ACTIVE_KEY = ("ACTIVE#run", "STATE")
 
@@ -35,26 +28,16 @@ class StaleState(RuntimeError):
         self.key = key
 
 
-def backoff_delay(attempt: int, jitter: float) -> float:
-    """Exponential backoff for retry number `attempt` (0-based) plus the caller-supplied jitter."""
-    return BACKOFF_BASE_SECONDS * 2 ** attempt + jitter
-
-
 # ---- store --------------------------------------------------------------------------------------------------------------------
 
 class StateStore:
-    """Every write is conditional (StaleState on conflict) except patients and the load counter; every read is consistent.
+    """Every write is conditional (StaleState on conflict) except the load counter; every read is consistent.
     put_* require version == expected_version + 1 (callers pass bump(obj) with expected_version=obj.version) or version == 0 for a
     first write (expected_version=None); anything else is StateError(BAD_VERSION) before any call."""
 
-    def __init__(
-        self, client: Any, table_name: str, sleep: Callable[[float], None] = time.sleep,
-        jitter: Callable[[], float] = lambda: random.uniform(0, BACKOFF_BASE_SECONDS),
-    ):
+    def __init__(self, client: Any, table_name: str):
         self._ddb = client
         self._table = table_name
-        self._sleep = sleep
-        self._jitter = jitter
 
     def _get(self, key: tuple[str, str]) -> dict[str, Any] | None:
         resp = self._ddb.get_item(
@@ -119,28 +102,6 @@ class StateStore:
     def put_load(self, load: Load, expected_version: int | None) -> None:
         validate_load(load)
         self._put_conditional(load_to_item(load), load_key(load.load_id), load.version, expected_version)
-
-    def get_patient(self, patient_profile_id: int) -> PatientState | None:
-        item = self._get(patient_key(patient_profile_id))
-        return item_to_patient(item) if item else None
-
-    def set_patients(self, items: Iterable[PatientState]) -> None:
-        """Unconditional upsert in chunks of 25. Unprocessed items are retried with backoff for at most MAX_WRITE_ROUNDS calls
-        per chunk, then StateError(UNPROCESSED_ITEMS) reports how many remain."""
-        patients = list({p.patient_profile_id: p for p in items}.values())  # DynamoDB rejects duplicate keys in one batch
-        for patient in patients:
-            validate_patient(patient)
-        for start in range(0, len(patients), BATCH_WRITE_LIMIT):
-            pending = [{"PutRequest": {"Item": patient_to_item(p)}} for p in patients[start:start + BATCH_WRITE_LIMIT]]
-            for attempt in range(MAX_WRITE_ROUNDS):
-                resp = self._ddb.batch_write_item(RequestItems={self._table: pending})
-                pending = resp.get("UnprocessedItems", {}).get(self._table, [])
-                if not pending:
-                    break
-                if attempt + 1 < MAX_WRITE_ROUNDS:
-                    self._sleep(backoff_delay(attempt, self._jitter()))
-            if pending:
-                raise StateError("UNPROCESSED_ITEMS", f"{len(pending)} items unprocessed after {MAX_WRITE_ROUNDS} rounds")
 
     def get_mark(self, name: str) -> str | None:
         item = self._get(mark_key(name))

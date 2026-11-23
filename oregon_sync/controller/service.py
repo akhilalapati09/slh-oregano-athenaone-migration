@@ -23,7 +23,7 @@ from oregon_sync.controller import marks, planner, results, scheduler
 from oregon_sync.controller.scheduler import IN_PROGRESS
 from oregon_sync.controller.bootstrap import Bootstrap, Outcome
 from oregon_sync.controller.delta_runs import PlanningDeferred
-from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, Load, PatientState, Run, bump, resumed, utc_iso
+from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, Load, Run, bump, resumed, utc_iso
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.verify import verify_artifact
@@ -83,7 +83,6 @@ class StateStorePort(Protocol):
 
     def put_batch(self, batch: Batch, expected_version: int | None) -> None: ...
 
-    def set_patients(self, items: Iterable[PatientState]) -> None: ...
 
     def get_mark(self, name: str) -> str | None: ...
 
