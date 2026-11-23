@@ -1,0 +1,11 @@
+# Build context of the controller image (oregon_sync/controller/Dockerfile): never send data, secrets, history or tests.
+.git
+.superpowers
+dist
+**/tests
+**/__pycache__
+*.csv*
+**/*.csv*
+.env*
+**/.env*
+ehr_bridge/ona0067_*

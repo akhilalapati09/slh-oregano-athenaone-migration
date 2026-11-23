@@ -1,0 +1,10 @@
+# Oregon sync controller - ECS Fargate image (python:3.12-slim, linux x86_64). stdlib + boto3 only; every package is pinned,
+# including the dependencies of the dependencies, to the same versions as the agent (oregon_sync/agent/requirements.txt).
+# Installed by oregon_sync/controller/Dockerfile:  pip install --no-cache-dir -r requirements.txt
+boto3==1.44.9
+botocore==1.44.9
+s3transfer==0.19.3
+jmespath==1.1.0
+python-dateutil==2.9.0.post0
+six==1.17.0
+urllib3==2.8.0
