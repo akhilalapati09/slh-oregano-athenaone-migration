@@ -23,7 +23,8 @@ def test_status_reports_counts_of_active_run(env):
     assert "batches=1" in text and "step=pm sent=1" in text and "step=ehr sent=1" in text
     assert "outstanding_commands=2 bootstrap_outstanding=0" in text
     assert "bootstrap_done=list_patients,ping,snapshot_ehr_mark,snapshot_pm" in text
-    assert f"mark_pm={OLD_MARKS['pm']} mark_ehr={OLD_MARKS['ehr']} mark_migration_done=None mark_last_load=None pending_marks=ehr,pm" in text
+    assert (f"mark_pm={OLD_MARKS['pm']} mark_ehr={OLD_MARKS['ehr']} mark_migration_done=None mark_last_load=None "
+            "pending_marks=ehr,pm") in text
     assert "outstanding_steps=B0001/pm,B0001/ehr" in text and "outstanding_bootstrap=none" in text
     assert "9000" not in text and "PMX" not in text   # no patient ids
 
