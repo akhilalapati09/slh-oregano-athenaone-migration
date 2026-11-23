@@ -228,13 +228,9 @@ def test_set_active_run_id_is_compare_and_set(ddb, stub):
     stub.add_response("put_item", {}, {
         "TableName": TABLE, "Item": {**ACTIVE, "run_id": s("R3")}, "ConditionExpression": "#a = :expected",
         "ExpressionAttributeNames": {"#a": "run_id"}, "ExpressionAttributeValues": {":expected": s("R2")}})
-    stub.add_response("put_item", {}, {
-        "TableName": TABLE, "Item": ACTIVE, "ConditionExpression": "#a = :expected",
-        "ExpressionAttributeNames": {"#a": "run_id"}, "ExpressionAttributeValues": {":expected": s("R3")}})
     store = make_store(ddb)
     store.set_active_run_id("R2", None)
     store.set_active_run_id("R3", "R2")
-    store.set_active_run_id(None, "R3")
 
 
 def test_set_active_run_id_conflict_raises_stale(ddb, stub):
@@ -244,9 +240,10 @@ def test_set_active_run_id_conflict_raises_stale(ddb, stub):
     assert err.value.key == ("ACTIVE#run", "STATE")
 
 
-def test_set_active_run_id_rejects_bad_id_before_any_call(ddb, stub):
+@pytest.mark.parametrize("run_id", ["R 2", None])
+def test_set_active_run_id_rejects_bad_or_missing_id_before_any_call(ddb, stub, run_id):
     with pytest.raises(StateError) as err:
-        make_store(ddb).set_active_run_id("R 2", None)
+        make_store(ddb).set_active_run_id(run_id, "R1")
     assert err.value.code == "BAD_KEY"
 
 

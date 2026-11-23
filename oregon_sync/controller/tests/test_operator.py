@@ -45,7 +45,7 @@ def awaiting(env, load_id: str, status: str = "awaiting_approval") -> None:
 
 
 def test_approve_load_copies_only_that_load(env):
-    for load_id in ("L001", "L002"):
+    for load_id in ("L001", "L002", "L0010"):       # L0010 shares the L001 prefix without its trailing slash
         awaiting(env, load_id)
         for name in ("patients.csv", "sub/encounters.csv"):
             env.objects.put(f"{CLIENT}/athena-loads/{load_id}/{name}", f"synthetic {load_id} {name}".encode())
@@ -57,10 +57,11 @@ def test_approve_load_copies_only_that_load(env):
         (f"{CLIENT}/athena-loads/L001/sub/encounters.csv", f"{CLIENT}/athena-loads/L001/approved/sub/encounters.csv"),
     ]
     assert not any(k.startswith(f"{CLIENT}/athena-loads/L002/approved/") for k in env.objects.data)
+    assert not any(k.startswith(f"{CLIENT}/athena-loads/L0010/approved/") for k in env.objects.data)
     load = env.state.loads["L001"]
     assert (load.status, load.approved_by, load.approved_at, load.version) == (
         "approved", "Ops Reviewer", "2026-11-23T12:00:00Z", 5)
-    assert env.state.loads["L002"].status == "awaiting_approval"
+    assert env.state.loads["L002"].status == "awaiting_approval" and env.state.loads["L0010"].status == "awaiting_approval"
 
 
 @pytest.mark.parametrize("load_id,by,status,code", [

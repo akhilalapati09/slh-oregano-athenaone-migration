@@ -451,3 +451,31 @@ def test_commit_marks_never_moves_ehr_watermark_backwards(env):
     ctl = bootstrap(env)
     ctl.commit_marks(run_of(env))
     assert env.state.marks == {"ehr": later, "pm": run_of(env).run_id}
+
+
+def test_commit_marks_never_moves_pm_mark_backwards(env):
+    later = "R20261201000000"                       # a later run's snapshot is already committed
+    env.state.marks = {"pm": later}
+    ctl = bootstrap(env)
+    ctl.commit_marks(run_of(env))
+    assert env.state.marks == {"pm": later, "ehr": WATERMARK}
+
+
+# ---- concurrent start-run -----------------------------------------------------------------------------------------------------
+
+def test_losing_a_concurrent_start_run_is_refused_as_run_active(env, caplog):
+    env.state.active = "R20261123115959"            # the other start-run moved the pointer after this one read it
+    env.state.get_active_run_id = lambda: None      # what this start-run read before that
+    with caplog.at_level("INFO", logger="oregon_sync.controller.service"), pytest.raises(ControllerError) as err:
+        env.controller().start_run(None)
+    assert err.value.code == "RUN_ACTIVE"
+    assert env.state.active == "R20261123115959" and env.queue.sent == []
+    assert "run_orphaned run=R20261123120000" in caplog.text   # the orphan planning item is harmless and named
+
+
+def test_same_second_start_run_is_refused_as_run_active(env):
+    env.controller().start_run(None)
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="failed")
+    with pytest.raises(ControllerError) as err:      # same clock second: the run id already exists
+        env.controller().start_run(None)
+    assert err.value.code == "RUN_ACTIVE"

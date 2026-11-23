@@ -82,7 +82,7 @@ class StateStorePort(Protocol):
 
     def get_active_run_id(self) -> str | None: ...
 
-    def set_active_run_id(self, run_id: str | None, expected: str | None) -> None: ...
+    def set_active_run_id(self, run_id: str, expected: str | None) -> None: ...
 
 
 def _answers_outstanding(run: Run, batches: list[Batch], result: Result) -> bool:
@@ -130,8 +130,15 @@ class Controller:
         run_id = "R" + datetime.fromtimestamp(now, UTC).strftime("%Y%m%d%H%M%S")
         run = Run(run_id, "migration", "planning", None, utc_iso(now), 0, manifest_sha256, commands,
                   {kind: 1 for kind in BOOTSTRAP_KINDS}, (), now, {}, now)
-        self._state.put_run(run, None)
-        self._state.set_active_run_id(run_id, active_id)
+        try:
+            self._state.put_run(run, None)
+        except StaleState:
+            raise ControllerError("RUN_ACTIVE") from None  # another start-run created this run id in the same second
+        try:
+            self._state.set_active_run_id(run_id, active_id)
+        except StaleState:
+            log.warning("run_orphaned run=%s reason=concurrent_start_run", run_id)  # never active, nothing sent: inert
+            raise ControllerError("RUN_ACTIVE") from None
         for command_id, kind in commands.items():
             self._queue.send(bootstrap_command(run_id, command_id, kind, now))
         log.info("run_started run=%s phase=%s attachments=%s", run_id, run.phase, manifest_sha256 is not None)
@@ -162,11 +169,11 @@ class Controller:
         return 0
 
     def commit_marks(self, run: Run) -> None:
-        """Called by the stage that completes the run's load (M5/M6): writes each pending mark compare-and-set; the EHR watermark
-        never moves backwards (same fixed ISO format, so the larger string is the later time)."""
+        """Called by the stage that completes the run's load (M5/M6): writes each pending mark compare-and-set. No mark moves
+        backwards: the EHR watermark (fixed ISO format) and the PM snapshot run id (R + UTC timestamp) both order as strings."""
         for name, value in sorted(run.pending_marks.items()):
             current = self._state.get_mark(name)
-            if current == value or (name == "ehr" and current is not None and current > value):
+            if current is not None and current >= value:
                 continue
             self._state.set_mark(name, value, current)
             log.info("mark_committed run=%s mark=%s", run.run_id, name)

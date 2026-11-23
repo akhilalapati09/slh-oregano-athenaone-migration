@@ -163,13 +163,11 @@ class StateStore:
         item = self._get(_ACTIVE_KEY)
         return item.get("run_id", {}).get("S") if item else None
 
-    def set_active_run_id(self, run_id: str | None, expected: str | None) -> None:
+    def set_active_run_id(self, run_id: str, expected: str | None) -> None:
         """Compare-and-set of the run that owns the agent: succeeds only if the stored id equals `expected` (or none is stored
-        when expected is None); run_id None clears the pointer."""
-        item: dict[str, Any] = {"pk": {"S": _ACTIVE_KEY[0]}, "sk": {"S": _ACTIVE_KEY[1]}}
-        if run_id is not None:
-            run_key(run_id)  # validates the id: StateError(BAD_KEY) before any call
-            item["run_id"] = {"S": run_id}
+        when expected is None)."""
+        run_key(run_id)  # validates the id: StateError(BAD_KEY) before any call
+        item: dict[str, Any] = {"pk": {"S": _ACTIVE_KEY[0]}, "sk": {"S": _ACTIVE_KEY[1]}, "run_id": {"S": run_id}}
         condition: dict[str, Any] = {"ExpressionAttributeNames": {"#a": "run_id"}}
         if expected is None:
             condition["ConditionExpression"] = "attribute_not_exists(#a)"
