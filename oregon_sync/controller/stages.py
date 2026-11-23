@@ -3,7 +3,8 @@
     loading   one verified batch per tick into the staging database on the box (Box.load_batch), lowest batch first;
               every batch loaded -> building
     building  waits for the operator's `etl-done --etl-run N` (the ETL runs from a workstation against the staging
-              database), takes the load id once, then builds the load (loads.build_full_load) -> awaiting_approval
+              database), takes the load id once, then builds the load (loads.build_full_load for a migration run,
+              delta_loads.build_delta_load for a delta) -> awaiting_approval, or empty for a delta with nothing to send
 
     ctx = StageContext(state, objects, box, time.time, "acme", "bucket", logging.getLogger("oregon_sync.controller.stages"))
     ctl = Controller(state, queue, objects, "acme", "bucket", time.time, new_id, stages=registry(ctx))
@@ -20,7 +21,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from botocore import exceptions as bexc
 
-from oregon_sync.controller import loads
+from oregon_sync.controller import delta_loads, loads
 from oregon_sync.controller.box import BoxError, LoadCount
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Run, bump
 from oregon_sync.controller.planner import batch_order
@@ -153,8 +154,9 @@ class BuildingStage:
             failures = self._retry[1]
             if ctx.now() < self._retry[2]:
                 return run
+        build = delta_loads.build_delta_load if run.phase == "delta" else loads.build_full_load
         try:
-            load = loads.build_full_load(ctx, run)
+            load = build(ctx, run)
         except loads.LoadError as exc:
             return self._refuse(run, attempt, exc.code, exc.file)
         except (bexc.ClientError, bexc.BotoCoreError, OSError) as exc:
@@ -168,6 +170,8 @@ class BuildingStage:
         self._retry = None
         if load.status == "rejected":
             return replace(run, status="failed", failed_in="approval")
+        if load.status == "empty":   # a delta with nothing to send: no approval, the seam moves the marks
+            return replace(run, status="empty")
         return replace(run, status="awaiting_approval")
 
     def _refuse(self, run: Run, attempt: tuple, code: str, file: str) -> Run:

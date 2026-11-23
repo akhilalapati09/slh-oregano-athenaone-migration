@@ -125,7 +125,7 @@ def _missing(exc: ClientError) -> bool:
     return exc.response.get("Error", {}).get("Code", "") in MISSING_CODES
 
 
-def _download(objects: ObjectStore, key: str, path: Path, name: str) -> None:
+def download(objects: ObjectStore, key: str, path: Path, name: str) -> None:
     try:
         objects.download(key, path)
     except ClientError as exc:
@@ -146,7 +146,7 @@ def _part(objects: ObjectStore, key: str, tmp: Path, name: str) -> Iterator[tupl
     """One batch file (gzip CSV) downloaded to tmp: (header, rows); the local copy is removed on exit."""
     local = tmp / "part.csv.gz"
     try:
-        _download(objects, key, local, name)
+        download(objects, key, local, name)
         with gzip.open(local, "rt", encoding=CSV_ENCODING, newline="") as fh:
             records = _gunzipped(csv_records(fh, name), name)
             header = next(records)
@@ -155,20 +155,20 @@ def _part(objects: ObjectStore, key: str, tmp: Path, name: str) -> Iterator[tupl
         local.unlink(missing_ok=True)
 
 
-def _csv_out(path: Path):
+def csv_out(path: Path):
     return open(path, "w", encoding="utf-8", newline="")
 
 
-def _writer(fh):
+def csv_writer(fh):
     return csv.writer(fh, lineterminator="\r\n")   # the ETL export's dialect (etl/run_etl.py TO_CSV)
 
 
-def _concat(objects: ObjectStore, sources: list[str], out: Path, tmp: Path, name: str) -> int:
+def concat_parts(objects: ObjectStore, sources: list[str], out: Path, tmp: Path, name: str) -> int:
     """The batches' files of one EHR output, header once (every later header must be identical); returns rows in."""
     header: list[str] | None = None
     rows_in = 0
-    with _csv_out(out) as fh:
-        writer = _writer(fh)
+    with csv_out(out) as fh:
+        writer = csv_writer(fh)
         for key in sources:
             with _part(objects, key, tmp, name) as (part_header, rows):
                 if header is None:
@@ -208,12 +208,12 @@ def _uploaded(rows: Iterable[list[str]], header: list[str], counts: _DocumentCou
             counts.other[f"{_code(row[status])}/{_code(row[reason])}"] += 1
 
 
-def _documents(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -> _DocumentCounts:
+def documents_file(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -> _DocumentCounts:
     """The attachments metadata of every batch, uploaded rows only, without status/reason (identical headers required)."""
     header: list[str] | None = None
     counts = _DocumentCounts()
-    with _csv_out(out) as fh:
-        writer = _writer(fh)
+    with csv_out(out) as fh:
+        writer = csv_writer(fh)
         for key in sources:
             with _part(objects, key, tmp, DOCUMENTS) as (part_header, rows):
                 if header is None:
@@ -227,7 +227,7 @@ def _documents(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -
     return counts
 
 
-def _ehr_sources(objects: ObjectStore, client: str, run_id: str, batches: list[Batch]) -> dict[str, list[str]]:
+def ehr_sources(objects: ObjectStore, client: str, run_id: str, batches: list[Batch]) -> dict[str, list[str]]:
     """EHR output name -> its batch files in batch order (a lookup output: the lowest batch's only)."""
     sources: dict[str, list[str]] = {}
     for batch in batches:
@@ -241,7 +241,7 @@ def _ehr_sources(objects: ObjectStore, client: str, run_id: str, batches: list[B
     return dict(sorted(sources.items()))
 
 
-def _attachment_sources(objects: ObjectStore, client: str, run_id: str, batches: list[Batch]) -> list[str]:
+def attachment_sources(objects: ObjectStore, client: str, run_id: str, batches: list[Batch]) -> list[str]:
     found = []
     for batch in batches:
         key = keys.part_key(client, run_id, batch.batch_id, "attachments", "attachments.csv.gz")
@@ -356,7 +356,7 @@ class _Load:
         return entry["rows"]
 
 
-def _staging(batches: list[Batch]) -> dict[str, dict[str, int]]:
+def staging_totals(batches: list[Batch]) -> dict[str, dict[str, int]]:
     totals: dict[str, dict[str, int]] = {}
     for batch in batches:
         for table, counts in batch.load_counts.items():
@@ -401,24 +401,24 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
         tmp = Path(folder)
         load = _Load(ctx, run.load_id, sink or FileSink(ctx.objects, ctx.client), tmp)
         for name in PM_FILES:
-            _download(ctx.objects, f"{export}{name}.csv", tmp / f"{name}.csv", f"{name}.csv")
+            download(ctx.objects, f"{export}{name}.csv", tmp / f"{name}.csv", f"{name}.csv")
             if name in PATIENT_KEYS:
                 population.scan(name, tmp / f"{name}.csv")
             load.finish(f"{name}.csv", name, tmp / f"{name}.csv")
-        for segment, sources in _ehr_sources(ctx.objects, ctx.client, run.run_id, batches).items():
-            rows_in = _concat(ctx.objects, sources, tmp / f"{segment}.csv", tmp, segment)
+        for segment, sources in ehr_sources(ctx.objects, ctx.client, run.run_id, batches).items():
+            rows_in = concat_parts(ctx.objects, sources, tmp / f"{segment}.csv", tmp, segment)
             rows_out = load.finish(f"{CLINICAL_DIR}/{segment}.csv", segment, tmp / f"{segment}.csv")
             clinical[segment] = {"rows_in": rows_in, "rows_out": rows_out, "batches": len(sources)}
         documents = {"rows_in": 0, "uploaded": 0, "rows_out": 0, "not_uploaded": {}}
-        attachments = _attachment_sources(ctx.objects, ctx.client, run.run_id, batches)
+        attachments = attachment_sources(ctx.objects, ctx.client, run.run_id, batches)
         if attachments:
-            counts = _documents(ctx.objects, attachments, tmp / f"{DOCUMENTS}.csv", tmp)
+            counts = documents_file(ctx.objects, attachments, tmp / f"{DOCUMENTS}.csv", tmp)
             rows_out = load.finish(f"{DOCUMENTS}.csv", DOCUMENTS, tmp / f"{DOCUMENTS}.csv")
             documents = {"rows_in": counts.rows_in, "uploaded": counts.uploaded, "rows_out": rows_out,
                          "not_uploaded": dict(sorted(counts.other.items()))}
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "batches": len(batches),
                  "patients": sum(len(b.patient_profile_ids) for b in batches), "files": load.entries, "clinical": clinical,
-                 "documents": documents, "staging": _staging(batches), "population": population.summary()}
+                 "documents": documents, "staging": staging_totals(batches), "population": population.summary()}
         recon["balanced"] = _balanced(recon)
         report = tmp / RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")

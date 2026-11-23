@@ -170,7 +170,7 @@ def _choose_key(path: Path, name: str, spec: FileSpec) -> tuple[tuple[str, ...],
     for row in rows:
         seen += 1
         filled += all(row[i].strip() for i in idx)
-    return (spec.key, None) if seen and filled == seen else (spec.fallback, APPOINTMENT_NOTE)
+    return (spec.key, None) if filled == seen else (spec.fallback, APPOINTMENT_NOTE)   # an empty file keeps the preferred key
 
 
 @contextlib.contextmanager
@@ -213,32 +213,60 @@ def _sorted(records: Iterable[bytes], folder: Path, chunk: int) -> Iterator[byte
     return heapq.merge(*(_read_run(r) for r in runs), buffer)
 
 
+def digested_rows(path: Path, name: str, key: tuple[str, ...]) -> tuple[list[str], Iterator[tuple[list[str], bytes]]]:
+    """The header and, streamed, every data row with its 64-byte record (key digest + row digest) - the same digests as
+    the manifest's, so a row can be selected by its (key_hash, row_hash)."""
+    rows = csv_rows(path, name)
+    try:
+        header = next(rows)
+        idx = _indexes(header, key, name)
+    except BaseException:
+        rows.close()
+        raise
+
+    def records() -> Iterator[tuple[list[str], bytes]]:
+        try:
+            for row in rows:
+                yield row, _digest([list(key), [row[i] for i in idx]]) + _digest(row)
+        finally:
+            rows.close()
+
+    return header, records()
+
+
+def write_manifest(path: Path, key: tuple[str, ...], lines: Iterable[tuple[str, str]]) -> tuple[int, int]:
+    """A manifest from (key_hash, row_hash) lines already sorted by key: its #key= line, then one line each (gzip mtime 0).
+    Returns (lines written, lines whose key equals the previous one)."""
+    written = duplicates = 0
+    previous = None
+    with open(path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
+            io.TextIOWrapper(gz, encoding="ascii", newline="\n") as out:
+        out.write(f"{MANIFEST_KEY_PREFIX}{json.dumps(list(key), ensure_ascii=True)}\n")
+        for key_hash, row_hash in lines:
+            written += 1
+            duplicates += key_hash == previous
+            previous = key_hash
+            out.write(f"{key_hash},{row_hash}\n")
+    return written, duplicates
+
+
 def hash_csv(path: Path, name: str, spec: FileSpec, manifest: Path, tmp: Path, chunk: int = SORT_CHUNK) -> HashStats:
     """Streams the CSV once (twice when the key has a fallback), writes the gzip manifest (its #key= line, then the sorted
     lines; mtime 0: the same file gives the same bytes) and returns the counts. An appointment file (a spec with a
     fallback) carries APPOINTMENT_NOTE when its key is the composite or not unique. Sort runs live in a private folder
     under tmp, removed on return."""
     key, note = _choose_key(path, name, spec)
-    rows = csv_rows(path, name)
-    idx = _indexes(next(rows), key, name)
+    _header, rows = digested_rows(path, name, key)
     counted = [0]
 
     def records() -> Iterator[bytes]:
-        for row in rows:
+        for _row, record in rows:
             counted[0] += 1
-            yield _digest([list(key), [row[i] for i in idx]]) + _digest(row)
+            yield record
 
-    written = duplicates = 0
-    with tempfile.TemporaryDirectory(dir=tmp) as runs, open(manifest, "wb") as raw, \
-            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
-            io.TextIOWrapper(gz, encoding="ascii", newline="\n") as out:
-        out.write(f"{MANIFEST_KEY_PREFIX}{json.dumps(list(key), ensure_ascii=True)}\n")
-        previous = None
-        for record in _sorted(records(), Path(runs), chunk):
-            written += 1
-            duplicates += record[:32] == previous
-            previous = record[:32]
-            out.write(f"{record[:32].hex()},{record[32:].hex()}\n")
+    with tempfile.TemporaryDirectory(dir=tmp) as runs:
+        lines = ((r[:32].hex(), r[32:].hex()) for r in _sorted(records(), Path(runs), chunk))
+        written, duplicates = write_manifest(manifest, key, lines)
     if spec.fallback and duplicates:
         note = APPOINTMENT_NOTE
     return HashStats(counted[0], written, written - duplicates, duplicates, key, note)

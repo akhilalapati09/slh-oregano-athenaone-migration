@@ -233,3 +233,11 @@ def test_every_ehr_output_is_in_the_registry_with_key_columns_from_its_query():
 
 def test_documents_key_is_the_manifest_document_id():
     assert rh.ATHENA_FILES["documents"].key == ("DOCUMENT_ID",)
+
+
+def test_an_empty_appointment_file_keeps_the_preferred_key(tmp_path):
+    header = ["Client Record Number", "Appointment Date", "Start Time", "Provider Name", "Department",
+              "Appointment Record Number 1"]
+    stats = rh.hash_csv(write_csv(tmp_path / "e.csv", header, []), "appointment_future", rh.ATHENA_FILES["appointment_future"],
+                        tmp_path / "e.gz", tmp_path)
+    assert stats.key == rh.APPOINTMENT_KEY and stats.note is None and stats.rows == 0
