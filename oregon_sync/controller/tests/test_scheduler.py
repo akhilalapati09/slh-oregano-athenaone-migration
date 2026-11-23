@@ -7,6 +7,7 @@ import dataclasses
 import pytest
 
 from oregon_sync.controller import scheduler
+from oregon_sync.controller.items import utc_iso
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, START, run_of
@@ -30,7 +31,7 @@ H = 3600
     (True, "loading", START - 48 * H, None, None),
 ])
 def test_due(migration_done, active, started, sync_request, expected):
-    started_iso = None if started is None else scheduler.iso(started)
+    started_iso = None if started is None else utc_iso(started)
     assert scheduler.due(START, migration_done, active, started_iso, 24, sync_request) == expected
 
 
@@ -114,3 +115,41 @@ def test_status_of_a_delta_shows_its_touched_counts_and_outcome(env):
     lines = env.operator().status(None)
     assert "touched patients=0 from_pm=0 from_ehr=0 both=0 new=0 unknown_ehr_ids=0 invalid_ehr_ids=0" in lines
     assert "outcome=empty" in lines and not any("PMX" in line for line in lines)
+
+
+
+def test_sync_now_full_snapshot_starts_a_full_snapshot_delta_once(env):
+    migration_delivered(env)
+    env.operator().sync_now(full_snapshot=True)
+    ctl = scheduled(env)
+    env.state.runs[OLD_RUN] = dataclasses.replace(env.state.runs[OLD_RUN], started_at="2026-11-23T11:00:00Z",
+                                                  phase="delta")   # a delta started an hour ago: only the request
+    ctl.tick()
+    run = run_of(env)
+    assert run.run_id != OLD_RUN and run.full_snapshot is True
+    assert env.state.marks["sync_request"].startswith("done:")
+
+
+def test_a_request_is_cleared_only_after_its_run_started(env):
+    migration_delivered(env)
+    env.operator().sync_now()
+    ctl = scheduled(env)
+
+    def refused(manifest_sha256, phase, full_snapshot=False):
+        raise ControllerError("RUN_ACTIVE")
+
+    ctl.start_run = refused
+    ctl.tick()
+    assert env.state.marks["sync_request"].startswith("pending:")   # kept for the next tick
+
+
+def test_the_interval_runs_from_the_active_delta_runs_start(env):
+    migration_delivered(env)
+    env.state.runs[OLD_RUN] = dataclasses.replace(env.state.runs[OLD_RUN], phase="delta", status="empty",
+                                                  started_at="2026-11-23T00:00:00Z")   # started 12 h ago
+    ctl = scheduled(env)
+    ctl.tick()
+    assert env.state.active == OLD_RUN
+    env.clock.t += 12 * H
+    ctl.tick()
+    assert env.state.active != OLD_RUN

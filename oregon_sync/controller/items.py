@@ -23,9 +23,10 @@ STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
 PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
 LOAD_COUNT_FIELDS = ("landed", "loaded", "nulled")
 LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected", "empty")
-FAILED_IN = ("loading", "approval", "operator")   # why a run is failed: a stage, a rejected load, or fail-run
+FAILED_IN = ("planning", "loading", "approval", "operator")   # where a run failed: delta planning, a stage, a rejected
+                                                              # load, or fail-run
 MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id",
-                   "delta_started": "at", "sync_request": "state"}
+                   "sync_request": "state"}
 RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
 PHASE_BOOTSTRAP = {  # the bootstrap commands a run of each phase sends (changed_ehr returns the delta's watermark)
     "migration": ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark"),
@@ -71,6 +72,7 @@ class Run:
     build_refused: str | None = None
     snapshot_tables: tuple[str, ...] = ()                   # delta: the tables of this run's PM snapshot
     touched: dict[str, int] = field(default_factory=dict)   # delta: TOUCHED_COUNTS (counts only)
+    full_snapshot: bool = False                             # delta: every listed patient touched (re-baseline)
 
 
 @dataclass(frozen=True)
@@ -259,7 +261,7 @@ def run_to_item(run: Run) -> dict[str, Any]:
         "bootstrap": run.bootstrap, "bootstrap_attempts": run.bootstrap_attempts, "bootstrap_done": list(run.bootstrap_done),
         "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
         "etl_run": run.etl_run, "failed_in": run.failed_in, "build_refused": run.build_refused,
-        "snapshot_tables": list(run.snapshot_tables), "touched": run.touched,
+        "snapshot_tables": list(run.snapshot_tables), "touched": run.touched, "full_snapshot": run.full_snapshot,
     })
 
 
@@ -271,7 +273,7 @@ def item_to_run(item: dict[str, Any]) -> Run:
         a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
         float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
         a.get("etl_run"), a.get("failed_in"), a.get("build_refused"), tuple(a.get("snapshot_tables", ())),
-        a.get("touched", {}),
+        a.get("touched", {}), a.get("full_snapshot", False),
     )
 
 

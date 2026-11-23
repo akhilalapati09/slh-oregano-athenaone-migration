@@ -6,22 +6,18 @@
 
 A delta is due only after the migration was approved (migration_done) and while no run is in progress (IN_PROGRESS: an
 agent_unavailable run still owns the agent, an awaiting_approval run's load would make the next baseline ambiguous):
-when the operator asked for one (`sync-now`: the sync_request mark is "pending:<time>" until the loop consumes it as
-"done:<time>") or when `hours` have passed since the last delta run started (the delta_started mark; never: due now)."""
+when the operator asked for one (`sync-now`: the sync_request mark is "pending:<time>", or "pending-full:<time>" for a
+full-snapshot delta, until the loop clears it as "done:<time>" once the delta started) or when `hours` have passed since
+the last delta run started (the active run's started_at when it is a delta - the active pointer always names the latest
+run, so no separate mark can disagree with it; no delta yet: due now)."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
 
-from oregon_sync.controller.items import utc_iso
-
 DEFAULT_HOURS = 24
 MAX_HOURS = 168
 IN_PROGRESS = ("planning", "extracting", "agent_unavailable", "loading", "building", "awaiting_approval")
-PENDING, DONE = "pending:", "done:"
-
-
-def iso(epoch: float) -> str:
-    return utc_iso(epoch)
+PENDING, PENDING_FULL, DONE = "pending:", "pending-full:", "done:"
 
 
 def _epoch(value: str) -> float:
@@ -41,7 +37,7 @@ def due(now: float, migration_done: bool, active_status: str | None, started: st
         request: str | None) -> str | None:
     if not migration_done or active_status in IN_PROGRESS:
         return None
-    if request is not None and request.startswith(PENDING):
+    if request is not None and request.startswith((PENDING, PENDING_FULL)):
         return "requested"
     if started is None or now - _epoch(started) >= hours * 3600:
         return "interval"

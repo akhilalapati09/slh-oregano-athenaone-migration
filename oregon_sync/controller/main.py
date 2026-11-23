@@ -4,7 +4,7 @@
     python -m oregon_sync.controller.main run                                                  # the service loop
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
     python -m oregon_sync.controller.main etl-done --etl-run 7 [--run R]                      # the ETL export is in S3
-    python -m oregon_sync.controller.main sync-now                                             # a delta cycle now
+    python -m oregon_sync.controller.main sync-now [--full-snapshot]                           # a delta cycle now
     python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer" [--allow-unbalanced]   # copy to approved/
     python -m oregon_sync.controller.main reject-load L001 --by "Ops Reviewer" --reason WRONG_ETL_RUN  # refuse a load
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
@@ -211,7 +211,7 @@ def _etl_done(app: App, args: argparse.Namespace) -> int:
 
 
 def _sync_now(app: App, args: argparse.Namespace) -> int:
-    print(f"sync requested {app.operator.sync_now()}")
+    print(f"sync requested {app.operator.sync_now(args.full_snapshot)}")
     return 0
 
 
@@ -260,7 +260,9 @@ def _parser() -> argparse.ArgumentParser:
     etl = commands.add_parser("etl-done", help="the ETL run (etl/run_etl.py --src-db <staging>) is exported: build the load")
     etl.add_argument("--etl-run", type=int, required=True, help="the ETL run id N (its files are in <client>/extracts/run_N/)")
     etl.add_argument("--run", help="run id (default: the active run)")
-    commands.add_parser("sync-now", help="ask the service loop for a delta cycle as soon as no run is in progress")
+    sync = commands.add_parser("sync-now", help="ask the service loop for a delta cycle as soon as no run is in progress")
+    sync.add_argument("--full-snapshot", action="store_true",
+                      help="ignore the previous PM snapshot: every listed patient is re-extracted (re-baseline)")
     approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
     approve.add_argument("load_id", help="e.g. L001")
     approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")

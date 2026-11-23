@@ -341,3 +341,10 @@ def test_approve_load_cli_warns_about_pending_appointments(fakes, capsys):
     out = capsys.readouterr().out.strip().splitlines()
     assert out == ["approved load=L006 files=1", "warning: appointments not diffed - changes pending until Appointment "
                    "Record Number 1 carries the PM appointment id"]
+
+
+
+def test_sync_now_full_snapshot_cli(fakes, capsys):
+    fakes.state.marks["migration_done"] = "R20261101000000"
+    assert cli(fakes, "sync-now", "--full-snapshot") == 0
+    assert capsys.readouterr().out.strip() == "sync requested pending-full:2026-11-23T12:00:00Z"

@@ -6,6 +6,7 @@ from __future__ import annotations
 import dataclasses
 
 import pytest
+from botocore.exceptions import ClientError
 
 from oregon_sync.common import keys
 from oregon_sync.controller import deltas, planner
@@ -85,7 +86,7 @@ def test_a_delta_sends_its_four_bootstrap_commands_with_the_window_start(env):
     changed = env.queue.sent[3]
     assert changed.params == {"since": deltas.since_for(OLD_MARK)} == {"since": "2026-10-31T23:00:00"}
     assert all(c.params == {} for c in env.queue.sent[:3])
-    assert env.state.marks["delta_started"] == "2026-11-23T12:00:00Z"
+    assert "delta_started" not in env.state.marks             # the scheduler reads the active delta run's start instead
 
 
 def test_a_resent_changed_ehr_keeps_its_window_start(env):
@@ -107,8 +108,7 @@ def test_a_delta_without_changes_ends_empty_and_moves_its_marks(env):
     assert run.status == "empty" and env.state.batches(DELTA) == []
     assert run.touched == {"patients": 0, "from_pm": 0, "from_ehr": 0, "both": 0, "new": 0, "unknown_ehr_ids": 0,
                            "invalid_ehr_ids": 0}
-    assert env.state.marks == {"pm": DELTA, "ehr": WATERMARK, "last_load": "L001", "migration_done": OLD_RUN,
-                               "delta_started": "2026-11-23T12:00:00Z"}
+    assert env.state.marks == {"pm": DELTA, "ehr": WATERMARK, "last_load": "L001", "migration_done": OLD_RUN}
 
 
 def changed_source(env, artifact: bool = False) -> None:
@@ -160,8 +160,8 @@ def test_a_damaged_snapshot_fails_the_run_with_the_code_and_table(env, caplog):
     env.objects.put(keys.snapshot_key(CLIENT, OLD_RUN, "PatientProfile"), b"not gzip")
     with caplog.at_level("INFO", logger="oregon_sync.controller.delta_runs"):
         delta(env)
-    assert run_of(env).status == "failed" and env.state.batches(DELTA) == []
-    assert "delta_diff_failed run=R20261123120000 code=BAD_GZIP table=PatientProfile" in caplog.text
+    assert (run_of(env).status, run_of(env).failed_in) == ("failed", "planning") and env.state.batches(DELTA) == []
+    assert "delta_planning_failed run=R20261123120000 code=BAD_GZIP table=PatientProfile" in caplog.text
     assert env.state.marks["pm"] == OLD_RUN                  # no partial diff is ever used
 
 
@@ -172,3 +172,68 @@ def test_a_silent_agent_during_a_delta_resumes_into_the_delta_bootstrap(env):
     env.clock.t = START + 7200
     assert ctl.tick() == 3
     assert env.operator().resume(None).status == "planning"
+
+
+# ---- fix round 1: unusable baseline / run objects, transient errors, the full-snapshot re-baseline ----------------------
+
+def drop(env, key: str) -> None:
+    del env.objects.data[key]
+
+
+@pytest.mark.parametrize("missing,code", [
+    (lambda env: [drop(env, k) for k in env.objects.keys(f"{CLIENT}/sync/{OLD_RUN}/snapshots/")], "PM_BASELINE_MISSING"),
+    (lambda env: drop(env, keys.part_key(CLIENT, OLD_RUN, "run", "control", "patients.csv.gz")), "PATIENT_LIST_MISSING"),
+], ids=["previous_snapshot", "previous_patient_list"])
+def test_a_missing_baseline_object_fails_the_delta_in_planning(env, missing, code, caplog):
+    migration_delivered(env)
+    missing(env)
+    with caplog.at_level("INFO", logger="oregon_sync.controller.delta_runs"):
+        delta(env)
+    assert (run_of(env).status, run_of(env).failed_in) == ("failed", "planning")
+    assert f"delta_planning_failed run=R20261123120000 code={code}" in caplog.text
+
+
+def test_missing_changed_ids_fail_the_delta_in_planning(env):
+    migration_delivered(env)
+    real = env.objects.open
+
+    def without_ids(key):
+        if key.endswith("changed_ehr_ids.csv.gz"):
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        return real(key)
+
+    env.objects.open = without_ids
+    delta(env)
+    assert (run_of(env).status, run_of(env).failed_in) == ("failed", "planning")
+
+
+def test_a_transient_s3_error_while_planning_keeps_the_result_for_a_later_tick(env):
+    migration_delivered(env)
+    real, calls = env.objects.open, []
+
+    def throttled(key):
+        if "snapshots/" in key and not calls:
+            calls.append(key)
+            raise ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+        return real(key)
+
+    env.objects.open = throttled
+    ctl = delta(env)                                            # no exit: the completing result stays in flight
+    assert run_of(env).status == "planning" and len(env.queue.in_flight) == 1
+    env.queue.requeue()                                         # SQS makes it visible again after the visibility timeout
+    ctl.tick()
+    assert run_of(env).status == "empty" and env.queue.in_flight == []
+
+
+def test_a_full_snapshot_delta_touches_every_listed_patient_and_ignores_the_old_snapshot(env):
+    migration_delivered(env)
+    env.objects.put(keys.snapshot_key(CLIENT, OLD_RUN, "PatientProfile"), b"corrupt")   # would fail a normal delta
+    ctl = env.controller()
+    run = ctl.start_run(None, phase="delta", full_snapshot=True)
+    assert run.full_snapshot is True
+    env.agent.answer()
+    ctl.tick()
+    stored = run_of(env)
+    assert stored.status == "extracting" and stored.touched["patients"] == len(PATIENTS)
+    assert [b.patient_profile_ids for b in env.state.batches(DELTA)] == [tuple(p for p, _, _ in PATIENTS)]
+    assert "full_snapshot=true" in env.operator().status(None)

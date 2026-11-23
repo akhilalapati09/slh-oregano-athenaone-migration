@@ -22,6 +22,7 @@ from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_r
 from oregon_sync.controller import marks, planner, results, scheduler
 from oregon_sync.controller.scheduler import IN_PROGRESS
 from oregon_sync.controller.bootstrap import Bootstrap, Outcome
+from oregon_sync.controller.delta_runs import PlanningDeferred
 from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, Load, PatientState, Run, bump, resumed, utc_iso
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
@@ -126,13 +127,13 @@ class Controller:
 
     # ---- start-run --------------------------------------------------------------------------------------------------------
 
-    def start_run(self, manifest_sha256: str | None, phase: str = "migration") -> Run:
+    def start_run(self, manifest_sha256: str | None, phase: str = "migration", full_snapshot: bool = False) -> Run:
         """A new migration run owning the agent. Refused with MIGRATION_DONE once a migration load was approved (the
         migration_done mark, written by approve-load), MIGRATION_AWAITING_APPROVAL while a migration run's load waits for
         the operator (approve-load or reject-load first), and RUN_ACTIVE while the active run is not terminal. A migration
         run that failed - in loading, by fail-run, or with a rejected load - can be followed by a new one: no patient's load
         history is written before an approval. A delta run (phase="delta") needs an approved migration (NO_MIGRATION) and
-        no run in progress (RUN_ACTIVE); its start time is stored as the delta_started mark (the scheduler's interval)."""
+        no run in progress (RUN_ACTIVE); full_snapshot (delta only) touches every listed patient (re-baseline)."""
         if manifest_sha256 is not None and not _SHA256.fullmatch(manifest_sha256):
             raise ControllerError("BAD_MANIFEST_SHA256")
         active_id = self._state.get_active_run_id()
@@ -155,7 +156,7 @@ class Controller:
         commands = {self._new_id(): kind for kind in kinds}
         run_id = "R" + datetime.fromtimestamp(now, UTC).strftime("%Y%m%d%H%M%S")
         run = Run(run_id, phase, "planning", None, utc_iso(now), 0, manifest_sha256, commands,
-                  {kind: 1 for kind in kinds}, (), now, {}, now)
+                  {kind: 1 for kind in kinds}, (), now, {}, now, full_snapshot=full_snapshot and phase == "delta")
         try:
             self._state.put_run(run, None)
         except StaleState:
@@ -165,9 +166,6 @@ class Controller:
         except StaleState:
             log.warning("run_orphaned run=%s reason=concurrent_start_run", run_id)  # never active, nothing sent: inert
             raise ControllerError("RUN_ACTIVE") from None
-        if phase == "delta":
-            started = self._state.get_mark("delta_started")
-            self._state.set_mark("delta_started", utc_iso(now), started)
         for command_id, kind in commands.items():
             self._queue.send(self._bootstrap.command(run, command_id, kind, now))
         log.info("run_started run=%s phase=%s attachments=%s", run_id, run.phase, manifest_sha256 is not None)
@@ -209,23 +207,28 @@ class Controller:
         return code
 
     def _schedule(self) -> None:
-        """scheduler.due on the stored marks and the active run; a sync-now request is consumed (compare-and-set) before the
-        delta starts, so it starts at most one run."""
+        """scheduler.due on the stored marks and the active run (a delta's interval runs from the active delta run's
+        start). A sync-now request is cleared (compare-and-set) only after its delta started, so a refusal or a crash in
+        between keeps it; a second start is refused while the first run is in progress."""
         active = self._active_run()
         request = self._state.get_mark("sync_request")
+        started = active.started_at if active is not None and active.phase == "delta" else None
         reason = scheduler.due(self._now(), self._state.get_mark("migration_done") is not None,
-                               active.status if active is not None else None, self._state.get_mark("delta_started"),
-                               self._schedule_hours, request)
+                               active.status if active is not None else None, started, self._schedule_hours, request)
         if reason is None:
             return
+        full = reason == "requested" and request.startswith(scheduler.PENDING_FULL)
         try:
-            if reason == "requested":
-                self._state.set_mark("sync_request", scheduler.DONE + utc_iso(self._now()), request)
-            run = self.start_run(None, "delta")
+            run = self.start_run(None, "delta", full_snapshot=full)
         except (ControllerError, StaleState) as exc:
             log.warning("delta_not_started reason=%s code=%s", reason, getattr(exc, "code", type(exc).__name__))
             return
-        log.info("delta_scheduled run=%s reason=%s", run.run_id, reason)
+        log.info("delta_scheduled run=%s reason=%s full_snapshot=%s", run.run_id, reason, full)
+        if reason == "requested":
+            try:
+                self._state.set_mark("sync_request", scheduler.DONE + utc_iso(self._now()), request)
+            except StaleState:
+                log.warning("sync_request_changed run=%s action=keep", run.run_id)   # a newer request: served next time
 
     def _handle(self, message: Message, ctx: tuple[Run, list[Batch]] | None) -> tuple[Run, list[Batch]] | None:
         try:
@@ -263,6 +266,9 @@ class Controller:
             self._state.put_run(stored, run.version)
         except StaleState as exc:
             log.warning("stale_state key=%s kind=%s action=keep_message", exc.key[0], result.kind)
+            return self._load()
+        except PlanningDeferred as exc:   # transient fault while planning a delta: SQS redelivers the result later
+            log.warning("result_deferred run=%s kind=%s code=%s action=keep_message", run.run_id, result.kind, exc.code)
             return self._load()
         for command in outcome.commands:
             self._queue.send(command)

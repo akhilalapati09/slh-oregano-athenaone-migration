@@ -23,6 +23,7 @@ from botocore import exceptions as bexc
 
 from oregon_sync.controller import delta_loads, loads
 from oregon_sync.controller.box import BoxError, LoadCount
+from oregon_sync.controller.faults import fault_code, is_transient
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Run, bump
 from oregon_sync.controller.planner import batch_order
 
@@ -32,29 +33,7 @@ if TYPE_CHECKING:
 MAX_LOAD_ATTEMPTS = 4                # consecutive failed loads of one batch before the run is failed
 LOAD_BACKOFF_S = (300, 900, 2700)    # wait after the 1st / 2nd / 3rd failed load (SQL Server starting, stage init not run)
 BUILD_RETRY_S = (60, 300, 900)  # wait after the 1st / 2nd / every later transient build error
-# AWS error codes / exception classes worth retrying later (the same idea as the agent's uploader.is_transient)
-TRANSIENT_CODES = frozenset({
-    "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "ExpiredToken", "ExpiredTokenException",
-    "RequestExpired", "Throttling", "ThrottlingException", "RequestThrottled", "RequestLimitExceeded",
-    "ProvisionedThroughputExceededException", "TransactionConflictException",   # DynamoDB throttles inside a build
-})
-CONNECTION_ERRORS = (ConnectionError, TimeoutError, bexc.ConnectionError, bexc.HTTPClientError)
 LOAD_FAULTS = (BoxError, bexc.ClientError, bexc.BotoCoreError, ConnectionError, TimeoutError)
-
-
-def fault_code(exc: BaseException) -> str:
-    """A stable code to log for a fault: the box's code, the AWS error code, else the exception class name."""
-    if isinstance(exc, BoxError):
-        return exc.code
-    if isinstance(exc, bexc.ClientError):
-        return exc.response.get("Error", {}).get("Code", "") or "ClientError"
-    return type(exc).__name__
-
-
-def is_transient(exc: BaseException) -> bool:
-    if isinstance(exc, bexc.ClientError):
-        return fault_code(exc) in TRANSIENT_CODES
-    return isinstance(exc, CONNECTION_ERRORS)
 
 
 class BoxPort(Protocol):

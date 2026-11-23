@@ -91,6 +91,8 @@ class Operator:
             lines.append(f"failed_in={run.failed_in}")   # loading: `resume` sends the run back to loading
         if run.build_refused is not None:
             lines.append(f"build_refused={run.build_refused}")   # fix the cause, then etl-done again
+        if run.full_snapshot:
+            lines.append("full_snapshot=true")
         if run.phase == "delta" and run.touched:
             lines.append("touched " + " ".join(f"{k}={v}" for k, v in run.touched.items()))
         if run.phase == "delta" and run.status not in scheduler.IN_PROGRESS:
@@ -227,13 +229,14 @@ class Operator:
         log.info("run_resumed run=%s status=%s reason=operator", run.run_id, stored.status)
         return stored
 
-    def sync_now(self) -> str:
-        """Asks the service loop for a delta cycle now (the sync_request mark, consumed once by the loop when no run is in
-        progress). Refused with NO_MIGRATION before the migration was approved. Returns the stored request."""
+    def sync_now(self, full_snapshot: bool = False) -> str:
+        """Asks the service loop for a delta cycle now (the sync_request mark, cleared once the loop started that delta).
+        full_snapshot: the delta touches every listed patient, ignoring the previous PM snapshot (re-baseline after an
+        unusable snapshot; re-extracts every patient). Refused with NO_MIGRATION before the migration was approved."""
         if self._state.get_mark("migration_done") is None:
             raise ControllerError("NO_MIGRATION")
         current = self._state.get_mark("sync_request")
-        request = scheduler.PENDING + utc_iso(self._now())
+        request = (scheduler.PENDING_FULL if full_snapshot else scheduler.PENDING) + utc_iso(self._now())
         self._state.set_mark("sync_request", request, current)
         log.info("sync_requested")
         return request
