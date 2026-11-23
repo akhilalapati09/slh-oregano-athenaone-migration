@@ -24,7 +24,8 @@ RUN_ID = "R20261123120000"
 LOAD = f"{CLIENT}/athena-loads/L001/"
 EXPORT = f"{CLIENT}/extracts/run_7/"
 COUNTS = {"PatientProfile": {"landed": 2, "loaded": 2, "nulled": 0}, "ehr_s01_problems": {"landed": 1, "loaded": 1, "nulled": 1}}
-PROBLEMS = ["Record Number Category 1", "Client Record Number 1", "Last Name", "DOB", "Problem Code", "src_problem_id"]
+PROBLEMS = ["Record Number Category 1", "Client Record Number 1", "Last Name", "DOB", "Problem Code", "Extraction Date",
+            "src_problem_id"]
 VITALS_B = ["HDID", "NAME"]
 APPT = ["Last Name", "DOB", "Department", "Provider Name", "Appointment Date", "Start Time", "Client Record Number",
         "Appointment Record Number 1"]
@@ -83,10 +84,11 @@ def attach_key(batch_id: str) -> str:
     return keys.part_key(CLIENT, RUN_ID, batch_id, "attachments", "attachments.csv.gz")
 
 
-def problem_rows(n: int, start: int) -> list[list[str]]:
-    """n problems of the batch's two patients (PMX9<start+1> / PMX9<start+2>, alternating), ids 5000+start+i."""
-    return [["Legacy Patient ID", f"PMX9{start + 1 + i % 2:05d}", "TESTPATIENT", "01/15/1970", "1234", str(5000 + start + i)]
-            for i in range(n)]
+def problem_rows(n: int, start: int, extracted: str = "11/23/2026") -> list[list[str]]:
+    """n problems of the batch's two patients (PMX9<start+1> / PMX9<start+2>, alternating), ids 5000+start+i, extracted on
+    `extracted` (the query's Extraction Date)."""
+    return [["Legacy Patient ID", f"PMX9{start + 1 + i % 2:05d}", "TESTPATIENT", "01/15/1970", "1234", extracted,
+             str(5000 + start + i)] for i in range(n)]
 
 
 def put_patient_list(env, rows) -> None:
@@ -134,8 +136,9 @@ def ready(env):
 
 
 def manifest(env, name: str) -> list[str]:
-    """The row lines of a manifest (after its #key= line)."""
-    return gzip.decompress(env.objects.data[f"{LOAD}_hashes/{name}.csv.gz"]).decode("ascii").splitlines()[1:]
+    """The row lines of a manifest (after its #key= / #volatile= lines)."""
+    lines = gzip.decompress(env.objects.data[f"{LOAD}_hashes/{name}.csv.gz"]).decode("ascii").splitlines()
+    return [line for line in lines if not line.startswith("#")]
 
 
 def reconciliation(env) -> dict:
@@ -155,7 +158,8 @@ def test_full_load_records_hash_for_every_exported_row(env, ctx, ready):
         assert len(lines) == len(body) == load.files[f"{name}.csv"], name
         assert {line.split(",")[1] for line in lines} == {row_hash.row_hash(r) for r in body}, name
     problems = read_csv(env.objects.data[LOAD + "clinical/EHR_S01_problems.csv"])[1:]
-    assert {line.split(",")[1] for line in manifest(env, "EHR_S01_problems")} == {row_hash.row_hash(r) for r in problems}
+    stable = [r[:5] + r[6:] for r in problems]                                    # without the volatile Extraction Date
+    assert {line.split(",")[1] for line in manifest(env, "EHR_S01_problems")} == {row_hash.row_hash(r) for r in stable}
     assert len(manifest(env, "documents")) == 2
     assert f"{LOAD}_hashes/provider_worksheet.csv.gz" not in env.objects.data           # worksheet: no hashes
     assert f"{LOAD}_hashes/EHR_S00_patient_scope.csv.gz" not in env.objects.data
@@ -439,8 +443,8 @@ def test_a_transient_s3_error_is_not_turned_into_a_load_error(env, ctx, ready):
 
 
 def test_quoted_commas_doubled_quotes_and_line_breaks_survive_in_pm_and_ehr_files(env, ctx, ready):
-    tricky = [["Legacy Patient ID", "PMX900101", "TEST, PATIENT", "01/15/1970", 'say "hi"', "6001"],
-              ["Legacy Patient ID", "PMX900102", "TESTPATIENT", "01/15/1970", "line one\r\nline two", "6002"]]
+    tricky = [["Legacy Patient ID", "PMX900101", "TEST, PATIENT", "01/15/1970", 'say "hi"', "11/23/2026", "6001"],
+              ["Legacy Patient ID", "PMX900102", "TESTPATIENT", "01/15/1970", "line one\r\nline two", "11/23/2026", "6002"]]
     env.objects.put(ehr_key("B0001", "EHR_S01_problems"), gz(PROBLEMS, tricky))
     demo = csv_bytes(["Last Name", "Record Number Category 1", "Client Record Number 1"],
                      [["TEST, PATIENT", "Legacy Patient ID", pid] for pid in RUN_PIDS[:2]]

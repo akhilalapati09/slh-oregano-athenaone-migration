@@ -178,7 +178,7 @@ def test_a_key_changed_since_the_baseline_is_never_compared(env, ctx, baseline):
 def test_a_clinical_entry_reported_in_two_overlapping_cycles_is_sent_once(env, ctx, baseline):
     edited = full.problem_rows(2, 100)
     edited[1] = edited[1][:4] + ["9999"] + edited[1][5:]                            # 5101's code changed
-    new = ["Legacy Patient ID", "PMX900101", "TESTPATIENT", "01/15/1970", "4321", "5300"]
+    new = ["Legacy Patient ID", "PMX900101", "TESTPATIENT", "01/15/1970", "4321", "11/23/2026", "5300"]
     export(env, 8)
     load = delta_loads.build_delta_load(ctx, delta_run(env, edited + [new]))          # 5100 again, unchanged
     assert read(env, L2 + "clinical/EHR_S01_problems.csv") == [full.PROBLEMS, edited[1], new]
@@ -192,11 +192,13 @@ def test_the_clinical_full_state_manifest_merges_the_run_into_the_baseline(env, 
     export(env, 8)
     delta_loads.build_delta_load(ctx, delta_run(env, edited))
     (tmp_path / "m.gz").write_bytes(env.objects.data[L2 + "_hashes/EHR_S01_problems.csv.gz"])
-    with row_hash.open_manifest(tmp_path / "m.gz") as (key, lines):
+    with row_hash.open_manifest(tmp_path / "m.gz") as (manifest_key, lines):
         merged = list(lines)
+    key = manifest_key.columns
     key_of = {"5101": row_hash.key_hash(("src_problem_id",), ("5101",))}
     assert key == ("src_problem_id",) and len(merged) == 5                           # 5 baseline keys, 5101 replaced
-    assert (key_of["5101"], row_hash.row_hash(edited[0])) in merged and merged == sorted(merged)
+    stable = edited[0][:5] + edited[0][6:]                                        # without the volatile Extraction Date
+    assert (key_of["5101"], row_hash.row_hash(stable)) in merged and merged == sorted(merged)
 
 
 def test_full_state_pm_manifests_equal_what_a_full_rebuild_produces(env, ctx, baseline, tmp_path):
@@ -291,7 +293,7 @@ def test_a_clinical_file_whose_key_changed_carries_its_baseline_manifest(env, ct
 
 
 def test_a_crlf_ehr_artifact_with_quoted_fields_is_sent_once(env, ctx, baseline):
-    tricky = ["Legacy Patient ID", "PMX900101", "TEST, PATIENT", "01/15/1970", 'say "hi"\r\nnext', "5400"]
+    tricky = ["Legacy Patient ID", "PMX900101", "TEST, PATIENT", "01/15/1970", 'say "hi"\r\nnext', "11/23/2026", "5400"]
     export(env, 8)
     load = delta_loads.build_delta_load(ctx, delta_run(env, [tricky]))
     assert read(env, L2 + "clinical/EHR_S01_problems.csv") == [full.PROBLEMS, tricky]
@@ -318,3 +320,33 @@ def test_obsolete_patient_not_resent_as_new(env, ctx, baseline):
     assert recon(env)["files"]["demographicsmatch.csv"]["removed"] == 1
     assert recon(env)["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1}
     assert recon(env)["clinical"]["EHR_S01_problems"]["excluded_rows"] == 1
+
+
+
+# ---- follow-up F1: volatile columns (the query's Extraction Date) -----------------------------------------------------------
+
+def test_a_clinical_row_extracted_again_on_a_later_day_is_not_sent(env, ctx, baseline):
+    export(env, 8)
+    again = full.problem_rows(2, 100, extracted="11/24/2026")                           # same data, next day's stamp
+    load = delta_loads.build_delta_load(ctx, delta_run(env, again))
+    assert "clinical/EHR_S01_problems.csv" not in load.files and load.status == "empty"
+    assert recon(env)["clinical"]["EHR_S01_problems"]["unchanged"] == 2
+
+
+def test_a_real_change_is_still_sent_with_its_new_extraction_date(env, ctx, baseline):
+    export(env, 8)
+    again = full.problem_rows(2, 100, extracted="11/24/2026")
+    again[1] = again[1][:4] + ["9999"] + again[1][5:]
+    delta_loads.build_delta_load(ctx, delta_run(env, again))
+    assert read(env, L2 + "clinical/EHR_S01_problems.csv") == [full.PROBLEMS, again[1]]
+
+
+def test_manifests_with_different_volatile_lists_are_not_compared(env, ctx, baseline):
+    manifest = L1 + "_hashes/EHR_S01_problems.csv.gz"
+    lines = gzip.decompress(env.objects.data[manifest]).decode("ascii").splitlines()
+    assert lines[1] == '#volatile=["Extraction Date"]'
+    env.objects.put(manifest, gzip.compress(("\n".join(lines[:1] + lines[2:]) + "\n").encode()))   # an older manifest
+    export(env, 8)
+    load = delta_loads.build_delta_load(ctx, delta_run(env, full.problem_rows(2, 100, extracted="11/24/2026")))
+    assert recon(env)["clinical"]["EHR_S01_problems"]["note"] == "key changed since baseline"
+    assert env.objects.data[L2 + "_hashes/EHR_S01_problems.csv.gz"] == env.objects.data[manifest] and not load.balanced

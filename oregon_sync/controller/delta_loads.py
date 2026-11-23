@@ -41,7 +41,7 @@ from oregon_sync.controller import loads
 from oregon_sync.controller.items import Load, Run
 from oregon_sync.controller.planner import batch_order
 from oregon_sync.controller.row_hash import (
-    APPOINTMENT_KEY, ATHENA_FILES, LoadError, digested_rows, hash_csv, open_manifest, write_manifest,
+    APPOINTMENT_KEY, ATHENA_FILES, LoadError, ManifestKey, digested_rows, hash_csv, open_manifest, write_manifest,
 )
 
 if TYPE_CHECKING:
@@ -212,8 +212,8 @@ class _Delta:
         path = self.tmp / f"cur-{spec_name}.csv.gz"
         return path, hash_csv(src, spec_name, ATHENA_FILES[spec_name], path, self.tmp)
 
-    def select(self, src: Path, name: str, key: tuple[str, ...], wanted: set[bytes], out: Path) -> int:
-        header, rows = digested_rows(src, name, key)
+    def select(self, src: Path, name: str, key: ManifestKey, wanted: set[bytes], out: Path) -> int:
+        header, rows = digested_rows(src, name, key.columns, key.volatile)
         written = 0
         with loads.csv_out(out) as fh:
             writer = loads.csv_writer(fh)
@@ -224,13 +224,13 @@ class _Delta:
                     written += 1
         return written
 
-    def carry(self, spec_name: str, file_name: str, key: tuple[str, ...] | None = None) -> None:
+    def carry(self, spec_name: str, file_name: str, key: ManifestKey | None = None) -> None:
         """The baseline's manifest copied unchanged as this load's full state: a file not diffed in this cycle (or with no
         rows in it) contributes no current state, so its changes stay pending for a later cycle - deferred, not lost."""
         new_prefix = loads.load_prefix(self.ctx.client, self.run.load_id)
         self.ctx.objects.copy(f"{self.base_prefix}{loads.HASHES_DIR}/{spec_name}.csv.gz",
                               f"{new_prefix}{loads.HASHES_DIR}/{spec_name}.csv.gz")
-        self.keys[file_name] = key if key is not None else self.baseline.keys.get(file_name, ())
+        self.keys[file_name] = key.columns if key is not None else self.baseline.keys.get(file_name, ())
         self.duplicates[file_name] = self.baseline.duplicate_keys.get(file_name, 0)
 
     def carry_state(self, name: str) -> None:
@@ -253,11 +253,11 @@ class _Delta:
         if counts is None:
             self.refused = True
             self.carry(name, f"{name}.csv", base_key)
-            return {"note": KEY_CHANGED, "rows": stats.rows, "key": list(key)}
+            return {"note": KEY_CHANGED, "rows": stats.rows, "key": list(key.columns)}
         sent = self.select(src, name, key, counts.send, self.tmp / f"out-{name}.csv") if counts.send else 0
         self.deliver(f"{name}.csv", self.tmp / f"out-{name}.csv", sent)
-        self.manifest(name, f"{name}.csv", manifest, key, stats.duplicate_keys)
-        return counts.entry(key, sent)
+        self.manifest(name, f"{name}.csv", manifest, key.columns, stats.duplicate_keys)
+        return counts.entry(key.columns, sent)
 
     # ---- appointments ----
 
@@ -278,7 +278,7 @@ class _Delta:
             with open_manifest(bases[name]) as (key, lines):
                 base_keys[name], base_rows[name] = key, sum(1 for _ in lines)
         current_kind = _kind({n: (stats[n].key, stats[n].rows) for n in APPOINTMENT_FILES})
-        baseline_kind = _kind({n: (base_keys[n], base_rows[n]) for n in APPOINTMENT_FILES})
+        baseline_kind = _kind({n: (base_keys[n].columns, base_rows[n]) for n in APPOINTMENT_FILES})
         repeated = any(stats[n].duplicate_keys or self.baseline.duplicate_keys.get(f"{n}.csv") for n in APPOINTMENT_FILES)
         rows = {f"{n}.csv": stats[n].rows for n in APPOINTMENT_FILES}
         if current_kind != baseline_kind or current_kind == "composite" or repeated:
@@ -299,7 +299,8 @@ class _Delta:
         entry = {"added": result.added, "changed": result.changed, "deleted": result.deleted, "unchanged": result.unchanged}
         for name in APPOINTMENT_FILES:
             out = self.tmp / f"out-{name}.csv"
-            sent = self.select(sources[name], name, APPOINTMENT_KEY, result.send[name], out) if result.send[name] else 0
+            sent = self.select(sources[name], name, ManifestKey(APPOINTMENT_KEY), result.send[name], out) \
+                if result.send[name] else 0
             self.deliver(f"{name}.csv", out, sent)
             entry[f"to_send_{name}"], entry[f"sent_{name}"] = len(result.send[name]), sent
         expected = sum(len(c) for c in result.cancel.values())
@@ -355,11 +356,11 @@ class _Delta:
         if duplicates is None:
             self.refused = True
             self.carry(spec_name, file_name, base_key)
-            return {"note": KEY_CHANGED, "rows_in": rows_in, "key": list(key)}
+            return {"note": KEY_CHANGED, "rows_in": rows_in, "key": list(key.columns)}
         sent = self.select(src, spec_name, key, counts.send, self.tmp / f"out-{spec_name}.csv") if counts.send else 0
         self.deliver(file_name, self.tmp / f"out-{spec_name}.csv", sent)
-        self.manifest(spec_name, file_name, state, key, duplicates)
-        entry = counts.entry(key, sent) | {"rows_in": rows_in}
+        self.manifest(spec_name, file_name, state, key.columns, duplicates)
+        entry = counts.entry(key.columns, sent) | {"rows_in": rows_in}
         del entry["removed"]
         return entry
 

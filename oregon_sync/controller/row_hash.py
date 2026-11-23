@@ -1,7 +1,10 @@
 """Row hashes of the athena files of a load: the canonical row encoding, the key registry and the sorted hash manifest
 (<load>/_hashes/<name>.csv.gz) that a delta load merge-joins against the previous load's manifest. A manifest's first line
-is '#key=<JSON list of the key column names>' (open_manifest reads it back: a delta must refuse to diff two manifests whose
-keys differ), then one 'key_hash,row_hash' line per row, sorted by key_hash.
+is '#key=<JSON list of the key column names>', for a file with volatile columns followed by '#volatile=<JSON list>'
+(open_manifest reads both back as a ManifestKey: a delta must refuse to diff two manifests whose ManifestKeys differ),
+then one 'key_hash,row_hash' line per row, sorted by key_hash. Volatile columns (FileSpec.volatile: values stamped at
+extraction time, e.g. the EHR queries' Extraction Date = SYSDATE) stay in the data file but are left out of the row hash,
+so a row extracted again on a later day is unchanged.
 
     row_hash(["TESTPATIENT", "01/15/1970"])                          # SHA-256 hex of the whole row
     key_hash(("Client Record Number 1",), ("PMX1",))                 # SHA-256 hex of the key columns AND their values
@@ -24,6 +27,7 @@ import gzip
 import hashlib
 import heapq
 import io
+import itertools
 import json
 import tempfile
 from collections.abc import Iterable, Iterator, Sequence
@@ -35,7 +39,7 @@ SORT_CHUNK = 1_000_000
 RECORD = 64                     # key digest (32 bytes) + row digest (32 bytes)
 CSV_ENCODING = "utf-8-sig"      # the ETL export and the agent's files are UTF-8 (a BOM, if any, is not part of the header)
 CSV_FIELD_LIMIT = 64 * 1024 * 1024   # characters per field: far above any value of the files (notes are cut at 4000)
-MANIFEST_KEY_PREFIX = "#key="
+MANIFEST_KEY_PREFIX, MANIFEST_VOLATILE_PREFIX = "#key=", "#volatile="
 APPOINTMENT_KEY = ("Appointment Record Number 1",)
 APPOINTMENT_COMPOSITE = ("Client Record Number", "Appointment Date", "Start Time", "Provider Name", "Department")
 APPOINTMENT_NOTE = ("appointment key: composite or not unique - appointment deltas are NOT safe to derive while the key is "
@@ -58,15 +62,27 @@ class LoadError(RuntimeError):
 @dataclass(frozen=True)
 class FileSpec:
     """source: where the file comes from; key: the columns identifying a row; fallback: the key used instead when any row
-    has an empty preferred key (decided per file from the data); hashed: False for worksheets and lookup outputs."""
+    has an empty preferred key (decided per file from the data); hashed: False for worksheets and lookup outputs;
+    volatile: columns stamped at extraction time, left out of the row hash (missing from the header: a LoadError)."""
     source: str
     key: tuple[str, ...] = ()
     fallback: tuple[str, ...] = ()
     hashed: bool = True
+    volatile: tuple[str, ...] = ()
 
 
-def _ehr(segment: str, *key: str) -> FileSpec:
-    return FileSpec(f"ehr {segment}", tuple(key))
+@dataclass(frozen=True)
+class ManifestKey:
+    """What a manifest's digests depend on: the key columns and the columns left out of the row hash."""
+    columns: tuple[str, ...]
+    volatile: tuple[str, ...] = ()
+
+
+EXTRACTION_DATE = ("Extraction Date",)   # TO_CHAR(SYSDATE, 'MM/DD/YYYY') in the S01-S04 queries: a run stamp
+
+
+def _ehr(segment: str, *key: str, volatile: tuple[str, ...] = ()) -> FileSpec:
+    return FileSpec(f"ehr {segment}", tuple(key), volatile=volatile)
 
 
 ATHENA_FILES: dict[str, FileSpec] = {
@@ -80,10 +96,10 @@ ATHENA_FILES: dict[str, FileSpec] = {
     "provider_worksheet": FileSpec("etl out.provider_worksheet", hashed=False),     # a worksheet, not an import file
     # clinical files: sql/oregon_migration_queries/3_ehr_extract (header = the query's column aliases)
     "EHR_S00_patient_scope": FileSpec("ehr S00", hashed=False),                       # who is in scope, no import
-    "EHR_S01_problems": _ehr("S01", "src_problem_id"),
-    "EHR_S02_medications": _ehr("S02", "src_medication_id"),
-    "EHR_S03_allergies": _ehr("S03", "src_allergy_id"),
-    "EHR_S04_immunizations": _ehr("S04", "src_immunization_id"),
+    "EHR_S01_problems": _ehr("S01", "src_problem_id", volatile=EXTRACTION_DATE),
+    "EHR_S02_medications": _ehr("S02", "src_medication_id", volatile=EXTRACTION_DATE),
+    "EHR_S03_allergies": _ehr("S03", "src_allergy_id", volatile=EXTRACTION_DATE),
+    "EHR_S04_immunizations": _ehr("S04", "src_immunization_id", volatile=EXTRACTION_DATE),
     "EHR_S05_vitals_A": _ehr("S05 query A", "src_obs_id"),
     "EHR_S05_vitals_B": FileSpec("ehr S05 query B (lookup, no patient)", hashed=False),
     "EHR_S06_social_history_A": _ehr("S06 query A", "src_obs_id"),
@@ -174,14 +190,23 @@ def _choose_key(path: Path, name: str, spec: FileSpec) -> tuple[tuple[str, ...],
 
 
 @contextlib.contextmanager
-def open_manifest(path: Path) -> Iterator[tuple[tuple[str, ...], Iterator[tuple[str, str]]]]:
-    """A manifest's key columns (its #key= line) and its (key_hash, row_hash) lines in file (= key) order, streamed."""
+def open_manifest(path: Path) -> Iterator[tuple[ManifestKey, Iterator[tuple[str, str]]]]:
+    """A manifest's ManifestKey (its #key= and optional #volatile= lines) and its (key_hash, row_hash) lines in file (= key)
+    order, streamed."""
     with gzip.open(path, "rt", encoding="ascii", newline="") as fh:
         first = fh.readline().rstrip("\n")
         if not first.startswith(MANIFEST_KEY_PREFIX):
             raise LoadError("MANIFEST_KEY_MISSING", path.name)
-        key = tuple(json.loads(first[len(MANIFEST_KEY_PREFIX):]))
-        yield key, (tuple(line.rstrip("\n").split(",", 1)) for line in fh)
+        columns = tuple(json.loads(first[len(MANIFEST_KEY_PREFIX):]))
+        second = fh.readline().rstrip("\n")
+        volatile: tuple[str, ...] = ()
+        pending: list[str] = []
+        if second.startswith(MANIFEST_VOLATILE_PREFIX):
+            volatile = tuple(json.loads(second[len(MANIFEST_VOLATILE_PREFIX):]))
+        elif second:
+            pending.append(second)
+        lines = itertools.chain(pending, (line.rstrip("\n") for line in fh))
+        yield ManifestKey(columns, volatile), (tuple(line.split(",", 1)) for line in lines)
 
 
 # ---- sorting and writing --------------------------------------------------------------------------------------------------
@@ -213,13 +238,17 @@ def _sorted(records: Iterable[bytes], folder: Path, chunk: int) -> Iterator[byte
     return heapq.merge(*(_read_run(r) for r in runs), buffer)
 
 
-def digested_rows(path: Path, name: str, key: tuple[str, ...]) -> tuple[list[str], Iterator[tuple[list[str], bytes]]]:
-    """The header and, streamed, every data row with its 64-byte record (key digest + row digest) - the same digests as
-    the manifest's, so a row can be selected by its (key_hash, row_hash)."""
+def digested_rows(path: Path, name: str, key: tuple[str, ...], volatile: tuple[str, ...] = ()
+                  ) -> tuple[list[str], Iterator[tuple[list[str], bytes]]]:
+    """The header and, streamed, every data row with its 64-byte record (key digest + row digest without the volatile
+    columns) - the same digests as the manifest's, so a row can be selected by its (key_hash, row_hash)."""
     rows = csv_rows(path, name)
     try:
         header = next(rows)
         idx = _indexes(header, key, name)
+        if any(c not in header for c in volatile):
+            raise LoadError("VOLATILE_COLUMN_MISSING", name)
+        stable = [i for i, c in enumerate(header) if c not in volatile]
     except BaseException:
         rows.close()
         raise
@@ -227,21 +256,23 @@ def digested_rows(path: Path, name: str, key: tuple[str, ...]) -> tuple[list[str
     def records() -> Iterator[tuple[list[str], bytes]]:
         try:
             for row in rows:
-                yield row, _digest([list(key), [row[i] for i in idx]]) + _digest(row)
+                yield row, _digest([list(key), [row[i] for i in idx]]) + _digest([row[i] for i in stable])
         finally:
             rows.close()
 
     return header, records()
 
 
-def write_manifest(path: Path, key: tuple[str, ...], lines: Iterable[tuple[str, str]]) -> tuple[int, int]:
-    """A manifest from (key_hash, row_hash) lines already sorted by key: its #key= line, then one line each (gzip mtime 0).
-    Returns (lines written, lines whose key equals the previous one)."""
+def write_manifest(path: Path, key: ManifestKey, lines: Iterable[tuple[str, str]]) -> tuple[int, int]:
+    """A manifest from (key_hash, row_hash) lines already sorted by key: its #key= (and #volatile=) lines, then one line
+    each (gzip mtime 0). Returns (lines written, lines whose key equals the previous one)."""
     written = duplicates = 0
     previous = None
     with open(path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
             io.TextIOWrapper(gz, encoding="ascii", newline="\n") as out:
-        out.write(f"{MANIFEST_KEY_PREFIX}{json.dumps(list(key), ensure_ascii=True)}\n")
+        out.write(f"{MANIFEST_KEY_PREFIX}{json.dumps(list(key.columns), ensure_ascii=True)}\n")
+        if key.volatile:
+            out.write(f"{MANIFEST_VOLATILE_PREFIX}{json.dumps(list(key.volatile), ensure_ascii=True)}\n")
         for key_hash, row_hash in lines:
             written += 1
             duplicates += key_hash == previous
@@ -256,7 +287,7 @@ def hash_csv(path: Path, name: str, spec: FileSpec, manifest: Path, tmp: Path, c
     fallback) carries APPOINTMENT_NOTE when its key is the composite or not unique. Sort runs live in a private folder
     under tmp, removed on return."""
     key, note = _choose_key(path, name, spec)
-    _header, rows = digested_rows(path, name, key)
+    _header, rows = digested_rows(path, name, key, spec.volatile)
     counted = [0]
 
     def records() -> Iterator[bytes]:
@@ -266,7 +297,7 @@ def hash_csv(path: Path, name: str, spec: FileSpec, manifest: Path, tmp: Path, c
 
     with tempfile.TemporaryDirectory(dir=tmp) as runs:
         lines = ((r[:32].hex(), r[32:].hex()) for r in _sorted(records(), Path(runs), chunk))
-        written, duplicates = write_manifest(manifest, key, lines)
+        written, duplicates = write_manifest(manifest, ManifestKey(key, spec.volatile), lines)
     if spec.fallback and duplicates:
         note = APPOINTMENT_NOTE
     return HashStats(counted[0], written, written - duplicates, duplicates, key, note)

@@ -124,7 +124,7 @@ def test_the_manifest_starts_with_its_key_columns_and_open_manifest_reads_them(t
     first = gzip.decompress((tmp_path / "m.csv.gz").read_bytes()).decode("ascii").splitlines()[0]
     assert first == '#key=["Client Record Number 1"]'
     with rh.open_manifest(tmp_path / "m.csv.gz") as (key, lines):
-        assert key == ("Client Record Number 1",)
+        assert key == rh.ManifestKey(("Client Record Number 1",), ())
         pairs = list(lines)
     assert [f"{k},{r}" for k, r in pairs] == manifest_lines(tmp_path / "m.csv.gz") and len(pairs) == 3
 
@@ -241,3 +241,41 @@ def test_an_empty_appointment_file_keeps_the_preferred_key(tmp_path):
     stats = rh.hash_csv(write_csv(tmp_path / "e.csv", header, []), "appointment_future", rh.ATHENA_FILES["appointment_future"],
                         tmp_path / "e.gz", tmp_path)
     assert stats.key == rh.APPOINTMENT_KEY and stats.note is None and stats.rows == 0
+
+
+
+# ---- follow-up F1: volatile columns ------------------------------------------------------------------------------------------
+
+VOLATILE = rh.FileSpec("synthetic", ("src_problem_id",), volatile=("Extraction Date",))
+CLINICAL = ["Client Record Number 1", "Problem Code", "Extraction Date", "src_problem_id"]
+
+
+def test_a_volatile_column_is_left_out_of_the_row_hash_only(tmp_path):
+    first = write_csv(tmp_path / "a.csv", CLINICAL, [["PMX1", "A", "11/23/2026", "7001"]])
+    second = write_csv(tmp_path / "b.csv", CLINICAL, [["PMX1", "A", "11/24/2026", "7001"]])
+    rh.hash_csv(first, "EHR_S01_problems", VOLATILE, tmp_path / "a.gz", tmp_path)
+    rh.hash_csv(second, "EHR_S01_problems", VOLATILE, tmp_path / "b.gz", tmp_path)
+    assert manifest_lines(tmp_path / "a.gz") == manifest_lines(tmp_path / "b.gz")
+    with rh.open_manifest(tmp_path / "a.gz") as (key, lines):
+        assert key == rh.ManifestKey(("src_problem_id",), ("Extraction Date",)) and len(list(lines)) == 1
+
+
+def test_a_missing_volatile_column_is_refused_with_the_file_name(tmp_path):
+    path = write_csv(tmp_path / "a.csv", ["Client Record Number 1", "src_problem_id"], [["PMX1", "7001"]])
+    with pytest.raises(rh.LoadError) as err:
+        rh.hash_csv(path, "EHR_S01_problems", VOLATILE, tmp_path / "a.gz", tmp_path)
+    assert (err.value.code, err.value.file) == ("VOLATILE_COLUMN_MISSING", "EHR_S01_problems")
+
+
+def test_the_registry_marks_the_extraction_date_of_s01_to_s04_volatile():
+    volatile = {name: spec.volatile for name, spec in rh.ATHENA_FILES.items() if spec.volatile}
+    assert volatile == {name: ("Extraction Date",) for name in
+                        ("EHR_S01_problems", "EHR_S02_medications", "EHR_S03_allergies", "EHR_S04_immunizations")}
+
+
+def test_every_extraction_time_column_of_the_ehr_queries_is_volatile():
+    """Every output column computed from SYSDATE alone (a run stamp) is volatile; SYSDATE inside a CASE decides a status
+    (a real change over time) and is not."""
+    for job in ehr_jobs():
+        stamps = re.findall(r'TO_CHAR\(SYSDATE[^)]*\)\s+AS\s+"([^"]+)"', job["sql"])
+        assert set(stamps) == set(rh.ATHENA_FILES[job["key"]].volatile), job["key"]

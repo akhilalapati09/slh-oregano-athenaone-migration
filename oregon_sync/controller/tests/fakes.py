@@ -26,7 +26,7 @@ WATERMARK = "2026-11-23T11:59:30"
 OLD_MARKS = {"ehr": "2026-11-01T00:00:00", "pm": "R20261101000000"}  # committed by an earlier run
 PATIENTS = ((900001, "PMX900001", 1), (900002, "PMX900002", 1), (900003, "", 0), (900004, "PMX900004", 0))
 EHR_PROBLEMS_HEADER = ("Record Number Category 1", "Client Record Number 1", "Last Name", "DOB", "Problem Code",
-                       "src_problem_id")
+                       "Extraction Date", "src_problem_id")
 
 
 class FakeQueue:
@@ -238,6 +238,10 @@ def patients_csv_gz(rows=PATIENTS, header=("patient_profile_id", "patient_id", "
     return gzip.compress(text.getvalue().encode("utf-8"), mtime=0)
 
 
+def cmd_time(cmd: Command) -> float:
+    return datetime.strptime(cmd.issued_at, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC).timestamp()
+
+
 def snapshot_gz(rows) -> bytes:
     """An agent snapshot file: (pk, patient_profile_id, row_hash) rows, sorted as the agent writes them."""
     return patients_csv_gz(sorted(rows), ("pk", "patient_profile_id", "row_hash"))
@@ -294,7 +298,8 @@ class FakeAgent:
                 data["pm_patient_ids"] = list(self.changed_ehr)
         elif cmd.kind == "extract_ehr":   # one patient-level EHR output (a row per patient) and one lookup output
             batch_id = cmd.params["batch_id"]
-            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", code, src_id)
+            extracted = datetime.fromtimestamp(cmd_time(cmd), UTC).strftime("%m/%d/%Y")   # the query's SYSDATE
+            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", code, extracted, src_id)
                         for pm_id in cmd.params["pm_patient_ids"]
                         for src_id, code in (self.problems.get(pm_id, []) if self.problems is not None
                                              else [(f"{batch_id}-{pm_id}", "")])]

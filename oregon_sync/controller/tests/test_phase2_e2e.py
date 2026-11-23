@@ -86,7 +86,7 @@ def test_migration_then_a_delta_with_exactly_the_changes_then_an_empty_delta(env
     cancel = full.read_csv(env.objects.data[prefix + "appointment_cancel.csv"])[1:]
     assert cancel == [HISTORY[:6] + ["deleted in source"] + HISTORY[7:]]
     problems = full.read_csv(env.objects.data[prefix + "clinical/EHR_S01_problems.csv"])[1:]
-    assert [(r[4], r[5]) for r in problems] == [("C", "7002")]
+    assert [(r[4], r[5], r[6]) for r in problems] == [("C", "11/24/2026", "7002")]   # 7001: new stamp only, not sent
     recon = json.loads(env.objects.data[prefix + "reconciliation.json"])
     assert recon["balanced"] is True and load.balanced is True
     env.operator().approve_load("L002", "Ops Reviewer")
