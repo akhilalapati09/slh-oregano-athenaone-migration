@@ -13,7 +13,7 @@ client machine; each row says who runs what, where, and what to paste back (coun
 | PM server name, port, database name, read-only login name, as seen from ONA0067 | PENDING | User reads them from the PM connection on ONA0067 and tells us. Never the password. Port default 1433. Run `preflight.py --pm` (section 4) to prove they work. |
 | Extraction window | DEFAULT, PENDING CONFIRMATION | `19:00-06:00` local (plan default `EXTRACT_WINDOW`). User confirms or gives the window the client allows. |
 
-## 2. PM change-detection columns (Step 2) - script ready, run PENDING
+## 2. PM change-detection columns (Step 2) - DONE 2026-11-23 (database name to confirm)
 
 Script: `sql/tools/pm_change_columns.sql` (T-SQL, SELECT only, counts and metadata only).
 It creates nothing in the source: no table, temp table or table variable, and no write statement of any kind.
@@ -28,7 +28,38 @@ Employer, PatientContacts, PatientRelationship, PatientInsurance, Appointments, 
 Decision rule to apply to the result: a column is a trustworthy change column only if it is a date/time or rowversion type and
 has 0 NULLs (or an explained NULL count). Tables without one, or with unreliable ones, use the row-fingerprint diff (plan D4).
 
-Trustworthy change column per table: PENDING (no table decided yet).
+### Result (user run 2026-11-23, counts and metadata only)
+
+Database reported by the script: `Neurology` (expected `athenapm_oregano`) - OPEN: user to confirm which server/database this was
+(restored copy under another name, or the live PM).
+
+All 11 tables exist. Every one has `Created` and `LastModified` (`datetime`, `datetime2` on PatientRace), NOT NULL, 0 NULLs:
+
+| Table | Rows | `LastModified` NULLs |
+|---|---|---|
+| PatientProfile | 98,160 | 0 |
+| PatientRace | 2,852 | 0 |
+| Guarantor | 97,462 | 0 |
+| Employer | 2,104 | 0 |
+| PatientContacts | 6,908 | 0 |
+| PatientRelationship | 356,327 | 0 |
+| PatientInsurance | 159,390 | 0 |
+| Appointments | 486,689 | 0 |
+| PatientVisit | 396,032 | 0 |
+| PatientVisitDiags | 985,250 | 0 |
+| PatientVisitProcs | 631,513 | 0 |
+
+No `rowversion`/`timestamp` column on any table. `PatientVisitProcs.AUCDataLastUpdatedDatetime` is 92% NULL - rejected.
+
+Trustworthy change column per table: `LastModified` on all 11 tables (complete, typed, never NULL). Limits: it cannot show
+deleted rows, and 0 NULLs does not prove every write path (bulk jobs, interfaces, direct SQL) maintains it.
+
+Decision for M2/M6 (plan D4 stands): the row-fingerprint snapshot diff stays the source of truth for PM changes because it is
+the only mechanism that catches deletes (Review Focus 3) and unmaintained timestamps. `LastModified` is used as the optimisation
+D4 allows: (1) a cross-check - a row whose fingerprint changed while `LastModified` did not is counted and reported, which tells
+us after a few cycles whether the column can be trusted; (2) later, if that count stays 0, hash only rows with
+`LastModified >= watermark - overlap` and take the rest from the previous snapshot, with a full-hash cycle weekly.
+Sizing: ~3.2 million rows across the 11 tables per full snapshot (PatientVisitDiags 985k is the largest).
 
 ## 3. EHR appointment link (Step 3) - script ready, run PENDING
 
