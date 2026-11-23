@@ -59,9 +59,10 @@ documents themselves to athena is a separate manual step. Nothing reaches athena
 ## Delta cycle (Phase 2)
 After the migration load is approved, the controller's service loop starts a delta run by itself every
 `SYNC_INTERVAL_HOURS` (task environment, default 24) when no run is in progress, or as soon as possible after
-`controller sync-now`. A run `awaiting_approval` or `agent_unavailable` blocks the next cycle until it is approved,
-rejected, resumed or failed. The delta re-extracts only the touched patients (changed in PM, changed in the EHR, or new)
-and stages them; then, per cycle:
+`controller sync-now`. The FIRST delta starts at the next tick after the migration load is approved: import L001 into
+athena before you approve L002. A run `awaiting_approval` or `agent_unavailable` blocks the next cycle until it is
+approved, rejected, resumed or failed. The delta re-extracts only the touched patients (changed in PM, changed in the
+EHR, or new) and stages them; then, per cycle:
 
 ```
 controller status                     # phase=delta status=building waiting_for=etl-done; "touched patients=N ..."
@@ -69,20 +70,35 @@ python etl\run_etl.py oregano --src-db oregano_stage              # the ETL on t
 controller etl-done --etl-run N
 controller status                     # status=awaiting_approval load_id=L00x, or outcome=empty
 # review s3://slh-migration-files-…/oregano/athena-loads/L00x/reconciliation.json (counts per file: added, changed,
-# removed, sent; appointment cancellations; notes)
+# removed, sent; appointment cancellations; excluded; notes)
 controller approve-load L00x --by "<name>"                         # or: controller reject-load L00x --by ... --reason ...
 ```
 - `outcome=empty`: nothing changed since the last approved load: nothing to approve; the cycle's marks move on by
   themselves. A delta that touched no patient ends `empty` straight after its bootstrap, without loading or the ETL.
 - A delta load holds only new or changed rows. Deleted appointments arrive in `appointment_cancel.csv`
   (`Appointment Cancel Reason` = `deleted in source`); patients or encounters gone from the export are counted
-  `removed` and not sent; `clientrecordnumber.csv` holds new patients only (import as insert). Deleted clinical entries
-  are not detected (additions and changes only).
-- `appointments: not diffed - unsafe key`: the appointment files are keyed by the composite fallback (the ETL leaves
-  `Appointment Record Number 1` empty) or a key repeats - no appointment file is produced and the load is not balanced.
-  `key changed since baseline`: a file's key columns differ from the previous load - that file is not compared.
-- `--allow-unbalanced` approves such a load anyway, after review: the appointments (or the refused file) are then NOT
-  delivered by this cycle. `reject-load` leaves every mark where it was: the next cycle finds the same changes again.
+  `removed` and not sent; deleted clinical entries are not detected (additions and changes only). Clinical rows and
+  documents of a patient the ETL excludes (not in demographicsmatch) are never sent, only counted (`excluded`).
+- `clientrecordnumber.csv` holds new KEYS (number + category), imported as insert: a returning patient or a newly
+  linked EHR MRN yields an insert row for an existing patient.
+- Appointment deltas work ONLY if `Appointment Record Number 1` carries the PM appointment id from the migration load
+  (L001) onwards. While it is empty (today's ETL), every delta says `appointments: not diffed - unsafe key (baseline
+  carried forward; ...)` and `status` / `approve-load` print a warning: the appointment files of the last diffed state
+  are carried into each load unchanged and no appointment row is sent - the changes are deferred, not lost, but they
+  are only delivered once both the baseline and the export carry the id. Populating the column after L001 makes the
+  next delta refuse the appointments as `key changed since baseline` (still carried, load not balanced): that needs a
+  decision on re-sending the appointments; it is not automated.
+- `key changed since baseline`: a file's key columns differ from the baseline load's - the file is not compared, its
+  baseline is carried forward unchanged (its changes stay pending) and the load is not balanced. `--allow-unbalanced`
+  approves such a load after review (a load with no file to send is then approved without copies: only the marks move).
+  `reject-load` leaves every mark where it was: the next cycle finds the same changes again.
+- `failed_in=planning`: the previous PM snapshot, a patient list or the changed-ids file could not be used
+  (`PM_BASELINE_MISSING`, `PATIENT_LIST_MISSING`, `CHANGED_IDS_MISSING` or a snapshot code in the controller log).
+  Re-baseline with `controller sync-now --full-snapshot`: that delta ignores the previous snapshot and re-extracts EVERY
+  listed patient (long; the load still sends only real changes). `status` shows `full_snapshot=true` for it.
+- An L001 approved before the `last_load` mark existed (controller before M6) must be approved once more
+  (`controller approve-load L001 --by "<name>"`; nothing is copied again) so the mark is written.
+- Scheduled deltas have no attachments step: documents added after go-live are not delivered by deltas.
 
 ## EHR MRN (Clientrecordnumber file)
 athena's CRN import holds ONE category/number pair per row, so each patient gets **two rows**: custom field **Legacy Patient ID**
