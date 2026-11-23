@@ -61,7 +61,7 @@ us after a few cycles whether the column can be trusted; (2) later, if that coun
 `LastModified >= watermark - overlap` and take the rest from the previous snapshot, with a full-hash cycle weekly.
 Sizing: ~3.2 million rows across the 11 tables per full snapshot (PatientVisitDiags 985k is the largest).
 
-## 3. EHR appointment link (Step 3) - script ready, run PENDING
+## 3. EHR appointment link (Step 3) - DONE 2026-11-23, rule chosen
 
 Script: `sql/tools/ehr_appt_link_probe.sql` (Oracle 11g, counts and format masks only). SELECT statements only; it creates nothing in the source.
 
@@ -79,9 +79,42 @@ Known now, from the data dictionary (`etl/meta/emr_dictionary/columns.csv`):
 | Run `ehr_appt_link_probe.sql` (F5) | User, SQL Developer on ONA0067, connection `cpoemr` | Result grids A1, A2, B1, B2 (all counts, shares and masks - no patient rows) |
 | Choose and record the link rule for M5 | Us, after the results | Rule below, to be filled in |
 
-Link rule M5 will use: PENDING. Candidate order once results are in: (1) `EXTAPPTID` equals the PM appointment key, if A1/A2 show
-it is filled and the same shape; (2) otherwise same patient + same day with exactly one live appointment (B1 `live_exactly_1_pct`,
-by document type in B2), with `APPT.DOCID` as the direct EHR-side tie; (3) otherwise the entry stays patient-level (plan rule).
+### Result (user run on ONA0067 2026-11-23, counts and masks only)
+
+A1 - `ML.APPT` fill rates:
+
+| Scope | APPT rows | with EXTAPPTID | distinct EXTAPPTID | with DOCID | with VISITID |
+|---|---|---|---|---|---|
+| all | 6,728,868 | 6,725,954 | 2,456,379 | 154,975 | 6,723,333 |
+| last 12 months | 458,049 | 458,049 | 454,087 | 10,162 | 458,040 |
+
+A2 - `EXTAPPTID` and `VISITID` have the same shapes and counts: plain numbers of 5-7 digits (6.7 M rows), a few thousand with
+a letter prefix (`AAA-AA99999` etc.).
+
+B1 - 1,592,780 signed top-level notes in the last 12 months: same patient + same day meets exactly one live appointment for
+504,337 (31.7%), two or more for 133,188 (8.4%), none for 955,255 (60%). Reachable through `APPT.DOCID`: 10,169 (0.6%).
+
+B2 - by document type: **Office Visit 170,706 -> exactly one live appointment 82.9%, two or more 16.0%, none 1.1%**. Other
+types meet an appointment far less often (Lab Report 29%, Clinical Lists Update 22%, Phone Note 8%, ezAccess 3%). Almost all
+`DOCID` links (10,095) are "Internal Other" documents, not visits.
+
+Reading:
+- `APPT.DOCID` is not a usable key (0.6% of notes, wrong document type). Dropped.
+- `EXTAPPTID` is filled on every row and looks like a PM appointment number, but it lives on the appointment, not on the note,
+  so it cannot tie a note to an appointment. It is not unique across the EHR (2.46 M distinct in 6.73 M rows) - the EHR holds
+  far more appointments than the PM database probed in section 2 (486,689), i.e. the EHR is shared by several PM
+  databases/practices. Not needed for the link; not verified against PM `AppointmentsId`.
+- There is no exact note-to-appointment key. Plan rule (1) does not exist; rule (2) is the rule.
+
+**Link rule M5 will use (Task 5.2):** computed in `oregano_stage` against PM `Appointments`: same PM patient + same calendar
+day with exactly one non-cancelled appointment -> linked (`same_day`). Two or more that day -> use location when both sides
+have it and it leaves exactly one candidate (`same_day_location`); otherwise the entry stays patient-level and is counted as
+`ambiguous`. No appointment that day -> patient-level. Nothing is dropped. Expected for office visits: about 83% linked
+outright, up to 16% depending on the location tie-break, about 1% patient-level.
+
+OPEN (scope): the EHR is multi-practice. Confirm that the PM database probed (`Neurology`) is the only PM database in scope and
+that the in-scope EHR patients are exactly those linked to it through `EXTID` (space 1488220451000640), as the signed-off
+queries assume.
 
 ## 4. Preflight `--pm` (Step 4) - built and unit-tested, live run PENDING
 
@@ -126,5 +159,5 @@ Read from the python-tds 1.17.1 source (wheel unpacked, not installed): `pytds/_
 
 - M2 depends on 1(a): satisfied.
 - M2 also needs the PM connection details (section 1), the encryption decision (section 4) and a green `--pm` run.
-- M5 depends on Step 3 results (section 3).
+- M5 depends on Step 3 results (section 3): satisfied, rule recorded.
 - Step 5: stop here and show this note to the user.
