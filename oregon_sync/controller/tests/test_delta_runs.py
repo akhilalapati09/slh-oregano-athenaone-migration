@@ -9,7 +9,7 @@ import pytest
 
 from oregon_sync.common import keys
 from oregon_sync.controller import deltas, planner
-from oregon_sync.controller.items import Run
+from oregon_sync.controller.items import Load, Run
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.tests.fakes import (
     CLIENT, PATIENTS, START, WATERMARK, patients_csv_gz, row_digest, run_of, snapshot_gz,
@@ -54,6 +54,20 @@ def test_a_delta_is_refused_while_a_run_is_in_progress(env, status):
     with pytest.raises(ControllerError) as err:
         env.controller().start_run(None, phase="delta")
     assert err.value.code == "RUN_ACTIVE"
+
+
+def test_a_delta_is_refused_while_the_last_approval_has_not_moved_last_load(env):
+    migration_delivered(env)                                 # approve-load of L002 killed after the load write
+    env.state.runs[OLD_RUN] = dataclasses.replace(env.state.runs[OLD_RUN], status="awaiting_approval", load_id="L002")
+    env.state.loads["L002"] = Load("L002", "approved", {"demographicsmatch.csv": 1}, "Ops Reviewer", "2026-11-23T12:00:00Z",
+                                   1, OLD_RUN)
+    with pytest.raises(ControllerError) as err:
+        env.controller().start_run(None, phase="delta")
+    assert err.value.code == "APPROVAL_IN_PROGRESS"
+    env.state.runs[OLD_RUN] = dataclasses.replace(env.state.runs[OLD_RUN], status="delivered")   # marks missing too
+    with pytest.raises(ControllerError) as err:
+        env.controller().start_run(None, phase="delta")
+    assert err.value.code == "APPROVAL_IN_PROGRESS"
 
 
 @pytest.mark.parametrize("status", ["delivered", "empty", "failed"])

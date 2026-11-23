@@ -140,9 +140,12 @@ class Controller:
         if phase == "delta":
             if self._state.get_mark("migration_done") is None:
                 raise ControllerError("NO_MIGRATION")
-        elif self._state.get_mark("migration_done") is not None or (
-                active is not None and active.phase == "migration" and active.status == "delivered"):
-            raise ControllerError("MIGRATION_DONE")   # delivered: approve-load's marks may still be missing after a crash
+            if active is not None and active.load_id is not None and active.load_id != self._state.get_mark("last_load"):
+                load = self._state.get_load(active.load_id)
+                if load is not None and load.status == "approved":   # approve-load stopped before last_load moved
+                    raise ControllerError("APPROVAL_IN_PROGRESS")
+        elif self._state.get_mark("migration_done") is not None:
+            raise ControllerError("MIGRATION_DONE")
         elif active is not None and active.phase == "migration" and active.status == "awaiting_approval":
             raise ControllerError("MIGRATION_AWAITING_APPROVAL")
         if active is not None and active.status in IN_PROGRESS:

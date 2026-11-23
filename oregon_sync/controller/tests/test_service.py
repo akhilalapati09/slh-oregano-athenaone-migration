@@ -82,15 +82,6 @@ def test_start_run_refused_while_a_migration_run_is_in_progress_or_awaits_approv
     assert len(env.state.runs) == 1 and len(env.queue.sent) == 4
 
 
-def test_a_delivered_migration_run_refuses_a_new_migration_before_its_marks_are_written(env):
-    first = env.controller().start_run(None)        # approve-load was killed after the run write, before the marks
-    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status="delivered", load_id="L001")
-    env.clock.t += 60
-    with pytest.raises(ControllerError) as err:
-        env.controller().start_run(None)
-    assert err.value.code == "MIGRATION_DONE"
-
-
 @pytest.mark.parametrize("failed_in", ["loading", "approval", "operator"])
 def test_a_new_migration_is_allowed_after_a_migration_run_failed_without_an_approved_load(env, failed_in):
     first = env.controller().start_run(None)

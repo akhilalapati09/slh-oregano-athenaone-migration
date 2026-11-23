@@ -124,15 +124,15 @@ class Operator:
 
     def approve_load(self, load_id: str, by: str, allow_unbalanced: bool = False) -> int:
         """Delivers a load in four steps: (1) server-side copies of exactly the athena files recorded on the load (load.files;
-        never _hashes/, _state/, the reconciliation or a stale key) into its approved/ folder; (2) the load approved; (3) its
-        run delivered; (4) the run's marks (pending pm / ehr, last_load = this load, migration_done for a migration run -
-        marks.commit_run_marks). The states a crash can leave and what each allows:
+        never _hashes/, _state/, the reconciliation or a stale key) into its approved/ folder; (2) the load approved; (3) the
+        run's marks (pending pm / ehr, last_load = this load, migration_done for a migration run - marks.commit_run_marks);
+        (4) its run delivered - last, so a finished run always has its marks (the scheduler starts the next delta only when
+        the run is finished, and that delta diffs against last_load). The states a crash can leave and what each allows:
             load awaiting, run awaiting (copies partly done)  -> approve-load repeats; reject-load / fail-run still allowed
-            load approved, run awaiting                       -> approve-load finishes; reject-load and fail-run:
+            load approved, marks partly or all written,       -> approve-load finishes; reject-load and fail-run:
+            run awaiting                                         APPROVAL_IN_PROGRESS; start-run --phase delta:
                                                                  APPROVAL_IN_PROGRESS
-            load approved, run delivered, marks missing       -> approve-load finishes; reject-load: APPROVAL_IN_PROGRESS,
-                                                                 fail-run: RUN_FINISHED
-            everything done                                   -> approve-load changes nothing
+            run delivered                                     -> done: approve-load changes nothing
         Refused before step 1: LOAD_UNBALANCED unless allow_unbalanced, RUN_FAILED / RUN_NOT_AWAITING_APPROVAL when its run
         is not awaiting approval, EMPTY_LOAD, LOAD_FILE_MISSING (a recorded file absent: nothing is copied). Returns the
         file count."""
@@ -160,11 +160,9 @@ class Operator:
                                  load.version)
             log.info("load_approved load=%s files=%d balanced=%s", load_id, len(load.files), load.balanced)  # no name
         if run is not None and run.status == "awaiting_approval" and run.load_id == load_id:
-            run = bump(replace(run, status="delivered"))
-            self._state.put_run(run, run.version - 1)
-            log.info("run_delivered run=%s load=%s", run.run_id, load_id)
-        if run is not None and run.status == "delivered":
             marks.commit_run_marks(self._state, run, load_id)
+            self._state.put_run(bump(replace(run, status="delivered")), run.version)
+            log.info("run_delivered run=%s load=%s", run.run_id, load_id)
         return len(load.files)
 
     def reject_load(self, load_id: str, by: str, reason: str) -> Load:

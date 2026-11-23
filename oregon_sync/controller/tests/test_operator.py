@@ -322,25 +322,38 @@ def test_approving_a_load_delivers_its_run_and_commits_its_marks(env):
     assert env.state.marks == {"pm": run.run_id, "last_load": "L001", "migration_done": run.run_id}
 
 
-@pytest.mark.parametrize("crash_on", ["put_load", "put_run", "set_mark"])
-def test_approve_load_is_retry_safe_after_a_crash_between_any_two_steps(env, crash_on):
+@pytest.mark.parametrize("crash_on,load_status,marks_written", [
+    ("put_load", "awaiting_approval", []),                       # after the copies, before the load write
+    ("set_mark:1", "approved", []),                              # after the load write, before the first mark
+    ("set_mark:3", "approved", ["pm", "last_load"]),             # between two marks
+    ("put_run", "approved", ["pm", "last_load", "migration_done"]),   # after every mark, before the run write
+])
+def test_approve_load_is_retry_safe_after_a_crash_between_any_two_steps(env, crash_on, load_status, marks_written):
     run = migration_awaiting(env)
-    if crash_on == "set_mark":
-        real = env.state.set_mark
+    if crash_on.startswith("set_mark"):
+        real, calls, dying_at = env.state.set_mark, [0], int(crash_on.split(":")[1])
 
         def dying(name, value, expected):
-            env.state.set_mark = real
-            raise RuntimeError("killed")
+            calls[0] += 1
+            if calls[0] == dying_at:
+                env.state.set_mark = real
+                raise RuntimeError("killed")
+            real(name, value, expected)
 
         env.state.set_mark = dying
     else:
         env.state.crash_on.add(crash_on)
     with pytest.raises(RuntimeError):
         env.operator().approve_load("L001", "Ops Reviewer")
-    expected_load = "awaiting_approval" if crash_on == "put_load" else "approved"
-    expected_run = "delivered" if crash_on == "set_mark" else "awaiting_approval"
-    assert env.state.loads["L001"].status == expected_load and env.state.runs[run.run_id].status == expected_run
-    assert env.state.marks == {}                                   # marks come last
+    assert env.state.loads["L001"].status == load_status
+    assert env.state.runs[run.run_id].status == "awaiting_approval"    # the run is delivered last
+    assert sorted(env.state.marks) == sorted(marks_written)
+    if load_status == "approved":                                    # the approval began: only its retry may finish it
+        for refuse in (lambda: env.operator().reject_load("L001", "Ops Reviewer", "X"),
+                       lambda: env.operator().fail_run(run.run_id, "MANUAL")):
+            with pytest.raises(ControllerError) as err:
+                refuse()
+            assert err.value.code == "APPROVAL_IN_PROGRESS"
     assert env.operator().approve_load("L001", "Ops Reviewer") == 1   # the retry finishes the remaining steps
     assert env.state.loads["L001"].status == "approved" and env.state.runs[run.run_id].status == "delivered"
     assert env.state.marks == {"pm": run.run_id, "last_load": "L001", "migration_done": run.run_id}
@@ -480,7 +493,7 @@ def approval_state(env, load_status: str, run_status: str) -> Run:
     return env.state.runs[run.run_id]
 
 
-@pytest.mark.parametrize("load_status,run_status", [("approved", "awaiting_approval"), ("approved", "delivered")])
+@pytest.mark.parametrize("load_status,run_status", [("approved", "awaiting_approval")])   # delivered: marks are written
 def test_reject_load_and_fail_run_refuse_once_the_approval_began(env, load_status, run_status):
     run = approval_state(env, load_status, run_status)
     with pytest.raises(ControllerError) as err:
