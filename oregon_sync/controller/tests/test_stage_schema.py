@@ -338,3 +338,258 @@ def test_module_parses_as_python_3_10_and_imports_stdlib_only():
 def test_errors_carry_code_and_table_only():
     err = StageSchemaError("STAGE_SCHEMA_DRIFT", "PatientProfile")
     assert (err.code, err.table, str(err)) == ("STAGE_SCHEMA_DRIFT", "PatientProfile", "STAGE_SCHEMA_DRIFT table=PatientProfile")
+
+
+# ---------- load_sql ----------
+
+TABLE_COLUMNS = {  # synthetic source schema: (name, type, length, precision, scale)
+    "PatientProfile": [("PatientProfileId", "int"), ("PatientId", "varchar", 20), ("Last", "varchar", 60),
+                       ("Birthdate", "datetime")],
+    "PatientRace": [("PatientRaceId", "int"), ("PatientProfileId", "int")],
+    "Guarantor": [("GuarantorId", "int"), ("Last", "varchar", 60)],
+    "Employer": [("EmployerId", "int"), ("Name", "varchar", 60)],
+    "PatientContacts": [("PatientContactsId", "int"), ("Last", "varchar", 60)],
+    "PatientRelationship": [("PatientRelationshipId", "numeric", None, 19, 0), ("PatientProfileId", "int"),
+                            ("Type", "smallint"), ("RelatedPartyId", "int")],
+    "PatientInsurance": [("PatientInsuranceId", "int"), ("PatientProfileId", "int"), ("Inactive", "bit")],
+    "Appointments": [("AppointmentsId", "int"), ("ApptKind", "int"), ("OwnerId", "int"), ("Notes", "text")],
+    "PatientVisit": [("PatientVisitId", "int"), ("PatientProfileId", "int")],
+    "PatientVisitDiags": [("PatientVisitDiagsId", "int"), ("PatientVisitId", "int")],
+    "PatientVisitProcs": [("PatientVisitProcsId", "int"), ("PatientVisitId", "int"), ("TotalFee", "money"),
+                          ("Stamp", "varbinary", 16)],
+    **{t: [(pm.REFERENCE_KEY[t], "int"), ("Description", "varchar", 255)] for t in pm.PM_REFERENCE},
+}
+EHR_HEADERS = {
+    "EHR_S01_problems": ["Record Number Category 1", "Client Record Number 1", "Problem Name", "src_ehr_mrn"],
+    "EHR_S05_vitals_B": ["HDID", "NAME", "DESCRIPTION"],
+}
+FOLDER = "/data/sync/r1/b0001"
+
+
+def columns_rows() -> list[list[str]]:
+    """The _columns CSV (header first) of the synthetic source schema."""
+    rows = [HEADER]
+    for table, cols in TABLE_COLUMNS.items():
+        for i, (name, dtype, *rest) in enumerate(cols, start=1):
+            length, precision, scale = (list(rest) + [None, None, None])[:3]
+            rows.append([table, name, str(i), dtype, *("" if v is None else str(v) for v in (length, precision, scale)), "",
+                         "YES"])
+    return rows
+
+
+def source_schema() -> dict[str, list[Column]]:
+    return ss.parse_columns(columns_rows())
+
+
+def pm_headers(include_reference: bool = True) -> dict[str, list[str]]:
+    headers = {t: [c[0] for c in TABLE_COLUMNS[t]] for t in pm.PM_TABLES}
+    if include_reference:
+        headers.update({f"ref_{t}": [c[0] for c in TABLE_COLUMNS[t]] for t in pm.PM_REFERENCE})
+        headers["ref__columns"] = HEADER
+    return headers
+
+
+def batch(**overrides) -> ss.BatchFiles:
+    values = {"run_id": "r1", "batch_id": "b0001", "patient_ids": (1002, 1001), "folder": FOLDER, "pm": pm_headers(),
+              "ehr": EHR_HEADERS, "include_reference": True, **overrides}
+    return ss.BatchFiles(**values)
+
+
+def load(**overrides) -> str:
+    return ss.load_sql(batch(**overrides), source_schema(), {})
+
+
+def reported(rendered: str) -> list[str]:
+    """What INFORMATION_SCHEMA reports (DATA_TYPE, length, precision, scale, datetime precision) for a staging type."""
+    base, _, arg = rendered.rstrip(")").partition("(")
+    if base in ("varchar", "nvarchar", "varbinary", "char", "nchar", "binary"):
+        return [base, "-1" if arg == "max" else arg, "", "", ""]
+    if base in ("decimal", "numeric"):
+        precision, scale = arg.split(",")
+        return [base, "", precision, scale, ""]
+    return [base, "", "", "", arg if base in ("datetime2", "time", "datetimeoffset") else ""]
+
+
+def test_load_sql_is_one_transaction_with_xact_abort():
+    sql = load()
+    assert sql.count("BEGIN TRANSACTION;") == 1 and sql.count("COMMIT TRANSACTION;") == 1 and "ROLLBACK" not in sql
+    assert sql.index("SET XACT_ABORT ON;") < sql.index("BEGIN TRANSACTION;")
+    begin, commit = sql.index("BEGIN TRANSACTION;"), sql.index("COMMIT TRANSACTION;")
+    for statement in ("DELETE ", "INSERT ", "BULK INSERT ", "CREATE TABLE dbo.", "DROP TABLE"):
+        positions = [m.start() for m in re.finditer(re.escape(statement), sql)]
+        assert positions and all(begin < p < commit for p in positions), statement
+    assert commit < sql.index("SELECT CONCAT(N'@@TABLE=', table_name") < sql.index("SELECT N'@@DONE';")
+    assert sql.startswith("-- load of run r1 batch b0001: 2 patients, 16 PM and 2 EHR files\n:on error exit\n")
+
+
+def test_every_batch_after_the_first_checks_the_transaction_is_still_open():
+    sql = load()
+    assert sql.endswith("\nGO\n")
+    batches = sql[:-len("\nGO\n")].split("\nGO\n")
+    inside = batches[1:-1]  # after BEGIN ... up to the COMMIT batch; the last one only prints the markers
+    assert "BEGIN TRANSACTION;" in batches[0] and "COMMIT TRANSACTION;" in inside[-1]
+    assert all(b.startswith(ss._GUARD) for b in inside)
+    assert "@@DONE" in batches[-1] and ss._GUARD not in batches[-1]
+
+
+def test_owner_deletes_go_children_first_and_precede_every_insert():
+    sql = load()
+    first_insert = sql.index("INSERT dbo.")
+    order = []
+    for m in re.finditer(r"DELETE t FROM dbo\.\[(\w+)\] t\n WHERE (.*?);", sql, re.S):
+        if "#batch_ids" in m.group(2):
+            order.append(m.group(1))
+            assert m.start() < first_insert
+    assert order == [s.table for s in ss.TABLES if s.kind == ss.PATIENT]
+
+
+def test_ownership_paths_in_staging():
+    sql = load()
+    assert ("DELETE t FROM dbo.[Appointments] t\n WHERE t.[ApptKind] = 1 AND t.[OwnerId] IN "
+            "(SELECT patient_profile_id FROM #batch_ids);") in sql
+    assert ("DELETE t FROM dbo.[PatientVisitDiags] t\n WHERE t.[PatientVisitId] IN (SELECT v.[PatientVisitId] FROM "
+            "dbo.[PatientVisit] v\n     WHERE v.[PatientProfileId] IN (SELECT patient_profile_id FROM #batch_ids));") in sql
+    assert ("DELETE t FROM dbo.[PatientProfile] t\n WHERE t.[PatientProfileId] IN "
+            "(SELECT patient_profile_id FROM #batch_ids);") in sql
+
+
+def test_every_table_deletes_its_shipped_keys_right_before_inserting():
+    sql = load()
+    for spec in ss.TABLES:
+        key_delete = sql.index(f"DELETE t FROM dbo.[{spec.table}] t WHERE t.[{spec.key}] IN (SELECT TRY_CONVERT(")
+        insert = sql.index(f"INSERT dbo.[{spec.table}] (")
+        assert key_delete < insert and "\nGO\n" not in sql[key_delete:insert], spec.table
+
+
+def test_shared_and_reference_tables_are_never_deleted_by_patient():
+    sql = load()
+    for spec in (s for s in ss.TABLES if s.kind != ss.PATIENT):
+        deletes = re.findall(rf"DELETE t FROM dbo\.\[{spec.table}\] t(.*?);", sql, re.S)
+        assert len(deletes) == 1 and "#batch_ids" not in deletes[0], spec.table
+
+
+def test_rows_are_inserted_with_the_conversion_of_each_column_and_counted():
+    sql = load()
+    assert ("INSERT dbo.[PatientVisitProcs] ([PatientVisitProcsId], [PatientVisitId], [TotalFee], [Stamp])\n"
+            "SELECT TRY_CONVERT(int, CASE WHEN DATALENGTH(l.[PatientVisitProcsId]) > 0 THEN l.[PatientVisitProcsId] END),\n"
+            ) in sql
+    assert "TRY_CONVERT(varbinary(16), CAST(CASE WHEN DATALENGTH(l.[Stamp]) > 0 THEN l.[Stamp] END AS varchar(max)), 2)" in sql
+    assert "IF @loaded <> @landed THROW 50002, N'@@ERROR=LOAD_ROW_MISMATCH TABLE=PatientVisitProcs', 1;" in sql
+    assert "VALUES (2, N'PatientVisitProcs', @landed, @loaded, @nulled);" in sql  # seq = TABLES order
+    assert "SET @loaded = @@ROWCOUNT;" in sql
+
+
+def test_staging_tables_created_if_missing_landing_tables_recreated_and_bulk_loaded():
+    sql = load()
+    for spec in ss.TABLES:
+        assert f"IF OBJECT_ID(N'dbo.[{spec.table}]', N'U') IS NULL" in sql, spec.table
+        assert f"CREATE UNIQUE CLUSTERED INDEX [ux_key] ON dbo.[{spec.table}] ([{spec.key}]);" in sql
+        assert f"DROP TABLE IF EXISTS land.[{spec.table}];" in sql
+    assert f"BULK INSERT land.[PatientVisit] FROM '{FOLDER}/pm/PatientVisit.csv' WITH ({ss.BULK_OPTIONS});" in sql
+    assert f"BULK INSERT land.[MedLists] FROM '{FOLDER}/pm/ref_MedLists.csv' WITH ({ss.BULK_OPTIONS});" in sql
+    assert f"BULK INSERT land.[ehr_s01_problems] FROM '{FOLDER}/ehr/EHR_S01_problems.csv' WITH (" in sql
+    assert ss.BULK_OPTIONS == ("FORMAT = 'CSV', FIRSTROW = 2, FIELDQUOTE = '\"', FIELDTERMINATOR = ',', CODEPAGE = '65001', "
+                               "ROWTERMINATOR = '0x0a', KEEPNULLS, TABLOCK, MAXERRORS = 0")
+
+
+def test_ehr_rows_replaced_by_pm_patient_id_or_by_batch_stamp():
+    sql = load()
+    assert ("DELETE t FROM ehr.[ehr_s01_problems] t\n WHERE t.[Client_Record_Number_1] IN (SELECT pm_patient_id FROM #pm_ids)\n"
+            "    OR t.[Client_Record_Number_1] IN (SELECT l.[Client_Record_Number_1] FROM land.[ehr_s01_problems] l);") in sql
+    assert "DELETE FROM ehr.[ehr_s05_vitals_b] WHERE [sync_run_id] = N'r1' AND [sync_batch_id] = N'b0001';" in sql
+    assert ("CREATE TABLE ehr.[ehr_s01_problems] ([Record_Number_Category_1] nvarchar(max) NULL, "
+            "[Client_Record_Number_1] nvarchar(max) NULL, [Problem_Name] nvarchar(max) NULL, [src_ehr_mrn] nvarchar(max) NULL, "
+            "[sync_run_id] varchar(64) NULL, [sync_batch_id] varchar(64) NULL);") in sql
+    # PM PatientIds captured before the PM rows are replaced and again after: an id changed in PM still finds old rows
+    captures = [m.start() for m in re.finditer(r"INSERT #pm_ids", sql)]
+    assert len(captures) == 2
+    assert captures[0] < sql.index("DELETE t FROM dbo.[PatientProfile] t\n WHERE")
+    assert sql.index("INSERT dbo.[PatientProfile] (") < captures[1] < sql.index("DELETE t FROM ehr.[ehr_s01_problems]")
+
+
+def test_no_ehr_files_no_ehr_statements():
+    sql = load(ehr={})
+    assert "ehr." not in sql and "INSERT #pm_ids" not in sql
+
+
+def test_bookkeeping_written_inside_the_transaction_after_the_loads():
+    sql = load()
+    commit = sql.index("COMMIT TRANSACTION;")
+    for statement in ("DELETE FROM stage.batch_log WHERE run_id = N'r1' AND batch_id = N'b0001';",
+                      "INSERT stage.batch_log (run_id, batch_id, table_name, rows_landed, rows_loaded, conversion_nulls",
+                      "DELETE FROM stage.patient_batch WHERE patient_profile_id IN (SELECT patient_profile_id FROM #batch_ids);",
+                      "INSERT stage.patient_batch (patient_profile_id, run_id, batch_id, loaded_at)"):
+        assert sql.index("INSERT ehr.[ehr_s05_vitals_b]") < sql.index(statement) < commit, statement
+
+
+def test_patient_ids_are_inserted_in_chunks_of_1000():
+    sql = load(patient_ids=tuple(range(1, 2501)))
+    inserts = re.findall(r"INSERT #batch_ids \(patient_profile_id\) VALUES (.*?);", sql)
+    assert [len(i.split(", ")) for i in inserts] == [1000, 1000, 500]
+    assert inserts[0].startswith("(1), (2)") and inserts[2].endswith("(2500)")
+
+
+def test_reference_tables_only_with_include_reference():
+    sql = load(pm=pm_headers(include_reference=False), include_reference=False)
+    assert "MedLists" not in sql and "INSERT dbo.[Employer] (" in sql
+
+
+def test_load_sql_is_deterministic_and_carries_no_sqlcmd_variable():
+    assert load() == load() and "$(" not in load()
+
+
+@pytest.mark.parametrize("overrides, code, table", [
+    ({"pm": {k: v for k, v in pm_headers().items() if k != "PatientRace"}}, "STAGE_FILE_MISSING", "PatientRace"),
+    ({"pm": {k: v for k, v in pm_headers().items() if k != "ref__columns"}}, "STAGE_FILE_MISSING", "ref__columns"),
+    ({"pm": {**pm_headers(), "Other": ["a"]}}, "STAGE_UNEXPECTED_FILE", "Other"),
+    ({"include_reference": False}, "STAGE_UNEXPECTED_FILE", "ref_ApptType"),
+    ({"pm": {**pm_headers(), "PatientRace": ["PatientProfileId", "PatientRaceId"]}}, "STAGE_SCHEMA_DRIFT", "PatientRace"),
+    ({"pm": {**pm_headers(), "Employer": ["EmployerId", "Name", "Added"]}}, "STAGE_SCHEMA_DRIFT", "Employer"),
+    ({"ehr": {"EHR_S01_problems": ["a b", "a_b"]}}, "STAGE_BAD_IDENTIFIER", "ehr_s01_problems"),
+])
+def test_load_sql_refuses_batches_it_cannot_load_exactly(overrides, code, table):
+    with pytest.raises(StageSchemaError) as info:
+        load(**overrides)
+    assert (info.value.code, info.value.table) == (code, table)
+
+
+def test_load_sql_refuses_a_table_missing_from_the_run_schema():
+    source = {t: c for t, c in source_schema().items() if t != "Guarantor"}
+    with pytest.raises(StageSchemaError) as info:
+        ss.load_sql(batch(), source, {})
+    assert (info.value.code, info.value.table) == ("STAGE_COLUMNS_MISSING", "Guarantor")
+
+
+def test_load_sql_refuses_when_staging_drifted_from_the_shipped_schema():
+    existing = {"dbo.PatientVisit": [col("PatientVisitId", "int", ordinal=1)],                      # a column added since
+                "dbo.Employer": [col("EmployerId", "int", ordinal=1), col("Name", "varchar", length=60, ordinal=2)]}
+    with pytest.raises(StageSchemaError) as info:
+        ss.load_sql(batch(), source_schema(), existing)
+    assert (info.value.code, info.value.table) == ("STAGE_SCHEMA_DRIFT", "PatientVisit")
+    ehr = {"ehr.ehr_s05_vitals_b": [col("HDID", "nvarchar", length=-1)]}
+    with pytest.raises(StageSchemaError) as info:
+        ss.load_sql(batch(), source_schema(), ehr)
+    assert (info.value.code, info.value.table) == ("STAGE_SCHEMA_DRIFT", "ehr_s05_vitals_b")
+
+
+def test_load_sql_accepts_staging_created_by_an_earlier_load():
+    """Second load of a run: the staging tables exist as the first load created them - no drift, same script."""
+    staged = {}
+    for table, cols in source_schema().items():
+        rows = [[table, c.name, str(c.ordinal), *reported(ss.stage_type(c)), "YES"] for c in cols]
+        staged[f"dbo.{table}"] = ss.parse_columns([HEADER, *rows])[table]
+    for stem, header in EHR_HEADERS.items():
+        table = ss.ehr_table(stem)
+        rows = [[table, c.name, str(c.ordinal), *reported(ss.stage_type(c)), "YES"] for c in ss.ehr_columns(ss.ehr_header(header))]
+        staged[f"ehr.{table}"] = ss.parse_columns([HEADER, *rows])[table]
+    assert ss.load_sql(batch(), source_schema(), staged) == load()
+
+
+@pytest.mark.parametrize("overrides", [
+    {"patient_ids": ()}, {"patient_ids": (True,)}, {"patient_ids": (0,)}, {"patient_ids": (-1,)}, {"patient_ids": ("1",)},
+    {"run_id": "r1'; DROP TABLE x--"}, {"batch_id": "$(rm)"}, {"folder": "/data/sync/r1/b'0001"},
+])
+def test_load_sql_refuses_unsafe_values(overrides):
+    with pytest.raises(StageSchemaError) as info:
+        load(**overrides)
+    assert "DROP" not in str(info.value) and "rm" not in str(info.value)
