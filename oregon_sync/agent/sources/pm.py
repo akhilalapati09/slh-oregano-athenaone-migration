@@ -19,8 +19,9 @@ oregon_sync/agent/sql/pm/<Table>.sql by oregon_sync/agent/sql/build_pm_sql.py (a
 Errors carry a code, the table and the exception class name only (PmSourceError, original chained): never row values or a
 driver message, which can quote data. Files are written to <name>.part and renamed when complete, so a failed call leaves
 no partial file and a re-run simply overwrites. CSV text (csv_value): SQL NULL is written as \\N and an empty string as
-an empty field, so the two stay apart; a text value starting with a backslash gets one more backslash in front. Every statement has an ORDER BY on the primary key (extract chunks follow
-the sorted ids), so unchanged data gives byte-identical files."""
+an empty field, so the two stay apart; a text value starting with a backslash gets one more backslash in front. Every
+statement has an ORDER BY on the primary key (extract chunks follow the sorted ids), so unchanged data gives
+byte-identical files."""
 from __future__ import annotations
 
 import csv
