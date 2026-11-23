@@ -13,7 +13,10 @@ of a batch is too large for an SSM command.
 
 Errors are StageSchemaError(code, table, detail): stable code, a table name, a type name - never a value or an identifier
 that failed validation (which could be anything). Identifiers written into T-SQL match IDENTIFIER and are bracket-quoted;
-run and batch ids match LITERAL; patient ids are ints. Rows never pass through here: only schema rows and CSV headers."""
+run and batch ids match LITERAL; patient ids are ints. Rows never pass through here: only schema rows and CSV headers.
+Value encoding: PM files use the agent's encoding (oregon_sync/agent/sources/pm.csv_value): \\N is NULL, an empty field
+is '' (for text), a leading backslash is doubled - convert_expr decodes it, and a value that does not convert fails the
+batch. EHR files come unchanged from the signed-off runner (all text, no sentinel): an empty field stays NULL."""
 from __future__ import annotations
 
 import re
@@ -26,8 +29,12 @@ PATH = re.compile(r"/[A-Za-z0-9_./-]+")
 COLUMNS_HEADER = ("TABLE_NAME", "COLUMN_NAME", "ORDINAL_POSITION", "DATA_TYPE", "CHARACTER_MAXIMUM_LENGTH",
                   "NUMERIC_PRECISION", "NUMERIC_SCALE", "DATETIME_PRECISION", "IS_NULLABLE")
 SCHEMAS = ("dbo", "land", "ehr", "stage")
-BULK_OPTIONS = ("FORMAT = 'CSV', FIRSTROW = 2, FIELDQUOTE = '\"', FIELDTERMINATOR = ',', CODEPAGE = '65001', "
-                "ROWTERMINATOR = '0x0a', KEEPNULLS, TABLOCK, MAXERRORS = 0")
+# Landing text is UTF-8 in a varchar column (SQL Server on Linux accepts only CODEPAGE = 'RAW'); the box driver rewrites
+# every file as LF-terminated CSV first. An empty field lands as NULL.
+LANDING_TYPE = "varchar(max) COLLATE Latin1_General_100_CI_AS_SC_UTF8"
+BULK_OPTIONS = ("FORMAT = 'CSV', FIRSTROW = 2, FIELDQUOTE = '\"', FIELDTERMINATOR = ',', CODEPAGE = 'RAW', "
+                "ROWTERMINATOR = '0x0a', TABLOCK, MAXERRORS = 0")
+NULL_TEXT = "'\\N'"  # T-SQL literal of the agent's NULL sentinel in PM files (oregon_sync/agent/sources/pm.csv_value)
 PATIENT, SHARED, REFERENCE = "patient", "shared", "reference"
 EHR_PATIENT_COLUMN = "Client_Record_Number_1"  # 'Client Record Number 1' = PM PatientId in the signed-off EHR queries
 STAMP_COLUMNS = ("sync_run_id", "sync_batch_id")
@@ -40,6 +47,8 @@ _FIXED = {"datetime": "datetime2(6)", "smalldatetime": "datetime2(6)", "datetime
           "timestamp": "varbinary(8)", "rowversion": "varbinary(8)", "text": "varchar(max)", "ntext": "nvarchar(max)",
           "image": "varbinary(max)"}
 _STYLE = {"datetime2": 126, "date": 126, "datetimeoffset": 127}  # ISO-8601 as written by the agent (isoformat)
+_CHARACTER = frozenset({"char", "varchar", "nchar", "nvarchar", "xml"})  # staging base types holding text
+_BINARY = frozenset({"binary", "varbinary"})
 
 
 class StageSchemaError(ValueError):
@@ -128,11 +137,12 @@ def _path(value: str) -> str:
 # ---------- schema rows ----------
 
 def _int(value: str) -> int | None:
-    return None if value == "" else int(value)
+    return None if value in ("", "\\N") else int(value)
 
 
 def parse_columns(rows: Iterable[Sequence[str]]) -> dict[str, list[Column]]:
-    """_columns CSV rows (header first, empty = NULL) -> {table: columns in ordinal order}."""
+    """_columns CSV rows (header first, NULL as \\N - or empty, as the schema query prints it) -> {table: columns in
+    ordinal order}."""
     rows = iter(rows)
     header = next(rows, None)
     if header is None or [h.upper() for h in header] != list(COLUMNS_HEADER):
@@ -174,45 +184,73 @@ def stage_type(col: Column) -> str:
     raise StageSchemaError("STAGE_UNKNOWN_TYPE", detail=t)
 
 
-def _present(src: str) -> str:
-    """Empty landing text -> NULL (the agent writes NULL as an empty field); whitespace-only text is kept, unlike NULLIF."""
-    return f"CASE WHEN DATALENGTH({src}) > 0 THEN {src} END"
+def _decoded(src: str, base: str) -> str:
+    """The value of a PM landing field (the agent's encoding, pm.csv_value): the sentinel \\N is NULL. Text: a value
+    starting with two backslashes loses one (the agent's escape), an empty field (NULL in landing) is ''. Binary: an empty
+    field is the zero-length value. Other types: an empty field cannot come from the agent - NULL, counted as a failure."""
+    if base in _CHARACTER:
+        return (f"CASE WHEN {src} = {NULL_TEXT} THEN NULL WHEN LEFT({src}, 2) = '\\\\' THEN STUFF({src}, 1, 1, '') "
+                f"ELSE ISNULL({src}, '') END")
+    if base in _BINARY:
+        return f"CASE WHEN {src} = {NULL_TEXT} THEN NULL ELSE ISNULL({src}, '') END"
+    return f"CASE WHEN DATALENGTH({src}) > 0 AND {src} <> {NULL_TEXT} THEN {src} END"
 
 
 def convert_expr(col: Column, alias: str = "l") -> str:
-    """The landing text (nvarchar) of the column converted to its staging type; a value that does not convert is NULL
-    (counted by load_sql as NULLED). bit from 1/0/True/False, binary from hex, date/times from ISO-8601."""
+    """The landing text (UTF-8 varchar) of the column decoded and converted to its staging type; a value that does not
+    convert is NULL (load_sql fails the batch on it). bit from 1/0/True/False, binary from hex, date/times from ISO-8601;
+    text ends in the staging database's collation (varchar via its code page, nvarchar exactly)."""
     src = f"{alias}.{quote(col.name)}"
     target = stage_type(col)
     base = target.split("(")[0]
+    value = _decoded(src, base)
     if base == "bit":
-        return f"CASE WHEN {src} IN (N'1', N'True') THEN CAST(1 AS bit) WHEN {src} IN (N'0', N'False') THEN CAST(0 AS bit) END"
-    if base in ("binary", "varbinary"):
-        return f"TRY_CONVERT({target}, CAST({_present(src)} AS varchar(max)), 2)"
+        return f"CASE WHEN {src} IN ('1', 'True') THEN CAST(1 AS bit) WHEN {src} IN ('0', 'False') THEN CAST(0 AS bit) END"
+    if base in _BINARY:
+        return f"TRY_CONVERT({target}, {value}, 2)"
+    if base in ("char", "varchar"):
+        return f"TRY_CONVERT({target}, ({value}) COLLATE DATABASE_DEFAULT)"
+    if base in ("nchar", "nvarchar"):
+        return f"TRY_CONVERT({target}, {value}) COLLATE DATABASE_DEFAULT"
     style = f", {_STYLE[base]}" if base in _STYLE else ""
-    return f"TRY_CONVERT({target}, {_present(src)}{style})"
+    return f"TRY_CONVERT({target}, {value}{style})"
 
 
 def nulled_expr(col: Column, alias: str = "l") -> str:
-    """1 when the landing value is non-empty but converts to NULL, else 0."""
+    """1 when the landing value is not the NULL sentinel but its conversion is NULL (a conversion failure), else 0."""
     src = f"{alias}.{quote(col.name)}"
-    return f"CASE WHEN DATALENGTH({src}) > 0 AND {convert_expr(col, alias)} IS NULL THEN 1 ELSE 0 END"
+    return f"CASE WHEN ({src} IS NULL OR {src} <> {NULL_TEXT}) AND {convert_expr(col, alias)} IS NULL THEN 1 ELSE 0 END"
+
+
+def ehr_value_expr(name: str) -> str:
+    """An EHR landing field as stored: the signed-off runner's files are all text with no NULL sentinel, so an empty field
+    stays NULL (as before) and a value is kept exactly (UTF-8 -> nvarchar)."""
+    src = f"l.{quote(name)}"
+    return f"CASE WHEN DATALENGTH({src}) > 0 THEN CAST({src} AS nvarchar(max)) END"
 
 
 # ---------- DDL ----------
 
-def create_table_sql(table: str, cols: Sequence[Column], key: str | None = None, schema: str = "dbo") -> str:
-    """The staging table if missing: same columns, all NULLable, no constraint but a unique clustered index on the key."""
+def index_columns(spec: TableSpec) -> tuple[str, ...]:
+    """Nonclustered indexes of a staging table: its ownership column (every batch's owner delete seeks on it)."""
+    return (spec.owner,) if spec.owner and spec.owner != spec.key else ()
+
+
+def create_table_sql(table: str, cols: Sequence[Column], key: str | None = None, schema: str = "dbo",
+                     indexes: Sequence[str] = ()) -> str:
+    """The staging table if missing: same columns, all NULLable, no constraint but a unique clustered index on the key
+    and a nonclustered index per `indexes` column."""
     name = _object(schema, table)
     body = ", ".join(f"{quote(c.name)} {stage_type(c)} NULL" for c in cols)
     index = f"    CREATE UNIQUE CLUSTERED INDEX [ux_key] ON {name} ({quote(key)});\n" if key else ""
+    index += "".join(f"    CREATE INDEX [ix_{c}] ON {name} ({quote(c)});\n" for c in indexes)
     return f"IF OBJECT_ID(N'{name}', N'U') IS NULL\nBEGIN\n    CREATE TABLE {name} ({body});\n{index}END;"
 
 
 def landing_table_sql(table: str, cols: Sequence[Column]) -> str:
-    """The landing table, recreated (empty, and with the file's current columns): every column nvarchar(max) NULL."""
+    """The landing table, recreated (empty, and with the file's current columns): every column UTF-8 varchar(max) NULL."""
     name = _object("land", table)
-    body = ", ".join(f"{quote(c.name)} nvarchar(max) NULL" for c in cols)
+    body = ", ".join(f"{quote(c.name)} {LANDING_TYPE} NULL" for c in cols)
     return f"DROP TABLE IF EXISTS {name};\nCREATE TABLE {name} ({body});"
 
 
@@ -268,13 +306,27 @@ def ehr_columns(names: Sequence[str]) -> list[Column]:
 
 # ---------- the schema round trip on the box ----------
 
-def source_columns_sql(run_id: str, path: str) -> str:
-    """Reload the run's source schema (the _columns file at `path` on the box) into stage.source_columns."""
-    run, cols = _literal(run_id), ", ".join(f"[{h}] nvarchar(max) NULL" for h in COLUMNS_HEADER)
-    ints = ", ".join(f"CONVERT(int, NULLIF([{h}], N''))" for h in COLUMNS_HEADER[4:8])
+def _records(value: int) -> int:
+    if type(value) is not int or value < 0:
+        raise StageSchemaError("STAGE_BAD_LITERAL")
+    return value
+
+
+def _rows_check(landing: str, records: int, name: str) -> str:
+    """The landing table holds exactly the data records the box counted in the file, else the batch fails."""
+    return (f"IF (SELECT COUNT_BIG(*) FROM {landing}) <> {_records(records)} "
+            f"THROW 50003, N'@@ERROR=LOAD_FILE_ROWS TABLE={name}', 1;")
+
+
+def source_columns_sql(run_id: str, path: str, records: int) -> str:
+    """Reload the run's source schema (the _columns file at `path` on the box, `records` data records) into
+    stage.source_columns."""
+    run, cols = _literal(run_id), ", ".join(f"[{h}] {LANDING_TYPE} NULL" for h in COLUMNS_HEADER)
+    ints = ", ".join(f"CONVERT(int, NULLIF(NULLIF([{h}], {NULL_TEXT}), ''))" for h in COLUMNS_HEADER[4:8])
     return ("SET NOCOUNT ON;\nSET XACT_ABORT ON;\nBEGIN TRANSACTION;\n"
             f"CREATE TABLE #columns ({cols});\n"
             f"BULK INSERT #columns FROM {_path(path)} WITH ({BULK_OPTIONS});\n"
+            f"{_rows_check('#columns', records, '_columns')}\n"
             f"DELETE FROM stage.source_columns WHERE run_id = {run};\n"
             "INSERT stage.source_columns (run_id, table_name, column_name, ordinal_position, data_type,\n"
             "       character_maximum_length, numeric_precision, numeric_scale, datetime_precision, is_nullable)\n"
@@ -317,15 +369,23 @@ def parse_schema(lines: Iterable[str]) -> tuple[dict[str, list[Column]], dict[st
 # ---------- the load script of one batch ----------
 
 @dataclass(frozen=True)
+class CsvFile:
+    """A downloaded file as the box driver rewrote it: its header and its number of data records."""
+    header: tuple[str, ...]
+    records: int
+
+
+@dataclass(frozen=True)
 class BatchFiles:
-    """One downloaded batch on the box: pm/<stem>.csv and ehr/<stem>.csv headers (files read for their header only)."""
+    """One downloaded batch on the box: pm/<stem>.csv and ehr/<stem>.csv, as rewritten and counted by the driver."""
     run_id: str
     batch_id: str
     patient_ids: tuple[int, ...]
     folder: str                          # /data/sync/<run_id>/<batch_id>
-    pm: Mapping[str, Sequence[str]]      # file stem -> CSV header: <Table>, ref_<Table>, ref__columns
-    ehr: Mapping[str, Sequence[str]]     # file stem -> CSV header: EHR_Sxx_<query key>
+    pm: Mapping[str, CsvFile]            # file stem -> file: <Table>, ref_<Table>, ref__columns
+    ehr: Mapping[str, CsvFile]           # file stem -> file: EHR_Sxx_<query key>
     include_reference: bool
+    expect_ehr: bool = True              # the batch's EHR step extracted something: at least one EHR file
 
 
 @dataclass(frozen=True)
@@ -334,6 +394,7 @@ class _Load:
     target: str          # dbo.[T] / ehr.[t]
     landing: str         # land.[...]
     path: str            # file on the box
+    records: int         # data records counted in the file
     cols: list[Column]   # landing columns (= staging columns for PM; EHR adds the stamp)
     spec: TableSpec | None
 
@@ -350,35 +411,51 @@ def _pm_stems(include_reference: bool) -> dict[str, str]:
     return stems
 
 
-def _plan(batch: BatchFiles, source: Mapping[str, Sequence[Column]],
-          existing: Mapping[str, Sequence[Column]]) -> tuple[list[_Load], list[_Load]]:
-    stems = _pm_stems(batch.include_reference)
-    expected = set(stems) | ({"ref__columns"} if batch.include_reference else set())
-    unexpected, missing = sorted(set(batch.pm) - expected), sorted(expected - set(batch.pm))
-    if unexpected:
-        raise StageSchemaError("STAGE_UNEXPECTED_FILE", unexpected[0])
-    if missing:
-        raise StageSchemaError("STAGE_FILE_MISSING", missing[0])
+def check_file_set(pm_stems: Iterable[str], ehr_stems: Iterable[str], include_reference: bool, expect_ehr: bool) -> None:
+    """pm/ holds exactly the 11 patient-owned tables (plus the 5 reference tables and _columns with include_reference),
+    and ehr/ at least one file when expect_ehr; else LOAD_FILE_SET naming the missing / unexpected file (or 'ehr')."""
+    expected = set(_pm_stems(include_reference)) | ({"ref__columns"} if include_reference else set())
+    pm_stems = set(pm_stems)
+    wrong = sorted(expected - pm_stems) + sorted(pm_stems - expected)
+    if wrong:
+        raise StageSchemaError("LOAD_FILE_SET", wrong[0])
+    if expect_ehr and not set(ehr_stems):
+        raise StageSchemaError("LOAD_FILE_SET", "ehr")
+
+
+def _pm_load_plan(batch: BatchFiles, source: Mapping[str, Sequence[Column]]) -> list[_Load]:
+    stems = {t: s for s, t in _pm_stems(batch.include_reference).items()}
     shipped = {t.casefold(): cols for t, cols in source.items()}
-    pm_loads = []
-    for spec in (s for s in TABLES if s.table in stems.values()):
-        stem = next(k for k, t in stems.items() if t == spec.table)
+    loads = []
+    for spec in (s for s in TABLES if s.table in stems):
+        stem = stems[spec.table]
         cols = list(shipped.get(spec.table.casefold(), ()))
         if not cols:
             raise StageSchemaError("STAGE_COLUMNS_MISSING", spec.table)
-        if not header_matches(batch.pm[stem], cols):
+        names = {c.name.casefold() for c in cols}
+        needed = (spec.key, spec.owner, spec.only[0] if spec.only else "")  # a via table's own are checked with it
+        if any(n and n.casefold() not in names for n in needed):
+            raise StageSchemaError("STAGE_KEY_MISSING", spec.table)
+        if not header_matches(batch.pm[stem].header, cols):
             raise StageSchemaError("STAGE_SCHEMA_DRIFT", spec.table)
-        pm_loads.append(_Load(spec.table, _object("dbo", spec.table), _object("land", spec.table),
-                              f"{batch.folder}/pm/{stem}.csv", cols, spec))
+        loads.append(_Load(spec.table, _object("dbo", spec.table), _object("land", spec.table),
+                           f"{batch.folder}/pm/{stem}.csv", _records(batch.pm[stem].records), cols, spec))
+    return loads
+
+
+def _plan(batch: BatchFiles, source: Mapping[str, Sequence[Column]],
+          existing: Mapping[str, Sequence[Column]]) -> tuple[list[_Load], list[_Load]]:
+    check_file_set(batch.pm, batch.ehr, batch.include_reference, batch.expect_ehr)
+    pm_loads = _pm_load_plan(batch, source)
     ehr_loads = []
     for stem in sorted(batch.ehr):
         table = ehr_table(stem)
         try:
-            names = ehr_header(batch.ehr[stem])
+            names = ehr_header(batch.ehr[stem].header)
         except StageSchemaError as exc:
             raise StageSchemaError(exc.code, table) from None
         ehr_loads.append(_Load(table, _object("ehr", table), _object("land", table), f"{batch.folder}/ehr/{stem}.csv",
-                               text_columns(names), None))
+                               _records(batch.ehr[stem].records), text_columns(names), None))
     if len({x.name.casefold() for x in pm_loads + ehr_loads}) != len(pm_loads) + len(ehr_loads):
         raise StageSchemaError("STAGE_BAD_IDENTIFIER")
     names = {f"dbo.{x.name}".casefold(): x.name for x in pm_loads} | {f"ehr.{x.name}".casefold(): x.name for x in ehr_loads}
@@ -414,16 +491,16 @@ def _count(seq: int, name: str, nulled: str) -> str:
 
 
 def _pm_load(seq: int, x: _Load) -> str:
-    key = next(c for c in x.cols if c.name.casefold() == x.spec.key.casefold())
+    key = next(c for c in x.cols if c.name.casefold() == x.spec.key.casefold())  # present: checked by _pm_load_plan
     names = ", ".join(quote(c.name) for c in x.cols)
     nulled = " + ".join(nulled_expr(c) for c in x.cols)
     rows = ",\n       ".join(convert_expr(c) for c in x.cols)
     return (f"{_GUARD}\nDECLARE @landed bigint = (SELECT COUNT_BIG(*) FROM {x.landing});\n"
             f"DECLARE @nulled bigint = (SELECT ISNULL(SUM(CAST({nulled} AS bigint)), 0) FROM {x.landing} l);\n"
+            f"IF @nulled > 0 THROW 50004, N'@@ERROR=LOAD_CONVERSION TABLE={x.name}', 1;\n"
             "DECLARE @loaded bigint;\n"
             f"DELETE t FROM {x.target} t WHERE t.{quote(key.name)} IN (SELECT {convert_expr(key)} FROM {x.landing} l);\n"
             f"INSERT {x.target} ({names})\nSELECT {rows}\n  FROM {x.landing} l;\nSET @loaded = @@ROWCOUNT;\n"
-            f"IF @loaded <> @landed THROW 50002, N'@@ERROR=LOAD_ROW_MISMATCH TABLE={x.name}', 1;\n"
             f"{_count(seq, x.name, '@nulled')}\nGO")
 
 
@@ -432,25 +509,25 @@ def _ehr_load(seq: int, x: _Load, run: str, batch: str) -> str:
     if EHR_PATIENT_COLUMN in names:  # rows of the batch's patients, by PM PatientId (old and new) or as shipped now
         crn = quote(EHR_PATIENT_COLUMN)
         delete = (f"DELETE t FROM {x.target} t\n WHERE t.{crn} IN (SELECT pm_patient_id FROM #pm_ids)\n"
-                  f"    OR t.{crn} IN (SELECT l.{crn} FROM {x.landing} l);")
-    else:  # no patient column (lookup output): replace what this batch loaded before
-        delete = f"DELETE FROM {x.target} WHERE [sync_run_id] = {run} AND [sync_batch_id] = {batch};"
+                  f"    OR t.{crn} IN (SELECT CAST(l.{crn} AS nvarchar(max)) COLLATE DATABASE_DEFAULT FROM {x.landing} l);")
+    else:  # no patient column (a lookup output, the same for every batch): replaced whole, latest load wins
+        delete = f"DELETE FROM {x.target};"
     cols = ", ".join(quote(n) for n in [*names, *STAMP_COLUMNS])
-    rows = ", ".join(_present(f"l.{quote(n)}") for n in names)
+    rows = ", ".join(ehr_value_expr(n) for n in names)
     return (f"{_GUARD}\nDECLARE @landed bigint = (SELECT COUNT_BIG(*) FROM {x.landing});\nDECLARE @loaded bigint;\n"
             f"{delete}\nINSERT {x.target} ({cols})\nSELECT {rows}, {run}, {batch}\n  FROM {x.landing} l;\n"
-            f"SET @loaded = @@ROWCOUNT;\n"
-            f"IF @loaded <> @landed THROW 50002, N'@@ERROR=LOAD_ROW_MISMATCH TABLE={x.name}', 1;\n"
-            f"{_count(seq, x.name, '0')}\nGO")
+            f"SET @loaded = @@ROWCOUNT;\n{_count(seq, x.name, '0')}\nGO")
 
 
 def load_sql(batch: BatchFiles, source: Mapping[str, Sequence[Column]], existing: Mapping[str, Sequence[Column]]) -> str:
     """The batch's load script for sqlcmd -b: inside ONE transaction (XACT_ABORT ON; every later GO batch re-checks it is
-    still open) create missing staging tables, recreate and BULK INSERT the landing tables, delete the batch's patients'
-    rows from the patient-owned PM tables through their ownership paths (children first), then per table delete the
-    shipped keys and insert the converted rows (shared and reference tables: by key only); EHR tables likewise by PM
-    PatientId; stage.batch_log and stage.patient_batch; COMMIT. Then one '@@TABLE=<name> LANDED=n LOADED=n NULLED=n' line
-    per table and '@@DONE'. Re-running the same batch deletes and re-inserts the same rows."""
+    still open) create missing staging tables (with their key and ownership indexes), recreate and BULK INSERT the landing
+    tables and check each holds exactly the records the box counted in its file (LOAD_FILE_ROWS), delete the batch's
+    patients' rows from the patient-owned PM tables through their ownership paths (children first), then per table fail on
+    any value that does not convert (LOAD_CONVERSION), delete the shipped keys and insert the decoded, converted rows
+    (shared and reference tables: by key only); EHR tables by PM PatientId (lookup outputs whole); stage.batch_log and
+    stage.patient_batch; COMMIT. Then one '@@TABLE=<name> LANDED=n LOADED=n NULLED=n' line per table and '@@DONE'.
+    Re-running the same batch deletes and re-inserts the same rows."""
     run, bid = _literal(batch.run_id), _literal(batch.batch_id)
     _path(batch.folder)
     if not batch.patient_ids or any(type(i) is not int or not 0 < i < 2 ** 63 for i in batch.patient_ids):
@@ -465,16 +542,18 @@ def load_sql(batch: BatchFiles, source: Mapping[str, Sequence[Column]], existing
         chunk = ids[start:start + IDS_PER_INSERT]
         values = ", ".join(f"({i})" for i in chunk)
         out.append(f"INSERT #batch_ids (patient_profile_id) VALUES {values};")
-    out += ["CREATE TABLE #pm_ids (pm_patient_id nvarchar(450) NOT NULL PRIMARY KEY);",
+    out += ["CREATE TABLE #pm_ids (pm_patient_id nvarchar(450) COLLATE DATABASE_DEFAULT NOT NULL PRIMARY KEY);",
             "CREATE TABLE #counts (seq int NOT NULL PRIMARY KEY, table_name sysname NOT NULL, landed bigint NOT NULL,\n"
             "                      loaded bigint NOT NULL, nulled bigint NOT NULL);", "GO", _GUARD]
     for x in pm_loads:
-        out += [create_table_sql(x.name, x.cols, key=x.spec.key), landing_table_sql(x.name, x.cols)]
+        out += [create_table_sql(x.name, x.cols, key=x.spec.key, indexes=index_columns(x.spec)),
+                landing_table_sql(x.name, x.cols)]
     for x in ehr_loads:
         out += [create_table_sql(x.name, ehr_columns([c.name for c in x.cols]), schema="ehr"),
                 landing_table_sql(x.name, x.cols)]
     out += ["GO", _GUARD]
-    out += [f"BULK INSERT {x.landing} FROM {_path(x.path)} WITH ({BULK_OPTIONS});" for x in pm_loads + ehr_loads]
+    for x in pm_loads + ehr_loads:
+        out += [f"BULK INSERT {x.landing} FROM {_path(x.path)} WITH ({BULK_OPTIONS});", _rows_check(x.landing, x.records, x.name)]
     out += ["GO", _GUARD]
     if by_ehr_patient:
         out.append(_capture_pm_ids())

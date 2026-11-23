@@ -243,8 +243,6 @@ def test_ensure_running_terminated_box_fails_at_once():
     assert info.value.code == "BOX_TERMINATED" and clock.sleeps == []
 
 
-# ---------- construction ----------
-
 # ---------- load_script ----------
 
 def script(**overrides) -> str:
@@ -266,28 +264,36 @@ def test_load_script_is_strict_shell_with_a_private_folder_removed_on_exit():
     assert lines[0] == "set -euo pipefail" and lines[1] == "umask 077"
     assert "S=/data/sync" in lines and "R=$S/r1" in lines and "D=$R/b0001" in lines
     trap = lines.index("trap 'rm -rf -- \"$D\"' EXIT")
-    assert lines.index('rm -rf -- "$D"') < trap < next(i for i, line in enumerate(lines) if line.startswith("aws s3 cp"))
+    assert trap < next(i for i, line in enumerate(lines) if line.startswith("aws s3 cp"))
     assert 'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"' in lines  # PHI: readable by SQL Server only
 
 
-def test_load_script_takes_the_box_load_lock_before_touching_the_folder():
-    """A controller restarted while its last SSM command still runs must not delete that load's files under it."""
+def test_load_script_takes_the_lock_then_removes_every_stale_batch_folder():
+    """A load killed by an SSM timeout / reboot never ran its EXIT trap: its PHI folder is removed by the next load, once
+    the lock proves no other load is running. Run-level _columns.csv files (depth 2, files) are kept."""
     lines = script().splitlines()
     lock = lines.index(f"flock -w {box.LOCK_WAIT_S} 9 || fail BOX_BUSY")
-    assert lines[lock - 1] == 'exec 9> "$S/.load.lock"' and lock < lines.index('rm -rf -- "$D"')
+    stale = lines.index('find "$S" -mindepth 2 -maxdepth 2 -type d -exec rm -rf -- {} +')
+    assert lines[lock - 1] == 'exec 9> "$S/.load.lock"'
+    assert lock < stale < lines.index("trap 'rm -rf -- \"$D\"' EXIT") < lines.index(
+        'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"')
     assert box.LOCK_WAIT_S < box.LOAD_TIMEOUT_S
 
 
-def test_load_script_downloads_and_unpacks_the_batch():
+def test_load_script_downloads_unpacks_prepares_and_loads_in_order():
     text = script()
     prefix = f"s3://{BUCKET}/acme/sync/r1/batches/b0001/"
     assert f'aws s3 cp --recursive --only-show-errors "{prefix}pm/" "$D/pm/" || fail S3_COPY_FAILED' in text
     assert f'aws s3 cp --recursive --only-show-errors "{prefix}ehr/" "$D/ehr/" || fail S3_COPY_FAILED' in text
     assert "find \"$D\" -type f -name '*.csv.gz' -exec gunzip -f -- {} + || fail GUNZIP_FAILED" in text
-    assert 'install -m 0640 -o root -g mssql "$D/pm/ref__columns.csv" "$R/_columns.csv"' in text
     lines = text.splitlines()
-    assert [line for line in lines if line.startswith("python3 ")] == [
-        'python3 -I build.py columns "$P"', 'python3 -I build.py schema "$P"', 'python3 -I build.py load "$P"']
+    guard = lines.index("python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || fail PYTHON_TOO_OLD")
+    prepare, load = lines.index('python3 -I build.py prepare "$P"'), lines.index('python3 -I build.py load "$P"')
+    install = lines.index('install -m 0640 -o root -g mssql pm/ref__columns.csv "$R/_columns.csv" '
+                          '|| fail "LOAD_FILE_SET TABLE=ref__columns"')
+    chown, password = lines.index('chown -R mssql:mssql "$D"'), lines.index(box.SA_ENV)
+    assert guard < prepare < install < chown < password < lines.index("sql columns.sql columns.out") < load
+    assert [line for line in lines if line.startswith("python3 -I")] == [lines[prepare], lines[load]]
     assert [line for line in lines if line.startswith("sql ")] == [
         "sql columns.sql columns.out", "sql schema.sql schema.tsv", "sql load.sql load.out"]
     assert lines[-2:] == ["unset SQLCMDPASSWORD", "grep '^@@' load.out"]
@@ -295,8 +301,8 @@ def test_load_script_downloads_and_unpacks_the_batch():
 
 def test_load_script_without_reference_skips_reference_files_and_the_schema_reload():
     text = script(include_reference=False)
-    assert "--exclude 'ref_*'" in text and "_columns.csv" not in text and "build.py columns" not in text
-    assert "build.py schema" in text and "build.py load" in text
+    assert "--exclude 'ref_*'" in text and "_columns.csv" not in text and "columns.sql" not in text
+    assert "build.py prepare" in text and "build.py load" in text and "sql schema.sql schema.tsv" in text
 
 
 def test_load_script_runs_sqlcmd_with_the_box_password_convention_and_never_prints_it():
@@ -309,11 +315,18 @@ def test_load_script_runs_sqlcmd_with_the_box_password_convention_and_never_prin
 
 
 def test_load_script_ships_the_stage_schema_program_and_only_ids_as_parameters():
-    program, params = decoded(script())
+    program, params = decoded(script(expect_ehr=False))
     assert program.startswith(Path(stage_schema.__file__).read_text(encoding="utf-8")) and program.endswith(box.DRIVER)
     assert params == {"run_id": "r1", "batch_id": "b0001", "patient_ids": [1001, 1002], "include_reference": True,
-                      "folder": "/data/sync/r1/b0001", "columns": "/data/sync/r1/_columns.csv"}
+                      "expect_ehr": False, "folder": "/data/sync/r1/b0001", "columns": "/data/sync/r1/_columns.csv"}
     ast.parse(program, feature_version=(3, 10))
+
+
+def test_driver_imports_what_it_uses():
+    tree = ast.parse(box.DRIVER)
+    imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+    assert {"_re", "_csv", "_json", "_os", "_sys", "_base64"} <= imported
+    assert not re.search(r"(?<![\w.])re\.", box.DRIVER)  # never stage_schema's module-level `re`
 
 
 def test_load_script_is_deterministic_and_fits_ssm_with_a_full_batch():
@@ -342,7 +355,7 @@ def test_load_script_refuses_anything_but_positive_int_patient_ids(ids):
 
 
 @pytest.mark.parametrize("field, value", [("bucket", '"; rm -rf /'), ("bucket", "$(id)"), ("stage_db", "x]; DROP--"),
-                                          ("include_reference", "yes")])
+                                          ("include_reference", "yes"), ("expect_ehr", 1)])
 def test_load_script_refuses_unsafe_settings(field, value):
     with pytest.raises(BoxError) as info:
         script(**{field: value})
@@ -351,22 +364,31 @@ def test_load_script_refuses_unsafe_settings(field, value):
 
 # ---------- the shipped program, run locally on synthetic files ----------
 
-def _write_csv(path: Path, rows) -> None:
+PM_RECORDS, EHR_RECORDS = 3, 3
+# As the signed-off runner writes it (csv.writer default: CRLF): a quoted last field with a comma, an empty last field,
+# a quoted line break inside a value.
+EHR_CRLF = b'HDID,NAME,DESCRIPTION\r\n1,BP SYSTOLIC,"a, b"\r\n2,x,\r\n3,"multi\r\nline",z\r\n'
+EHR_LF = b'HDID,NAME,DESCRIPTION\n1,BP SYSTOLIC,"a, b"\n2,x,\n3,"multi\r\nline",z\n'
+
+
+def _write_csv(path: Path, rows, lineterminator="\n") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="") as fh:
-        csv.writer(fh, lineterminator="\n").writerows(rows)
+        csv.writer(fh, lineterminator=lineterminator).writerows(rows)
 
 
 def _box_folder(tmp_path: Path, include_reference=True, ehr=True) -> Path:
-    """tmp/r1/b0001 laid out as on the box after download + gunzip; every data row is a synthetic marker value."""
+    """tmp/r1/b0001 laid out as on the box after download + gunzip; every data value is a synthetic marker value."""
     folder = tmp_path / "r1" / "b0001"
     for stem, header in tss.pm_headers(include_reference).items():
-        _write_csv(folder / "pm" / f"{stem}.csv", [header, [SECRET] * len(header)])
-    for stem, header in (tss.EHR_HEADERS if ehr else {}).items():
-        _write_csv(folder / "ehr" / f"{stem}.csv", [header, [SECRET] * len(header)])
-    (folder / "ehr").mkdir(exist_ok=True)
-    _write_csv(tmp_path / "r1" / "_columns.csv", tss.columns_rows())
-    schema = ["\t".join(["S", *row]) for row in tss.columns_rows()[1:]]
+        rows = tss.columns_rows() if stem == "ref__columns" else [header] + [[SECRET] * len(header)] * PM_RECORDS
+        _write_csv(folder / "pm" / f"{stem}.csv", rows)
+    (folder / "ehr").mkdir(parents=True, exist_ok=True)
+    if ehr:
+        _write_csv(folder / "ehr" / "EHR_S01_problems.csv",
+                   [tss.EHR_HEADERS["EHR_S01_problems"]] + [[SECRET] * 4] * EHR_RECORDS, lineterminator="\r\n")
+        (folder / "ehr" / "EHR_S05_vitals_B.csv").write_bytes(EHR_CRLF)
+    schema = ["\t".join(["S", *(v.replace("\\N", "") for v in row)]) for row in tss.columns_rows()[1:]]
     (folder / "schema.tsv").write_text("\n".join(schema) + "\n", encoding="utf-8")
     return folder
 
@@ -379,23 +401,75 @@ def _run_program(text: str, folder: Path, mode: str) -> subprocess.CompletedProc
                           timeout=60)
 
 
-def test_box_program_renders_the_three_sql_files(tmp_path):
-    folder, text = _box_folder(tmp_path), script()
-    for mode in ("columns", "schema", "load"):
+def _prepared(tmp_path: Path, text: str | None = None, **folder_kwargs) -> Path:
+    folder, text = _box_folder(tmp_path, **folder_kwargs), text or script()
+    for mode in ("prepare", "load"):
         done = _run_program(text, folder, mode)
         assert (done.returncode, done.stdout, done.stderr) == (0, "", ""), mode
+    return folder
+
+
+def test_box_program_renders_the_sql_files_from_the_rewritten_and_counted_files(tmp_path):
+    folder = _prepared(tmp_path)
+    columns_records = len(tss.columns_rows()) - 1
     assert (folder / "columns.sql").read_text(encoding="utf-8") == stage_schema.source_columns_sql(
-        "r1", "/data/sync/r1/_columns.csv")
+        "r1", "/data/sync/r1/_columns.csv", columns_records)
     assert (folder / "schema.sql").read_text(encoding="utf-8") == stage_schema.schema_sql("r1")
-    expected = stage_schema.load_sql(tss.batch(patient_ids=(1001, 1002)), tss.source_schema(), {})
+    pm_files = tss.files(tss.pm_headers(), PM_RECORDS)
+    pm_files["ref__columns"] = stage_schema.CsvFile(tuple(tss.HEADER), columns_records)
+    expected = stage_schema.load_sql(tss.batch(patient_ids=(1001, 1002), pm=pm_files, ehr=tss.files(tss.EHR_HEADERS, 3)),
+                                     tss.source_schema(), {})
     assert (folder / "load.sql").read_text(encoding="utf-8") == expected
     assert not any(SECRET in p.read_text(encoding="utf-8") for p in folder.glob("*.sql"))
+    assert SECRET not in (folder / "manifest.json").read_text(encoding="utf-8")
+
+
+def test_box_program_rewrites_crlf_ehr_files_so_the_last_field_loads_clean(tmp_path):
+    """The runner's CRLF files would leave a trailing CR in every last field under ROWTERMINATOR 0x0a."""
+    folder = _prepared(tmp_path)
+    assert (folder / "ehr" / "EHR_S05_vitals_B.csv").read_bytes() == EHR_LF
+    rewritten = (folder / "ehr" / "EHR_S01_problems.csv").read_bytes()
+    assert b"\r" not in rewritten and rewritten.count(b"\n") == 1 + EHR_RECORDS
+    sql = (folder / "load.sql").read_text(encoding="utf-8")
+    assert "IF (SELECT COUNT_BIG(*) FROM land.[ehr_s05_vitals_b]) <> 3 THROW 50003, " \
+           "N'@@ERROR=LOAD_FILE_ROWS TABLE=ehr_s05_vitals_b', 1;" in sql
+    assert f"FROM land.[PatientVisit]) <> {PM_RECORDS} THROW 50003" in sql
+
+
+def test_box_program_rewrites_pm_files_unchanged_in_content_and_keeps_long_values(tmp_path):
+    folder = _box_folder(tmp_path)
+    long_text = "y" * 200_000  # over the csv module's default field limit
+    _write_csv(folder / "pm" / "Employer.csv", [["EmployerId", "Name"], ["1", long_text], ["2", ""], ["3", r"\N"]])
+    assert _run_program(script(), folder, "prepare").returncode == 0
+    assert (folder / "pm" / "Employer.csv").read_bytes() == f'EmployerId,Name\n1,{long_text}\n2,\n3,\\N\n'.encode()
+    assert json.loads((folder / "manifest.json").read_text(encoding="utf-8"))["pm"]["Employer"]["records"] == 3
+
+
+@pytest.mark.parametrize("change, marker", [
+    (lambda f: (f / "pm" / "PatientRace.csv").unlink(), "@@ERROR=LOAD_FILE_SET TABLE=PatientRace"),
+    (lambda f: (f / "pm" / "notes.txt").write_text(SECRET, encoding="utf-8"), "@@ERROR=LOAD_FILE_SET TABLE=notes.txt"),
+    (lambda f: [p.unlink() for p in (f / "ehr").iterdir()], "@@ERROR=LOAD_FILE_SET TABLE=ehr"),
+    (lambda f: (f / "pm" / "Employer.csv").write_text("EmployerId,Name\n1\n", encoding="utf-8"),
+     "@@ERROR=LOAD_FILE_SHAPE TABLE=Employer"),
+    (lambda f: (f / "pm" / "Employer.csv").write_text("", encoding="utf-8"), "@@ERROR=LOAD_FILE_SHAPE TABLE=Employer"),
+    (lambda f: _write_csv(f / "pm" / "ref__columns.csv", [["TABLE_NAME", "COLUMN_NAME"], ["T", "A"]]),
+     "@@ERROR=STAGE_COLUMNS_INVALID"),
+])
+def test_box_program_prepare_refuses_a_batch_it_cannot_load_exactly(tmp_path, change, marker):
+    folder = _box_folder(tmp_path)
+    change(folder)
+    done = _run_program(script(), folder, "prepare")
+    assert (done.returncode, done.stdout.strip(), done.stderr) == (2, marker, "")
+    assert not (folder / "manifest.json").exists() and SECRET not in done.stdout
+
+
+def test_box_program_accepts_an_empty_ehr_prefix_when_none_was_expected(tmp_path):
+    folder = _prepared(tmp_path, script(expect_ehr=False), ehr=False)
+    assert "ehr." not in (folder / "load.sql").read_text(encoding="utf-8")
 
 
 def test_load_batch_is_delete_then_insert_in_one_transaction(tmp_path):
-    folder, text = _box_folder(tmp_path), script()
-    assert _run_program(text, folder, "load").returncode == 0
-    sql = (folder / "load.sql").read_text(encoding="utf-8")
+    sql = (_prepared(tmp_path) / "load.sql").read_text(encoding="utf-8")
     assert sql.count("BEGIN TRANSACTION;") == 1 and sql.count("COMMIT TRANSACTION;") == 1
     assert sql.index("SET XACT_ABORT ON;") < sql.index("BEGIN TRANSACTION;")
     begin, commit = sql.index("BEGIN TRANSACTION;"), sql.index("COMMIT TRANSACTION;")
@@ -415,6 +489,7 @@ def test_load_batch_is_delete_then_insert_in_one_transaction(tmp_path):
 
 def test_box_program_reports_drift_as_a_marker_and_writes_no_load_script(tmp_path):
     folder = _box_folder(tmp_path)
+    assert _run_program(script(), folder, "prepare").returncode == 0
     with open(folder / "schema.tsv", "a", encoding="utf-8") as fh:
         fh.write("E\tdbo.PatientVisit\tPatientVisitId\t1\tint\t\t10\t0\t\tYES\n")  # staging lacks PatientProfileId
     done = _run_program(script(), folder, "load")
@@ -422,25 +497,12 @@ def test_box_program_reports_drift_as_a_marker_and_writes_no_load_script(tmp_pat
     assert not (folder / "load.sql").exists() and SECRET not in done.stdout + done.stderr
 
 
-def test_box_program_rejects_a_malformed_columns_file(tmp_path):
-    folder = _box_folder(tmp_path)
-    _write_csv(tmp_path / "r1" / "_columns.csv", [["TABLE_NAME", "COLUMN_NAME"], ["T", "A"]])
-    done = _run_program(script(), folder, "columns")
-    assert (done.returncode, done.stdout.strip()) == (2, "@@ERROR=STAGE_COLUMNS_INVALID")
-
-
 def test_box_program_unexpected_failure_reports_the_exception_class_only(tmp_path):
     folder = _box_folder(tmp_path)
+    assert _run_program(script(), folder, "prepare").returncode == 0
     (folder / "schema.tsv").unlink()
     done = _run_program(script(), folder, "load")
     assert (done.returncode, done.stdout.strip(), done.stderr) == (2, "@@ERROR=BUILD_FAILED TYPE=FileNotFoundError", "")
-
-
-def test_box_program_refuses_files_it_does_not_know(tmp_path):
-    folder = _box_folder(tmp_path)
-    (folder / "pm" / "notes.txt").write_text(SECRET, encoding="utf-8")
-    done = _run_program(script(), folder, "load")
-    assert (done.returncode, done.stdout.strip()) == (2, "@@ERROR=STAGE_UNEXPECTED_FILE TABLE=notes.txt")
 
 
 # ---------- load_batch and its markers ----------
@@ -495,12 +557,26 @@ def test_load_batch_twice_sends_the_same_script():
     assert first == second and ssm.sent[0]["Parameters"] == ssm.sent[1]["Parameters"]
 
 
+def test_load_batch_keeps_its_positional_signature_and_takes_expect_ehr_by_keyword():
+    ssm = FakeSsm([_status("Success", markers())])
+    b, _ = _box(ssm)
+    b.load_batch("acme", "r1", "b0001", [1001], True)
+    b.load_batch("acme", "r1", "b0001", [1001], True, expect_ehr=False)
+    assert [decoded(s["Parameters"]["commands"][0])[1]["expect_ehr"] for s in ssm.sent] == [True, False]
+    with pytest.raises(BoxError, match="BAD_PARAMS"):
+        b.load_batch("acme", "r1", "b0001", [1001], True, expect_ehr="no")
+
+
 @pytest.mark.parametrize("marker, code, table, detail", [
     ("@@ERROR=STAGE_SCHEMA_DRIFT TABLE=PatientVisit", "STAGE_SCHEMA_DRIFT", "PatientVisit", ""),
     ("@@ERROR=LOAD_ROW_MISMATCH TABLE=Employer", "LOAD_ROW_MISMATCH", "Employer", ""),
     ("@@ERROR=SQL_FAILED MSG=4864", "SQL_FAILED", "", "MSG=4864"),
     ("@@ERROR=BUILD_FAILED TYPE=FileNotFoundError", "BUILD_FAILED", "", "TYPE=FileNotFoundError"),
     ("@@ERROR=S3_COPY_FAILED", "S3_COPY_FAILED", "", ""),
+    ("@@ERROR=LOAD_CONVERSION TABLE=PatientVisit", "LOAD_CONVERSION", "PatientVisit", ""),
+    ("@@ERROR=LOAD_FILE_ROWS TABLE=ehr_s01_problems", "LOAD_FILE_ROWS", "ehr_s01_problems", ""),
+    ("@@ERROR=LOAD_FILE_SET TABLE=ehr", "LOAD_FILE_SET", "ehr", ""),
+    ("@@ERROR=PYTHON_TOO_OLD", "PYTHON_TOO_OLD", "", ""),
     ("TESTPATIENT", "SSM_FAILED", "", ""),
 ])
 def test_load_batch_failure_maps_the_box_marker_to_a_typed_error(marker, code, table, detail):

@@ -58,8 +58,11 @@ DATABASE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 MAX_ID_CHARS = 64           # stage.batch_log run_id / batch_id
 
 # Appended to stage_schema.py to make the program run on the box (python3 -I build.py <mode> <params>, in the batch
-# folder): reads CSV headers and schema text only, writes columns.sql / schema.sql / load.sql. A failure prints one
-# '@@ERROR=<code> [TABLE=<name>]' line (or the exception class name), never a traceback, and exits 2.
+# folder). prepare: checks the file set, rewrites every downloaded file in place as LF-terminated, minimally quoted CSV
+# (the runner's EHR files end lines with CRLF; BULK INSERT splits on LF) while counting its data records - streamed, one
+# record at a time - and writes manifest.json (headers and counts), columns.sql and schema.sql. load: manifest.json +
+# schema.tsv -> load.sql. A failure prints one '@@ERROR=<code> [TABLE=<name>]' line (or the exception class name), never
+# a traceback, and exits 2. Reads only headers and schema text into memory; values only pass through.
 DRIVER = r'''
 
 # ---------- box driver (appended by oregon_sync/controller/box.py) ----------
@@ -67,22 +70,38 @@ import base64 as _base64
 import csv as _csv
 import json as _json
 import os as _os
+import re as _re
 import sys as _sys
 
-_SAFE = re.compile(r"[A-Za-z0-9_.-]+")
+_SAFE = _re.compile(r"[A-Za-z0-9_.-]+")
+_csv.field_size_limit(2 ** 31 - 1)  # document text and notes can exceed the 128 KB default
 
 
-def _header(path):
-    with open(path, encoding="utf-8", newline="") as fh:
-        return next(_csv.reader(fh), [])
-
-
-def _headers(folder):
+def _stems(folder):
     names = sorted(_os.listdir(folder))
     unknown = [n for n in names if not n.endswith(".csv")]
     if unknown:
-        raise StageSchemaError("STAGE_UNEXPECTED_FILE", unknown[0])
-    return {n[:-len(".csv")]: _header(_os.path.join(folder, n)) for n in names}
+        raise StageSchemaError("LOAD_FILE_SET", unknown[0])
+    return [n[:-len(".csv")] for n in names]
+
+
+def _rewrite(folder, stem):
+    # The file again as LF-terminated, minimally quoted CSV, same values; (header, data records).
+    path = _os.path.join(folder, stem + ".csv")
+    with open(path, encoding="utf-8", newline="") as src, open(path + ".tmp", "w", encoding="utf-8", newline="") as dst:
+        rows, out = _csv.reader(src), _csv.writer(dst, lineterminator="\n", quoting=_csv.QUOTE_MINIMAL)
+        header = next(rows, None)
+        if not header:
+            raise StageSchemaError("LOAD_FILE_SHAPE", stem)
+        out.writerow(header)
+        records = 0
+        for row in rows:
+            if len(row) != len(header):
+                raise StageSchemaError("LOAD_FILE_SHAPE", stem)
+            out.writerow(row)
+            records += 1
+    _os.replace(path + ".tmp", path)
+    return {"header": header, "records": records}
 
 
 def _write(path, text):
@@ -90,22 +109,34 @@ def _write(path, text):
         fh.write(text)
 
 
+def _prepare(p):
+    pm, ehr = _stems("pm"), _stems("ehr")
+    check_file_set(pm, ehr, p["include_reference"], p["expect_ehr"])
+    manifest = {"pm": {s: _rewrite("pm", s) for s in pm}, "ehr": {s: _rewrite("ehr", s) for s in ehr}}
+    if p["include_reference"]:
+        with open("pm/ref__columns.csv", encoding="utf-8", newline="") as fh:
+            parse_columns(_csv.reader(fh))
+        _write("columns.sql", source_columns_sql(p["run_id"], p["columns"], manifest["pm"]["ref__columns"]["records"]))
+    _write("schema.sql", schema_sql(p["run_id"]))
+    _write("manifest.json", _json.dumps(manifest))
+
+
+def _load(p):
+    with open("manifest.json", encoding="utf-8") as fh:
+        manifest = _json.load(fh)
+    files = {k: {s: CsvFile(tuple(f["header"]), f["records"]) for s, f in v.items()} for k, v in manifest.items()}
+    with open("schema.tsv", encoding="utf-8") as fh:
+        source, existing = parse_schema(fh)
+    batch = BatchFiles(p["run_id"], p["batch_id"], tuple(p["patient_ids"]), p["folder"], files["pm"], files["ehr"],
+                       p["include_reference"], p["expect_ehr"])
+    _write("load.sql", load_sql(batch, source, existing))
+
+
 def _main(mode, encoded):
     p = _json.loads(_base64.b64decode(encoded))
-    if mode == "columns":
-        with open("../_columns.csv", encoding="utf-8", newline="") as fh:
-            parse_columns(_csv.reader(fh))
-        _write("columns.sql", source_columns_sql(p["run_id"], p["columns"]))
-    elif mode == "schema":
-        _write("schema.sql", schema_sql(p["run_id"]))
-    elif mode == "load":
-        with open("schema.tsv", encoding="utf-8") as fh:
-            source, existing = parse_schema(fh)
-        batch = BatchFiles(p["run_id"], p["batch_id"], tuple(p["patient_ids"]), p["folder"], _headers("pm"),
-                           _headers("ehr"), p["include_reference"])
-        _write("load.sql", load_sql(batch, source, existing))
-    else:
+    if mode not in ("prepare", "load"):
         raise StageSchemaError("STAGE_BAD_MODE")
+    (_prepare if mode == "prepare" else _load)(p)
     return 0
 
 
@@ -130,9 +161,9 @@ class BoxError(RuntimeError):
 
 @dataclass(frozen=True)
 class LoadCount:
-    landed: int   # data rows in the file
+    landed: int   # data records the box counted in the rewritten file; the landing table was checked to hold exactly these
     loaded: int   # rows inserted into staging
-    nulled: int   # non-empty values that did not convert to the staging type (now NULL), summed over columns
+    nulled: int   # values that did not convert (always 0 in a committed load: one fails the batch, LOAD_CONVERSION)
 
 
 class Ssm(Protocol):
@@ -171,7 +202,7 @@ def _b64(data: bytes) -> str:
 
 
 def _checked(client: str, run_id: str, batch_id: str, patient_profile_ids: Sequence[int], include_reference: bool,
-             bucket: str, stage_db: str) -> list[int]:
+             expect_ehr: bool, bucket: str, stage_db: str) -> list[int]:
     """Every value that goes into the shell / SQL text, validated; the sorted distinct patient ids."""
     for name, value in (("client", client), ("run_id", run_id), ("batch_id", batch_id)):
         if not keys.is_id(value) or len(value) > MAX_ID_CHARS:
@@ -179,8 +210,9 @@ def _checked(client: str, run_id: str, batch_id: str, patient_profile_ids: Seque
     for name, value, pattern in (("bucket", bucket, BUCKET), ("stage_db", stage_db, DATABASE)):
         if not isinstance(value, str) or not pattern.fullmatch(value):
             raise BoxError("BAD_PARAMS", detail=name)
-    if not isinstance(include_reference, bool):
-        raise BoxError("BAD_PARAMS", detail="include_reference")
+    for name, value in (("include_reference", include_reference), ("expect_ehr", expect_ehr)):
+        if not isinstance(value, bool):
+            raise BoxError("BAD_PARAMS", detail=name)
     ids = patient_profile_ids
     if not isinstance(ids, (list, tuple)) or not ids or any(type(i) is not int or not 0 < i < 2 ** 63 for i in ids):
         raise BoxError("BAD_PARAMS", detail="patient_profile_ids")
@@ -188,22 +220,25 @@ def _checked(client: str, run_id: str, batch_id: str, patient_profile_ids: Seque
 
 
 def load_script(bucket: str, client: str, run_id: str, batch_id: str, patient_profile_ids: Sequence[int],
-                include_reference: bool, stage_db: str) -> str:
-    """The one shell script that loads a batch on the box (as root, through SSM): download the batch's pm/ and ehr/ files
-    into a private folder removed on exit, gunzip, (first batch: refresh the run's source schema), build load.sql with
-    the shipped program and run it with sqlcmd -b; prints only the '@@' markers. Holds ids, table names and patient ids."""
-    ids = _checked(client, run_id, batch_id, patient_profile_ids, include_reference, bucket, stage_db)
+                include_reference: bool, stage_db: str, expect_ehr: bool = True) -> str:
+    """The one shell script that loads a batch on the box (as root, through SSM): take the load lock, remove stale batch
+    folders (a killed load never ran its trap), download the batch's pm/ and ehr/ files into a private folder removed on
+    exit, gunzip, let the shipped program check the file set and rewrite + count every file, (first batch: refresh the
+    run's source schema), build load.sql and run it with sqlcmd -b; prints only the '@@' markers. Holds ids, table names
+    and patient ids."""
+    ids = _checked(client, run_id, batch_id, patient_profile_ids, include_reference, expect_ehr, bucket, stage_db)
     prefix = f"s3://{bucket}/{keys.batch_prefix(client, run_id, batch_id)}"
     params = {"run_id": run_id, "batch_id": batch_id, "patient_ids": ids, "include_reference": include_reference,
-              "folder": f"{SYNC_ROOT}/{run_id}/{batch_id}", "columns": f"{SYNC_ROOT}/{run_id}/_columns.csv"}
+              "expect_ehr": expect_ehr, "folder": f"{SYNC_ROOT}/{run_id}/{batch_id}",
+              "columns": f"{SYNC_ROOT}/{run_id}/_columns.csv"}
     code = _b64(gzip.compress(program().encode("utf-8"), mtime=0))
     sqlcmd = f'{SQLCMD} -b -x -I -d {stage_db} -h -1 -W -i "$1" > "$2" 2>&1'
     on_error = ('m=$(grep -m1 -oE "^@@ERROR=[A-Z_]+( TABLE=[A-Za-z0-9_]+)?" "$2" || true); [ -n "$m" ] && fail "${m#@@ERROR=}"; '
                 'n=$(grep -m1 -o "Msg [0-9]*" "$2" | tr -dc 0-9 || true); fail "SQL_FAILED MSG=${n:-0}"')
     exclude = "" if include_reference else " --exclude 'ref_*'"
-    reference = [f'install -m 0640 -o root -g mssql "$D/pm/ref__columns.csv" "$R/_columns.csv" '
-                 '|| fail "STAGE_FILE_MISSING TABLE=ref__columns"'] if include_reference else []
-    columns = ['python3 -I build.py columns "$P"', "sql columns.sql columns.out"] if include_reference else []
+    reference = ['install -m 0640 -o root -g mssql pm/ref__columns.csv "$R/_columns.csv" '
+                 '|| fail "LOAD_FILE_SET TABLE=ref__columns"'] if include_reference else []
+    columns = ["sql columns.sql columns.out"] if include_reference else []
     return "\n".join([
         "set -euo pipefail",
         "umask 077",
@@ -215,20 +250,21 @@ def load_script(bucket: str, client: str, run_id: str, batch_id: str, patient_pr
         'install -d -m 0750 -o root -g mssql "$S" "$R"',
         'exec 9> "$S/.load.lock"',  # one load at a time, also across a controller restart mid-load
         f"flock -w {LOCK_WAIT_S} 9 || fail BOX_BUSY",
-        'rm -rf -- "$D"',
+        'find "$S" -mindepth 2 -maxdepth 2 -type d -exec rm -rf -- {} +',  # every batch folder: PHI of killed loads too
         "trap 'rm -rf -- \"$D\"' EXIT",
         'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"',
         f'aws s3 cp --recursive --only-show-errors{exclude} "{prefix}pm/" "$D/pm/" || fail S3_COPY_FAILED',
         f'aws s3 cp --recursive --only-show-errors "{prefix}ehr/" "$D/ehr/" || fail S3_COPY_FAILED',
         "find \"$D\" -type f -name '*.csv.gz' -exec gunzip -f -- {} + || fail GUNZIP_FAILED",
-        *reference,
-        'chown -R mssql:mssql "$D"',
         'cd "$D"',
         f"echo {code} | base64 -d | gunzip > build.py",
         f"P={_b64(json.dumps(params, separators=(',', ':')).encode('ascii'))}",
+        "python3 -c 'import sys; sys.exit(sys.version_info < (3, 10))' || fail PYTHON_TOO_OLD",
+        'python3 -I build.py prepare "$P"',
+        *reference,
+        'chown -R mssql:mssql "$D"',  # BULK INSERT reads the rewritten files as the mssql user
         SA_ENV,
         *columns,
-        'python3 -I build.py schema "$P"',
         "sql schema.sql schema.tsv",
         'python3 -I build.py load "$P"',
         "sql load.sql load.out",
@@ -329,11 +365,13 @@ class Box:
     # ---- load ----
 
     def load_batch(self, client: str, run_id: str, batch_id: str, patient_profile_ids: Sequence[int],
-                   include_reference: bool) -> dict[str, LoadCount]:
+                   include_reference: bool, expect_ehr: bool = True) -> dict[str, LoadCount]:
         """Load one extract batch into the staging database in one transaction (see load_script and
         stage_schema.load_sql). Idempotent: loading the same batch again replaces the same rows. A failure on the box
-        raises BoxError with the box's code and table (STAGE_SCHEMA_DRIFT, LOAD_ROW_MISMATCH, SQL_FAILED, ...)."""
-        script = load_script(self.bucket, client, run_id, batch_id, patient_profile_ids, include_reference, self.stage_db)
+        raises BoxError with the box's code and table (LOAD_FILE_SET, LOAD_FILE_ROWS, LOAD_CONVERSION, STAGE_SCHEMA_DRIFT,
+        SQL_FAILED, ...). expect_ehr=False: the batch's EHR step had nothing to extract, so no EHR file is required."""
+        script = load_script(self.bucket, client, run_id, batch_id, patient_profile_ids, include_reference, self.stage_db,
+                             expect_ehr)
         try:
             out = self.run_script(script, LOAD_TIMEOUT_S, f"oregon-sync stage load {run_id} {batch_id}"[:100])
         except BoxError as exc:
