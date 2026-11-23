@@ -21,7 +21,8 @@ RUN_STATUSES = (
 STEPS = ("pm", "ehr", "attachments")
 STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
 PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
-MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id"}
+MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id"}
+RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
 BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark")
 
 _ID = re.compile(r"^[A-Za-z0-9_.-]+$")
@@ -143,8 +144,8 @@ def validate_run(run: Run) -> None:
         _check_id(command_id)
     if not {*run.bootstrap.values(), *run.bootstrap_attempts, *run.bootstrap_done} <= set(BOOTSTRAP_KINDS):
         raise StateError("BAD_KIND", f"bootstrap kinds must be in {list(BOOTSTRAP_KINDS)}")
-    if not set(run.pending_marks) <= set(MARK_ATTRIBUTES):
-        raise StateError("BAD_MARK", f"pending marks must be in {sorted(MARK_ATTRIBUTES)}")
+    if not set(run.pending_marks) <= set(RUN_MARKS):
+        raise StateError("BAD_MARK", f"pending marks must be in {list(RUN_MARKS)}")
 
 
 def validate_batch(batch: Batch) -> None:

@@ -103,6 +103,12 @@ def test_start_run_refused_while_active_exits_2_one_line(fakes, capsys):
     assert captured.err.strip().splitlines() == ["start-run refused: RUN_ACTIVE"] and captured.out == ""
 
 
+def test_start_run_refused_after_migration_done_exits_2_one_line(fakes, capsys):
+    fakes.state.marks["migration_done"] = "R20261101000000"
+    assert cli(fakes, "start-run", "--phase", "migration") == 2
+    assert capsys.readouterr().err.strip().splitlines() == ["start-run refused: MIGRATION_DONE"]
+
+
 def test_start_run_delta_not_available_yet(capsys):
     assert m.main(["start-run", "--phase", "delta"], environ=ENV, wire=lambda s: pytest.fail("must not wire")) == 2
     assert capsys.readouterr().err.strip().splitlines() == ["start-run refused: phase delta is not available yet"]

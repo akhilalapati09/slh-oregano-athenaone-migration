@@ -72,6 +72,7 @@ def test_run_whole_second_times_come_back_as_float():
     ({"bootstrap_attempts": {"mail": 1}}, "BAD_KIND"),
     ({"bootstrap_done": ("ping", "changed_ehr")}, "BAD_KIND"),
     ({"pending_marks": {"box": "x"}}, "BAD_MARK"),
+    ({"pending_marks": {"migration_done": "r1"}}, "BAD_MARK"),
 ])
 def test_validate_run_rejects_bad_controller_fields(change, code):
     with pytest.raises(StateError) as err:
@@ -120,3 +121,4 @@ def test_keys_reject_free_text():
     assert err.value.code == "BAD_MARK"
     assert run_key("r-1_a.b") == ("RUN#r-1_a.b", "META")
     assert mark_key("ehr") == ("MARK#ehr", "STATE")
+    assert mark_key("migration_done") == ("MARK#migration_done", "STATE")

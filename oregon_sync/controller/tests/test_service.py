@@ -56,13 +56,34 @@ def test_start_run_refuses_while_active_run_owns_agent(env):
     assert len(env.state.runs) == 1 and len(env.queue.sent) == 4
 
 
-@pytest.mark.parametrize("status", ["delivered", "empty", "failed", "awaiting_approval"])
-def test_start_run_allowed_after_terminal_run(env, status):
+def test_new_migration_run_allowed_after_one_failed_before_building(env):
     first = env.controller().start_run(None)
-    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status=status)
+    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status="failed")
     env.clock.t += 60
     second = env.controller().start_run(None)
     assert env.state.active == second.run_id != first.run_id
+    assert "migration_done" not in env.state.marks
+
+
+@pytest.mark.parametrize("status", ["building", "awaiting_approval", "delivered", "empty"])
+def test_start_run_refused_once_the_migration_reached_building(env, status):
+    first = env.controller().start_run(None)        # pointer only, no mark: the crash gap before the mark is written
+    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status=status)
+    env.clock.t += 60
+    with pytest.raises(ControllerError) as err:
+        env.controller().start_run(None)
+    assert err.value.code == "MIGRATION_DONE"
+    assert len(env.state.runs) == 1 and len(env.queue.sent) == 4
+
+
+def test_start_run_refused_while_migration_done_mark_is_set(env):
+    env.state.runs["R20261201000000"] = Run("R20261201000000", "delta", "failed", None, "2026-12-01T00:00:00Z", 2)
+    env.state.active = "R20261201000000"            # a later (delta) run owns the pointer now
+    env.state.marks["migration_done"] = "R20261101000000"
+    with pytest.raises(ControllerError) as err:
+        env.controller().start_run(None)
+    assert err.value.code == "MIGRATION_DONE"
+    assert env.state.active == "R20261201000000" and env.queue.sent == []
 
 
 def test_start_run_send_failure_is_repaired_by_same_id_resend(env):
@@ -95,7 +116,7 @@ def start_run_during_long_poll(env, other) -> None:
     env.queue.receive = receive_after_start
 
 
-@pytest.mark.parametrize("previous", [None, "failed", "awaiting_approval"])
+@pytest.mark.parametrize("previous", [None, "failed"])
 def test_results_of_a_run_started_during_the_long_poll_are_applied(env, previous):
     if previous is not None:
         env.state.runs["R20261101000000"] = Run("R20261101000000", "migration", previous, None, "2026-11-01T00:00:00Z", 3)
@@ -223,6 +244,19 @@ def test_stage_seam_calls_registered_stages_and_persists_their_run(env):
     assert calls == ["loading"] and run_of(env).status == "building" and run_of(env).load_id == "L001"
     ctl.tick()
     assert calls == ["loading", "building"] and run_of(env).status == "awaiting_approval"
+
+
+def test_migration_done_mark_written_before_the_run_reaches_building(env):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()                                      # all verified, no stage yet: the run waits in loading
+    staged = env.controller({"loading": lambda run: dataclasses.replace(run, status="building")})
+    env.state.stale_on.add("put_run")               # the stage's run write loses once; the flag is already written
+    staged.tick()
+    run_id = env.state.active
+    assert run_of(env).status == "loading" and env.state.marks == {"migration_done": run_id}
+    staged.tick()                                   # the stage runs again and the run converges to building
+    assert run_of(env).status == "building" and env.state.marks == {"migration_done": run_id}
 
 
 def test_without_a_stage_the_run_waits_in_loading_and_logs_once(env, caplog):
