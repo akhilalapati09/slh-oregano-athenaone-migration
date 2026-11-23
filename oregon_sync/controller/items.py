@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, TypeVar
 
@@ -89,6 +90,11 @@ class Load:
 def bump(obj: _T) -> _T:
     """The object with version + 1: the new value to write after reading `obj` at its current version."""
     return replace(obj, version=obj.version + 1)
+
+
+def utc_iso(epoch: float) -> str:
+    """The stored time format (started_at, approved_at, command issued_at): UTC to the second, 'Z' suffix."""
+    return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 # ---- keys ---------------------------------------------------------------------------------------------------------------------

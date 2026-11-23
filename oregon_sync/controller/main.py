@@ -8,7 +8,7 @@ Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BU
 SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE and AWS_REGION. Command output goes to stdout, logs to stderr (ids, counts, codes and
 exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused request or configuration error,
 3 agent silent (the run is agent_unavailable; the next `run` resumes it).
-build_controller is the only place that builds AWS clients."""
+build_app is the only place that builds AWS clients."""
 from __future__ import annotations
 
 import argparse
@@ -24,7 +24,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from oregon_sync.common.protocol import Command, encode
-from oregon_sync.controller.service import WAIT_S, Controller, ControllerError, Message
+from oregon_sync.controller.operator import ControllerError, Operator
+from oregon_sync.controller.service import WAIT_S, Controller, Message
 from oregon_sync.controller.state import StateStore
 
 log = logging.getLogger("oregon_sync.controller")
@@ -111,48 +112,56 @@ class S3Objects:
         return self._s3.head_object(**kwargs)
 
 
-def build_controller(settings: Settings) -> Controller:
+@dataclass(frozen=True)
+class App:
+    controller: Controller  # the loop and start-run (queue access)
+    operator: Operator      # status, approve-load, ... (state and objects only)
+
+
+def build_app(settings: Settings) -> App:
     """Real AWS clients (task role credentials, timeouts, standard retries); stages are registered here from M5 on."""
     import boto3
     from botocore.config import Config
 
     session = boto3.session.Session(region_name=settings.region)
     sqs, s3, ddb = (session.client(name, config=Config(**AWS_TIMEOUTS)) for name in ("sqs", "s3", "dynamodb"))
-    return Controller(StateStore(ddb, settings.state_table), SqsQueue(sqs, settings.command_queue_url, settings.result_queue_url),
-                      S3Objects(s3, settings.bucket), settings.client, settings.bucket, time.time, lambda: uuid.uuid4().hex, {})
+    state, objects = StateStore(ddb, settings.state_table), S3Objects(s3, settings.bucket)
+    queue = SqsQueue(sqs, settings.command_queue_url, settings.result_queue_url)
+    controller = Controller(state, queue, objects, settings.client, settings.bucket, time.time, lambda: uuid.uuid4().hex, {})
+    return App(controller, Operator(state, objects, settings.client, time.time))
 
 
 # ---- sub-commands -------------------------------------------------------------------------------------------------------------
 
-def _run(ctl: Controller, args: argparse.Namespace) -> int:
+def _run(app: App, args: argparse.Namespace) -> int:
     """Until SIGTERM (ECS stop): the current tick finishes (at most one WAIT_S long poll plus its work), then exit 0."""
     stop = threading.Event()
     previous = signal.signal(signal.SIGTERM, lambda signum, frame: stop.set())
     try:
         log.info("controller_started wait_s=%d", WAIT_S)
-        return ctl.run_forever(stop.is_set)
+        return app.controller.run_forever(stop.is_set)
     finally:
         signal.signal(signal.SIGTERM, previous)
 
 
-def _start_run(ctl: Controller, args: argparse.Namespace) -> int:
-    run = ctl.start_run(args.manifest_sha256)
+def _start_run(app: App, args: argparse.Namespace) -> int:
+    run = app.controller.start_run(args.manifest_sha256)
     print(f"started run={run.run_id}")
     return 0
 
 
-def _status(ctl: Controller, args: argparse.Namespace) -> int:
-    for line in ctl.status(args.run):
+def _status(app: App, args: argparse.Namespace) -> int:
+    for line in app.operator.status(args.run):
         print(line)
     return 0
 
 
-def _approve_load(ctl: Controller, args: argparse.Namespace) -> int:
-    print(f"approved load={args.load_id} files={ctl.approve_load(args.load_id, args.by)}")
+def _approve_load(app: App, args: argparse.Namespace) -> int:
+    print(f"approved load={args.load_id} files={app.operator.approve_load(args.load_id, args.by)}")
     return 0
 
 
-COMMANDS: dict[str, Callable[[Controller, argparse.Namespace], int]] = {
+COMMANDS: dict[str, Callable[[App, argparse.Namespace], int]] = {
     "run": _run, "start-run": _start_run, "status": _status, "approve-load": _approve_load,
 }
 
@@ -185,7 +194,7 @@ def _setup_logging() -> logging.Handler:
 
 
 def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = None,
-         wire: Callable[[Settings], Controller] = build_controller) -> int:
+         wire: Callable[[Settings], App] = build_app) -> int:
     args = _parser().parse_args(argv)
     if args.command == "start-run" and args.phase == "delta":
         print("start-run refused: phase delta is not available yet", file=sys.stderr)  # M6
@@ -198,19 +207,19 @@ def main(argv: Sequence[str] | None = None, environ: Mapping[str, str] | None = 
         handler.close()
 
 
-def _dispatch(args: argparse.Namespace, environ: Mapping[str, str], wire: Callable[[Settings], Controller]) -> int:
+def _dispatch(args: argparse.Namespace, environ: Mapping[str, str], wire: Callable[[Settings], App]) -> int:
     try:
         settings = load_env(environ)
     except SettingsError as exc:
         print(f"Controller not started: {exc}", file=sys.stderr)
         return 2
     try:
-        ctl = wire(settings)
+        app = wire(settings)
     except Exception as exc:  # noqa: BLE001 - e.g. ImportError for a missing package; class name only
         log.error("controller_not_wired code=%s", type(exc).__name__)
         return 2
     try:
-        return COMMANDS[args.command](ctl, args)
+        return COMMANDS[args.command](app, args)
     except ControllerError as exc:
         print(f"{args.command} refused: {exc.code}", file=sys.stderr)
         return 2

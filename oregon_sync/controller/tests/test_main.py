@@ -1,5 +1,5 @@
 """Unit tests for oregon_sync/controller/main.py: environment loading, the sub-commands and the boto3 adapters. The controller is
-wired to the in-memory fakes of test_service; boto3 clients are stubbed (botocore Stubber) or built but never called.
+wired to the in-memory fakes of tests/fakes.py; boto3 clients are stubbed (botocore Stubber) or built but never called.
 Synthetic values only.
    py -m pytest oregon_sync/controller/tests/test_main.py -q"""
 from __future__ import annotations
@@ -17,7 +17,8 @@ from oregon_sync.common.protocol import Command, encode
 from oregon_sync.controller import main as m
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.items import Load
-from oregon_sync.controller.tests.test_service import (
+from oregon_sync.controller.operator import Operator
+from oregon_sync.controller.tests.fakes import (
     BUCKET, CLIENT, Clock, FakeAgent, FakeObjects, FakeQueue, FakeState, Ids, patients_csv_gz,
 )
 
@@ -41,12 +42,15 @@ def _restore_logging():
 @pytest.fixture
 def fakes():
     state, queue, objects = FakeState(), FakeQueue(), FakeObjects()
-    controller = svc.Controller(state, queue, objects, CLIENT, BUCKET, Clock(), Ids(), {})
-    return dataclasses.make_dataclass("Fakes", ["state", "queue", "objects", "controller"])(state, queue, objects, controller)
+    clock = Clock()
+    controller = svc.Controller(state, queue, objects, CLIENT, BUCKET, clock, Ids(), {})
+    operator = Operator(state, objects, CLIENT, clock)
+    return dataclasses.make_dataclass("Fakes", ["state", "queue", "objects", "controller", "operator"])(
+        state, queue, objects, controller, operator)
 
 
 def cli(fakes, *argv):
-    return m.main(list(argv), environ=ENV, wire=lambda settings: fakes.controller)
+    return m.main(list(argv), environ=ENV, wire=lambda settings: m.App(fakes.controller, fakes.operator))
 
 
 # ---- environment --------------------------------------------------------------------------------------------------------------
@@ -141,7 +145,7 @@ def test_unexpected_error_exits_1_with_class_name_only(fakes, capsys):
     def broken(run_id):
         raise ValueError("PMX900001 leaked text")
 
-    fakes.controller.status = broken
+    fakes.operator.status = broken
     assert cli(fakes, "status") == 1
     captured = capsys.readouterr()
     assert "ValueError" in captured.err and "PMX" not in captured.err + captured.out
@@ -215,9 +219,11 @@ def test_s3_objects_read_list_copy_head(s3):
     assert objects.head_object(Bucket=BUCKET, Key="a/k1", ChecksumMode="ENABLED")["ContentLength"] == 3
 
 
-def test_build_controller_uses_timeouts_and_region():
-    ctl = m.build_controller(m.load_env(ENV))
+def test_build_app_uses_timeouts_and_region():
+    app = m.build_app(m.load_env(ENV))
+    ctl = app.controller
     clients = [ctl._queue._sqs, ctl._objects._s3, ctl._state._ddb]
+    assert app.operator._state is ctl._state and app.operator._objects is ctl._objects
     for client in clients:
         config = client.meta.config
         assert (config.connect_timeout, config.read_timeout) == (10, 60)
