@@ -25,8 +25,9 @@ def write_csv(path: Path, header, rows) -> Path:
 
 
 def manifest_lines(path: Path) -> list[str]:
+    """The manifest's row lines (after its #key= header line)."""
     with gzip.open(path, "rt", encoding="ascii", newline="") as fh:
-        return fh.read().splitlines()
+        return fh.read().splitlines()[1:]
 
 
 # ---- encoding -----------------------------------------------------------------------------------------------------------------
@@ -87,9 +88,17 @@ def test_preferred_key_used_when_every_row_has_it_else_the_fallback_with_its_not
     blank = [r[:-1] + [""] for r in filled[:1]] + filled[1:]                 # one row without the PM appointment id
     stats = rh.hash_csv(write_csv(tmp_path / "b.csv", header, blank), "appointment_history", spec, tmp_path / "b.gz", tmp_path)
     assert stats.key == ("Client Record Number", "Appointment Date", "Start Time", "Provider Name", "Department")
-    assert stats.note == ("appointment key: composite - a rescheduled appointment will appear as a cancellation plus a new "
-                          "appointment in delta loads until Appointment Record Number 1 carries the PM appointment id")
+    assert stats.note == rh.APPOINTMENT_NOTE and "NOT safe" in stats.note and "duplicate_keys > 0" in stats.note
     assert stats.distinct_keys == 2
+
+
+def test_an_appointment_file_with_duplicate_preferred_keys_also_carries_the_note(tmp_path):
+    spec = rh.ATHENA_FILES["appointment_future"]
+    header = ["Client Record Number", "Appointment Date", "Start Time", "Provider Name", "Department",
+              "Appointment Record Number 1"]
+    rows_ = [["PMX900001", "01/15/2026", "09:00", "DOC A", "NEURO", "5001"]] * 2
+    stats = rh.hash_csv(write_csv(tmp_path / "a.csv", header, rows_), "appointment_future", spec, tmp_path / "a.gz", tmp_path)
+    assert stats.key == ("Appointment Record Number 1",) and stats.duplicate_keys == 1 and stats.note == rh.APPOINTMENT_NOTE
 
 
 @pytest.mark.parametrize("header,body,code", [
@@ -107,6 +116,70 @@ def test_unusable_files_are_refused_with_the_file_name(tmp_path, header, body, c
         rh.hash_csv(path, "demographicsmatch", SPEC, tmp_path / "m.gz", tmp_path)
     assert (err.value.code, err.value.file) == (code, "demographicsmatch")
     assert "TESTPATIENT" not in str(err.value)
+
+
+def test_the_manifest_starts_with_its_key_columns_and_open_manifest_reads_them(tmp_path):
+    data = write_csv(tmp_path / "f.csv", HEADER, rows(3))
+    rh.hash_csv(data, "f", SPEC, tmp_path / "m.csv.gz", tmp_path)
+    first = gzip.decompress((tmp_path / "m.csv.gz").read_bytes()).decode("ascii").splitlines()[0]
+    assert first == '#key=["Client Record Number 1"]'
+    with rh.open_manifest(tmp_path / "m.csv.gz") as (key, lines):
+        assert key == ("Client Record Number 1",)
+        pairs = list(lines)
+    assert [f"{k},{r}" for k, r in pairs] == manifest_lines(tmp_path / "m.csv.gz") and len(pairs) == 3
+
+
+def test_open_manifest_refuses_a_file_without_the_key_line(tmp_path):
+    path = tmp_path / "old.csv.gz"
+    path.write_bytes(gzip.compress(b"ab,cd\n", mtime=0))
+    with pytest.raises(rh.LoadError) as err, rh.open_manifest(path):
+        pass
+    assert err.value.code == "MANIFEST_KEY_MISSING"
+
+
+def test_a_duplicate_header_name_is_refused(tmp_path):
+    path = write_csv(tmp_path / "f.csv", ["Client Record Number 1", "DOB", "DOB"], [["PMX1", "01/15/1970", "x"]])
+    for call in (lambda: rh.hash_csv(path, "demographicsmatch", SPEC, tmp_path / "m.gz", tmp_path),
+                 lambda: rh.count_rows(path, "demographicsmatch")):
+        with pytest.raises(rh.LoadError) as err:
+            call()
+        assert (err.value.code, err.value.file) == ("DUPLICATE_HEADER", "demographicsmatch")
+
+
+def test_a_non_utf8_byte_is_a_csv_encoding_fault(tmp_path):
+    path = tmp_path / "f.csv"
+    path.write_bytes(b"Client Record Number 1,Last Name\r\nPMX1,TESTPATIENT\xff\r\n")
+    with pytest.raises(rh.LoadError) as err:
+        rh.hash_csv(path, "demographicsmatch", SPEC, tmp_path / "m.gz", tmp_path)
+    assert (err.value.code, err.value.file) == ("CSV_ENCODING", "demographicsmatch")
+
+
+def test_fields_beyond_the_default_csv_limit_are_read_and_the_explicit_limit_is_a_parse_fault(tmp_path):
+    assert csv.field_size_limit() == rh.CSV_FIELD_LIMIT >= 16 * 1024 * 1024
+    big = "x" * 200_000                                          # above the csv module's default of 131072
+    path = write_csv(tmp_path / "f.csv", ["Client Record Number 1", "Notes"], [["PMX1", big]])
+    assert rh.hash_csv(path, "f", SPEC, tmp_path / "m.gz", tmp_path).rows == 1
+    previous = csv.field_size_limit(1000)
+    try:
+        with pytest.raises(rh.LoadError) as err:
+            rh.hash_csv(path, "demographicsmatch", SPEC, tmp_path / "m.gz", tmp_path)
+    finally:
+        csv.field_size_limit(previous)
+    assert (err.value.code, err.value.file) == ("CSV_PARSE", "demographicsmatch")
+
+
+def test_quoted_commas_doubled_quotes_and_embedded_line_breaks_are_one_row_each(tmp_path):
+    body = [["PMX1", "a,b"], ["PMX2", 'say "hi"'], ["PMX3", "line one\r\nline two"]]
+    path = write_csv(tmp_path / "f.csv", ["Client Record Number 1", "Notes"], body)
+    stats = rh.hash_csv(path, "f", SPEC, tmp_path / "m.gz", tmp_path)
+    assert stats.rows == 3 and {line.split(",")[1] for line in manifest_lines(tmp_path / "m.gz")} == {
+        rh.row_hash(r) for r in body}
+
+
+def test_a_utf8_bom_is_not_part_of_the_first_header_name(tmp_path):
+    path = tmp_path / "f.csv"
+    path.write_bytes("\ufeffClient Record Number 1,Last Name\r\nPMX1,TESTPATIENT\r\n".encode("utf-8"))
+    assert rh.hash_csv(path, "f", SPEC, tmp_path / "m.gz", tmp_path).key == ("Client Record Number 1",)
 
 
 def test_count_rows_of_an_unhashed_file(tmp_path):

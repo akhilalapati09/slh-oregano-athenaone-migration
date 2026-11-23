@@ -12,12 +12,13 @@ import logging
 import tempfile
 
 import pytest
+from botocore.exceptions import ClientError
 
 from oregon_sync.common import keys
 from oregon_sync.controller import loads, row_hash
 from oregon_sync.controller.items import Batch, Load, Run
 from oregon_sync.controller.stages import StageContext
-from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, FakeBox
+from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, FakeBox, patients_csv_gz
 
 RUN_ID = "R20261123120000"
 LOAD = f"{CLIENT}/athena-loads/L001/"
@@ -47,24 +48,31 @@ def read_csv(data: bytes) -> list[list[str]]:
     return list(csv.reader(io.StringIO(data.decode("utf-8"), newline="")))
 
 
-def put_export(env, skip=()) -> None:
+RUN_PIDS = ["PMX900101", "PMX900102", "PMX900201", "PMX900202"]   # the PM PatientIds of put_batches' patients
+
+
+def put_export(env, skip=(), pids=None, etl_run: int = 7) -> None:
+    """ETL run 7's export, consistent with the run: demographicsmatch has one row per run patient (pids)."""
+    pids = RUN_PIDS if pids is None else pids
+    first = pids[0]
     files = {
         "demographicsmatch": (["Last Name", "DOB", "Record Number Category 1", "Client Record Number 1"],
-                              [["TESTPATIENT", "01/15/1970", "Legacy Patient ID", f"PMX90010{i}"] for i in range(1, 5)]),
+                              [["TESTPATIENT", "01/15/1970", "Legacy Patient ID", pid] for pid in pids]),
         "patientinsurance": (["Last Name", "Client Record Number 1", "Insurance Type"],
-                             [["TESTPATIENT", "PMX900101", "Primary"], ["TESTPATIENT", "PMX900101", "Secondary"]]),
+                             [["TESTPATIENT", first, "Primary"], ["TESTPATIENT", first, "Secondary"]]),
         "appointment_future": (APPT, [["TESTPATIENT", "01/15/1970", "NEURO", "DOC A", "12/01/2026", "09:00", "PMX900101", ""]]),
         "appointment_history": (APPT, [["TESTPATIENT", "01/15/1970", "NEURO", "DOC A", "01/15/2026", "09:00", "PMX900101", ""],
                                        ["TESTPATIENT", "01/15/1970", "NEURO", "DOC A", "01/15/2026", "09:00", "PMX900101", ""]]),
         "encounter_history": (["Client Record Number", "Encounter ID"], [["PMX900101", "7001"], ["PMX900102", "7002"]]),
         "provider_worksheet": (["PM Provider ID", "PM Name (crosswalk key)"], [["11", "DOC A"]]),
         "clientrecordnumber": (["Record Number Category", "Client Record Number"],
-                               [["Legacy Patient ID", "PMX900101"], ["Legacy EHR ID", "TEST-0001"]]),
+                               [["Legacy Patient ID", first], ["Legacy EHR ID", "TEST-0001"]]),
     }
+    export = f"{CLIENT}/extracts/run_{etl_run}/"
     for name, (header, rows) in files.items():
         if name not in skip:
-            env.objects.put(f"{EXPORT}{name}.csv", csv_bytes(header, rows))
-    env.objects.put(f"{EXPORT}raw/patient.csv", csv_bytes(["x"], [["raw input, not delivered"]]))
+            env.objects.put(f"{export}{name}.csv", csv_bytes(header, rows))
+    env.objects.put(f"{export}raw/patient.csv", csv_bytes(["x"], [["raw input, not delivered"]]))
 
 
 def ehr_key(batch_id: str, name: str) -> str:
@@ -80,7 +88,14 @@ def problem_rows(n: int, start: int) -> list[list[str]]:
             for i in range(n)]
 
 
+def put_patient_list(env, rows) -> None:
+    env.objects.put(keys.part_key(CLIENT, RUN_ID, "run", "control", "patients.csv.gz"), patients_csv_gz(rows))
+
+
 def put_batches(env, batches: int = 2) -> None:
+    """Batch n holds profiles 900n01 and 900n02 (PM PatientId PMX900n01 / PMX900n02, all included)."""
+    put_patient_list(env, [(900000 + 100 * n + i, f"PMX{900000 + 100 * n + i}", 1)
+                           for n in range(1, batches + 1) for i in (1, 2)])
     for n in range(1, batches + 1):
         batch = Batch(RUN_ID, f"B{n:04d}", (900000 + 100 * n + 1, 900000 + 100 * n + 2), {"pm": "verified", "ehr": "verified"},
                       {}, {}, {}, 4, 1700000000.0 + n, 0, COUNTS)
@@ -118,7 +133,8 @@ def ready(env):
 
 
 def manifest(env, name: str) -> list[str]:
-    return gzip.decompress(env.objects.data[f"{LOAD}_hashes/{name}.csv.gz"]).decode("ascii").splitlines()
+    """The row lines of a manifest (after its #key= line)."""
+    return gzip.decompress(env.objects.data[f"{LOAD}_hashes/{name}.csv.gz"]).decode("ascii").splitlines()[1:]
 
 
 def reconciliation(env) -> dict:
@@ -160,6 +176,12 @@ def test_reconciliation_counts_balance(env, ctx, ready):
     demo = recon["files"]["demographicsmatch.csv"]
     assert demo == {"rows": 4, "manifest_rows": 4, "distinct_keys": 4, "duplicate_keys": 0, "key": ["Client Record Number 1"]}
     assert recon["files"]["provider_worksheet.csv"] == {"rows": 1, "hashed": False}
+    assert recon["population"] == {
+        "files": {"demographicsmatch.csv": {"in_run": 4, "not_in_run": 0},
+                  "patientinsurance.csv": {"in_run": 2, "not_in_run": 0},
+                  "clientrecordnumber.csv": {"in_run": 1, "not_in_run": 0, "other_category": 1}},
+        "patients": 4, "exported": 4, "excluded": 0,
+        "excluded_by": {"no_patient_id": 0, "not_included": 0, "dropped_by_etl": 0}, "unlisted": 0}
     text = json.dumps(recon)
     assert "TESTPATIENT" not in text and "PMX" not in text and "01/15/1970" not in text   # counts only
 
@@ -214,7 +236,13 @@ def test_a_run_without_attachments_has_no_documents_file(env, ctx):
 def test_load_item_awaits_approval_with_rows_per_file(env, ctx, ready):
     load = loads.build_full_load(ctx, ready)
     assert env.state.loads["L001"] == load
-    assert (load.status, load.version, load.approved_by) == ("awaiting_approval", 0, None)
+    assert (load.status, load.version, load.approved_by, load.run_id, load.balanced) == (
+        "awaiting_approval", 0, None, RUN_ID, True)
+    assert load.keys["demographicsmatch.csv"] == ("Client Record Number 1",)
+    assert load.keys["appointment_history.csv"] == row_hash.APPOINTMENT_COMPOSITE
+    assert load.keys["clinical/EHR_S01_problems.csv"] == ("src_problem_id",) and "provider_worksheet.csv" not in load.keys
+    assert load.duplicate_keys["appointment_history.csv"] == 1 and load.duplicate_keys["demographicsmatch.csv"] == 0
+    assert set(load.duplicate_keys) == set(load.keys)
     assert load.files["demographicsmatch.csv"] == 4 and load.files["documents.csv"] == 2
     assert "reconciliation.json" not in load.files and not any(n.startswith("_hashes/") for n in load.files)
 
@@ -307,3 +335,135 @@ def test_file_sink_writes_under_load_prefix_only(env, tmp_path):
         with pytest.raises(ValueError):
             sink.deliver(bad_load, {"ok.csv": path})
     assert len(env.objects.keys(f"{CLIENT}/")) == 2
+
+
+# ---- fix round 1: the run's population (I1) ------------------------------------------------------------------------------
+
+def test_an_export_with_a_patient_outside_the_run_is_not_balanced(env, ctx):
+    put_export(env, pids=RUN_PIDS + ["PMX999999"])          # e.g. an ETL run against the full restored PM database
+    put_batches(env)
+    load = loads.build_full_load(ctx, building())
+    recon = reconciliation(env)
+    assert recon["population"]["files"]["demographicsmatch.csv"] == {"in_run": 4, "not_in_run": 1}
+    assert recon["balanced"] is False and load.balanced is False
+
+
+def test_a_run_patient_missing_from_the_export_is_excluded_and_stays_balanced(env, ctx):
+    put_export(env, pids=RUN_PIDS[:3])                      # PMX900202 dropped by an ETL rule
+    put_batches(env)
+    loads.build_full_load(ctx, building())
+    population = reconciliation(env)["population"]
+    assert (population["exported"], population["excluded"], population["excluded_by"]["dropped_by_etl"]) == (3, 1, 1)
+    assert reconciliation(env)["balanced"] is True
+
+
+def test_run_patients_without_a_patient_id_or_not_included_are_counted_excluded(env, ctx):
+    put_batches(env)
+    put_patient_list(env, [(900101, "PMX900101", 1), (900102, "", 0), (900201, "PMX900201", 0), (900202, "PMX900202", 1)])
+    put_export(env, pids=["PMX900101", "PMX900202"])
+    loads.build_full_load(ctx, building())
+    population = reconciliation(env)["population"]
+    assert population["excluded_by"] == {"no_patient_id": 1, "not_included": 1, "dropped_by_etl": 0}
+    assert (population["exported"], population["excluded"], population["unlisted"]) == (2, 2, 0)
+    assert reconciliation(env)["balanced"] is True
+
+
+def test_a_batch_patient_missing_from_the_patient_list_is_unlisted_and_not_balanced(env, ctx):
+    put_batches(env)
+    put_patient_list(env, [(900101, "PMX900101", 1), (900102, "PMX900102", 1), (900201, "PMX900201", 1)])
+    put_export(env, pids=RUN_PIDS[:3])
+    loads.build_full_load(ctx, building())
+    assert reconciliation(env)["population"]["unlisted"] == 1 and reconciliation(env)["balanced"] is False
+
+
+def test_a_missing_patient_list_is_refused(env, ctx):
+    put_export(env)
+    put_batches(env)
+    del env.objects.data[keys.part_key(CLIENT, RUN_ID, "run", "control", "patients.csv.gz")]
+    with pytest.raises(loads.LoadError) as err:
+        loads.build_full_load(ctx, building())
+    assert (err.value.code, err.value.file) == ("OBJECT_MISSING", "patients.csv.gz")
+
+
+# ---- fix round 1: data faults are LoadErrors naming the file (I2), CSV edge cases (P1g) ---------------------------------
+
+@pytest.mark.parametrize("data,code", [
+    (b"not a gzip stream", "GZIP_CORRUPT"),
+    (gzip.compress(csv_bytes(PROBLEMS, problem_rows(3, 100)), mtime=0)[:-6], "GZIP_CORRUPT"),          # truncated
+    (gzip.compress(b"Client Record Number 1,src_problem_id\r\nPMX900101,\xff1\r\n", mtime=0), "CSV_ENCODING"),
+    (b"", "CSV_HEADER_MISSING"),                                                                       # a 0-byte part
+    (gzip.compress(b"", mtime=0), "CSV_HEADER_MISSING"),
+], ids=["not_gzip", "truncated", "not_utf8", "zero_bytes", "empty_gzip"])
+def test_a_damaged_ehr_part_is_refused_with_a_code_and_the_segment_name(env, ctx, ready, data, code):
+    env.objects.put(ehr_key("B0002", "EHR_S01_problems"), data)
+    with pytest.raises(loads.LoadError) as err:
+        loads.build_full_load(ctx, ready)
+    assert (err.value.code, err.value.file) == (code, "EHR_S01_problems")
+    assert "TESTPATIENT" not in str(err.value) and env.state.loads == {}
+
+
+def test_an_oversized_field_is_a_parse_fault(env, ctx, ready):
+    previous = csv.field_size_limit(50)
+    try:
+        with pytest.raises(loads.LoadError) as err:
+            loads.build_full_load(ctx, ready)
+    finally:
+        csv.field_size_limit(previous)
+    assert err.value.code == "CSV_PARSE"
+
+
+def test_an_object_listed_but_gone_is_object_missing(env, ctx, ready):
+    real = env.objects.download
+
+    def vanished(key, path):
+        if key.endswith("EHR_S01_problems.csv.gz"):
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, "GetObject")
+        real(key, path)
+
+    env.objects.download = vanished
+    with pytest.raises(loads.LoadError) as err:
+        loads.build_full_load(ctx, ready)
+    assert (err.value.code, err.value.file) == ("OBJECT_MISSING", "EHR_S01_problems")
+
+
+def test_a_transient_s3_error_is_not_turned_into_a_load_error(env, ctx, ready):
+    def throttled(key, path):
+        raise ClientError({"Error": {"Code": "SlowDown"}}, "GetObject")
+
+    env.objects.download = throttled
+    with pytest.raises(ClientError):
+        loads.build_full_load(ctx, ready)                  # the building stage retries it later
+
+
+def test_quoted_commas_doubled_quotes_and_line_breaks_survive_in_pm_and_ehr_files(env, ctx, ready):
+    tricky = [["Legacy Patient ID", "PMX900101", "TEST, PATIENT", "01/15/1970", 'say "hi"', "6001"],
+              ["Legacy Patient ID", "PMX900102", "TESTPATIENT", "01/15/1970", "line one\r\nline two", "6002"]]
+    env.objects.put(ehr_key("B0001", "EHR_S01_problems"), gz(PROBLEMS, tricky))
+    demo = csv_bytes(["Last Name", "Record Number Category 1", "Client Record Number 1"],
+                     [["TEST, PATIENT", "Legacy Patient ID", pid] for pid in RUN_PIDS[:2]]
+                     + [['TEST "Q"', "Legacy Patient ID", RUN_PIDS[2]], ["TEST\r\nPATIENT", "Legacy Patient ID", RUN_PIDS[3]]])
+    env.objects.put(EXPORT + "demographicsmatch.csv", demo)
+    load = loads.build_full_load(ctx, ready)
+    assert env.objects.data[LOAD + "demographicsmatch.csv"] == demo and load.files["demographicsmatch.csv"] == 4
+    rows = read_csv(env.objects.data[LOAD + "clinical/EHR_S01_problems.csv"])
+    assert rows[1:3] == tricky and load.files["clinical/EHR_S01_problems.csv"] == 2 + 3
+    assert reconciliation(env)["balanced"] is True
+
+
+def test_a_utf8_bom_in_a_part_or_the_export_is_not_part_of_the_header(env, ctx, ready):
+    bom = b"\xef\xbb\xbf"
+    env.objects.put(ehr_key("B0002", "EHR_S01_problems"), gzip.compress(bom + csv_bytes(PROBLEMS, problem_rows(1, 200)), mtime=0))
+    demo_key = EXPORT + "demographicsmatch.csv"
+    env.objects.put(demo_key, b"\xef\xbb\xbf" + env.objects.data[demo_key])
+    load = loads.build_full_load(ctx, ready)
+    assert read_csv(env.objects.data[LOAD + "clinical/EHR_S01_problems.csv"])[0] == PROBLEMS
+    assert load.keys["demographicsmatch.csv"] == ("Client Record Number 1",) and reconciliation(env)["balanced"] is True
+
+
+def test_a_header_only_segment_is_delivered_with_zero_rows(env, ctx, ready):
+    for batch_id in ("B0001", "B0002"):
+        env.objects.put(ehr_key(batch_id, "EHR_S08_surgical_history"), gz(["Client Record Number 1", "src_problem_id"], []))
+    load = loads.build_full_load(ctx, ready)
+    assert load.files["clinical/EHR_S08_surgical_history.csv"] == 0
+    assert reconciliation(env)["clinical"]["EHR_S08_surgical_history"] == {"rows_in": 0, "rows_out": 0, "batches": 2}
+    assert manifest(env, "EHR_S08_surgical_history") == []

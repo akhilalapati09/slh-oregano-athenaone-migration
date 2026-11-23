@@ -75,8 +75,13 @@ class FakeObjects:
         self.data[key] = data
         return Artifact(key, hashlib.sha256(data).hexdigest(), len(data), 1)
 
-    def read(self, key: str) -> bytes:
+    def _get(self, key: str, operation: str) -> bytes:
+        if key not in self.data:
+            raise ClientError({"Error": {"Code": "NoSuchKey"}}, operation)   # as S3 answers a missing key
         return self.data[key]
+
+    def read(self, key: str) -> bytes:
+        return self._get(key, "GetObject")
 
     def keys(self, prefix: str) -> list[str]:
         return sorted(k for k in self.data if k.startswith(prefix))
@@ -86,7 +91,7 @@ class FakeObjects:
         self.data[dest_key] = self.data[source_key]
 
     def download(self, key: str, path) -> None:
-        path.write_bytes(self.data[key])
+        path.write_bytes(self._get(key, "GetObject"))
 
     def upload(self, path, key: str) -> None:
         self.data[key] = path.read_bytes()

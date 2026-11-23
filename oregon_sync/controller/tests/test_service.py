@@ -558,7 +558,7 @@ def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
     assert [b[2] for b in box.loads] == [True, False, False]
     ctl.tick()
     assert run_of(env).status == "building" and run_of(env).load_id is None   # waits for the operator's ETL
-    put_export(env)                                  # the operator ran etl/run_etl.py --src-db oregano_stage as ETL run 7
+    put_export(env, pids=[pid for _, pid, _ in env.agent.patients])   # ETL run 7 on oregano_stage: the run's patients
     env.operator().etl_done(7, None)
     ctl.tick()                                       # load id stored
     ctl.tick()                                       # load built

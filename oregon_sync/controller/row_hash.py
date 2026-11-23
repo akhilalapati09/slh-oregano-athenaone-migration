@@ -1,19 +1,24 @@
 """Row hashes of the athena files of a load: the canonical row encoding, the key registry and the sorted hash manifest
-(<load>/_hashes/<name>.csv.gz, one 'key_hash,row_hash' line per row, sorted by key_hash) that a delta load merge-joins
-against the previous load's manifest.
+(<load>/_hashes/<name>.csv.gz) that a delta load merge-joins against the previous load's manifest. A manifest's first line
+is '#key=<JSON list of the key column names>' (open_manifest reads it back: a delta must refuse to diff two manifests whose
+keys differ), then one 'key_hash,row_hash' line per row, sorted by key_hash.
 
     row_hash(["TESTPATIENT", "01/15/1970"])                          # SHA-256 hex of the whole row
     key_hash(("Client Record Number 1",), ("PMX1",))                 # SHA-256 hex of the key columns AND their values
     stats = hash_csv(Path("demographicsmatch.csv"), "demographicsmatch", ATHENA_FILES["demographicsmatch"],
                      Path("demographicsmatch.csv.gz"), Path("/tmp/work"))
+    with open_manifest(Path("demographicsmatch.csv.gz")) as (key, lines): ...   # key columns, (key_hash, row_hash) pairs
 
 Encoding: the JSON array of the values (strings as read from the CSV; separators and quotes inside a value cannot
 collide); the key hash also carries the key column names, so a file whose key changes never matches its old manifest.
 Memory: the manifest is sorted in runs of SORT_CHUNK records (64 bytes each, about 105 bytes per record in memory, so
-about 105 MB per run) spilled to disk and merged - a file of any size sorts within that bound. Errors carry a code and the
-file name, never a value."""
+about 105 MB per run) spilled to disk and merged - a file of any size sorts within that bound. CSV fields may be up to
+CSV_FIELD_LIMIT characters (set process-wide on import; the csv default of 131072 is too small for free-text notes).
+Errors carry a code and the file name, never a value: CSV_HEADER_MISSING, DUPLICATE_HEADER, CSV_ROW_WIDTH, CSV_PARSE,
+CSV_ENCODING, KEY_COLUMN_MISSING."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import gzip
 import hashlib
@@ -24,14 +29,21 @@ import tempfile
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 SORT_CHUNK = 1_000_000
 RECORD = 64                     # key digest (32 bytes) + row digest (32 bytes)
 CSV_ENCODING = "utf-8-sig"      # the ETL export and the agent's files are UTF-8 (a BOM, if any, is not part of the header)
+CSV_FIELD_LIMIT = 64 * 1024 * 1024   # characters per field: far above any value of the files (notes are cut at 4000)
+MANIFEST_KEY_PREFIX = "#key="
 APPOINTMENT_KEY = ("Appointment Record Number 1",)
 APPOINTMENT_COMPOSITE = ("Client Record Number", "Appointment Date", "Start Time", "Provider Name", "Department")
-APPOINTMENT_NOTE = ("appointment key: composite - a rescheduled appointment will appear as a cancellation plus a new "
-                    "appointment in delta loads until Appointment Record Number 1 carries the PM appointment id")
+APPOINTMENT_NOTE = ("appointment key: composite or not unique - appointment deltas are NOT safe to derive while the key is "
+                    "composite or duplicate_keys > 0 (a rescheduled appointment would appear as a cancellation plus a new "
+                    "appointment, and appointments sharing a key cannot be told apart) until Appointment Record Number 1 "
+                    "carries the PM appointment id")
+
+csv.field_size_limit(CSV_FIELD_LIMIT)
 
 
 class LoadError(RuntimeError):
@@ -108,22 +120,38 @@ def key_hash(columns: Sequence[str], values: Sequence[str]) -> str:
 
 # ---- reading --------------------------------------------------------------------------------------------------------------
 
-def _rows(path: Path, name: str) -> Iterator[list[str]]:
-    """The header, then every data row; each row must be as wide as the header."""
-    with open(path, encoding=CSV_ENCODING, newline="") as fh:
-        reader = csv.reader(fh)
+def csv_records(fh: IO[str], name: str) -> Iterator[list[str]]:
+    """The header (non-empty, no duplicate names), then every data row of an open text file. A malformed or oversized field
+    is CSV_PARSE, a byte that is not UTF-8 CSV_ENCODING - with the file name only."""
+    reader = csv.reader(fh)
+    try:
         header = next(reader, None)
         if not header:
             raise LoadError("CSV_HEADER_MISSING", name)
+        if len(set(header)) != len(header):
+            raise LoadError("DUPLICATE_HEADER", name)
         yield header
-        for row in reader:
+        yield from reader
+    except UnicodeDecodeError:
+        raise LoadError("CSV_ENCODING", name) from None
+    except csv.Error:
+        raise LoadError("CSV_PARSE", name) from None
+
+
+def csv_rows(path: Path, name: str) -> Iterator[list[str]]:
+    """The header, then every data row; each row must be as wide as the header."""
+    with open(path, encoding=CSV_ENCODING, newline="") as fh:
+        records = csv_records(fh, name)
+        header = next(records)
+        yield header
+        for row in records:
             if len(row) != len(header):
                 raise LoadError("CSV_ROW_WIDTH", name)
             yield row
 
 
 def count_rows(path: Path, name: str) -> int:
-    return sum(1 for _ in _rows(path, name)) - 1
+    return sum(1 for _ in csv_rows(path, name)) - 1
 
 
 def _indexes(header: list[str], columns: tuple[str, ...], name: str) -> list[int]:
@@ -136,13 +164,24 @@ def _indexes(header: list[str], columns: tuple[str, ...], name: str) -> list[int
 def _choose_key(path: Path, name: str, spec: FileSpec) -> tuple[tuple[str, ...], str | None]:
     if not spec.fallback:
         return spec.key, None
-    rows = _rows(path, name)
+    rows = csv_rows(path, name)
     idx = _indexes(next(rows), spec.key, name)
     seen = filled = 0
     for row in rows:
         seen += 1
         filled += all(row[i].strip() for i in idx)
     return (spec.key, None) if seen and filled == seen else (spec.fallback, APPOINTMENT_NOTE)
+
+
+@contextlib.contextmanager
+def open_manifest(path: Path) -> Iterator[tuple[tuple[str, ...], Iterator[tuple[str, str]]]]:
+    """A manifest's key columns (its #key= line) and its (key_hash, row_hash) lines in file (= key) order, streamed."""
+    with gzip.open(path, "rt", encoding="ascii", newline="") as fh:
+        first = fh.readline().rstrip("\n")
+        if not first.startswith(MANIFEST_KEY_PREFIX):
+            raise LoadError("MANIFEST_KEY_MISSING", path.name)
+        key = tuple(json.loads(first[len(MANIFEST_KEY_PREFIX):]))
+        yield key, (tuple(line.rstrip("\n").split(",", 1)) for line in fh)
 
 
 # ---- sorting and writing --------------------------------------------------------------------------------------------------
@@ -175,10 +214,12 @@ def _sorted(records: Iterable[bytes], folder: Path, chunk: int) -> Iterator[byte
 
 
 def hash_csv(path: Path, name: str, spec: FileSpec, manifest: Path, tmp: Path, chunk: int = SORT_CHUNK) -> HashStats:
-    """Streams the CSV once (twice when the key has a fallback), writes the gzip manifest (mtime 0: the same file gives
-    the same bytes) and returns the counts. Sort runs live in a private folder under tmp, removed on return."""
+    """Streams the CSV once (twice when the key has a fallback), writes the gzip manifest (its #key= line, then the sorted
+    lines; mtime 0: the same file gives the same bytes) and returns the counts. An appointment file (a spec with a
+    fallback) carries APPOINTMENT_NOTE when its key is the composite or not unique. Sort runs live in a private folder
+    under tmp, removed on return."""
     key, note = _choose_key(path, name, spec)
-    rows = _rows(path, name)
+    rows = csv_rows(path, name)
     idx = _indexes(next(rows), key, name)
     counted = [0]
 
@@ -191,10 +232,13 @@ def hash_csv(path: Path, name: str, spec: FileSpec, manifest: Path, tmp: Path, c
     with tempfile.TemporaryDirectory(dir=tmp) as runs, open(manifest, "wb") as raw, \
             gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
             io.TextIOWrapper(gz, encoding="ascii", newline="\n") as out:
+        out.write(f"{MANIFEST_KEY_PREFIX}{json.dumps(list(key), ensure_ascii=True)}\n")
         previous = None
         for record in _sorted(records(), Path(runs), chunk):
             written += 1
             duplicates += record[:32] == previous
             previous = record[:32]
             out.write(f"{record[:32].hex()},{record[32:].hex()}\n")
+    if spec.fallback and duplicates:
+        note = APPOINTMENT_NOTE
     return HashStats(counted[0], written, written - duplicates, duplicates, key, note)

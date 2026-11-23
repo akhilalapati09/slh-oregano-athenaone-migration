@@ -9,8 +9,16 @@ Inputs -> outputs (every file streamed S3 -> temp file -> S3, one file at a time
     batches' attachments/attachments.csv.gz    -> documents.csv               uploaded rows only, without status/reason
 plus the operator artefacts (never copied to approved/): _hashes/<name>.csv.gz (row_hash.hash_csv) and reconciliation.json
 (counts, keys and codes only). Athena files go through an AthenaSink (Strategy: FileSink now). Idempotent: a re-run after a
-crash rewrites the same keys under the same load id and ends in the same state; an approved load is never rebuilt. Errors
-are LoadError(code, file name); logs carry ids, counts and codes only."""
+crash rewrites the same keys under the same load id and ends in the same state; an approved load is never rebuilt.
+
+Population check: the run's PM PatientIds (the control patients.csv.gz, held in memory, never logged) against the patient
+key of demographicsmatch, patientinsurance and clientrecordnumber (in_run / not_in_run), and every run patient counted
+exported (in demographicsmatch) or excluded (no PatientId / not included / dropped by an ETL rule): an ETL run of the wrong
+source database or an older run is not `balanced`.
+
+Errors: LoadError(code, file name) for every data fault (EXPORT_FILE_MISSING, OBJECT_MISSING, GZIP_CORRUPT, CSV_PARSE,
+CSV_ENCODING, ...); AWS / network errors other than a missing object propagate for the building stage to classify. Logs
+carry ids, counts and codes only."""
 from __future__ import annotations
 
 import contextlib
@@ -19,16 +27,22 @@ import gzip
 import json
 import re
 import tempfile
+import zlib
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from botocore.exceptions import ClientError
+
 from oregon_sync.common import keys
+from oregon_sync.controller.bootstrap import RUN_BATCH, PatientListError, PatientRow, parse_patients
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Batch, Load, Run
 from oregon_sync.controller.planner import batch_order
-from oregon_sync.controller.row_hash import ATHENA_FILES, CSV_ENCODING, LoadError, count_rows, hash_csv
+from oregon_sync.controller.row_hash import (
+    ATHENA_FILES, CSV_ENCODING, LoadError, count_rows, csv_records, csv_rows, hash_csv,
+)
 
 if TYPE_CHECKING:
     from oregon_sync.controller.service import ObjectStore
@@ -46,6 +60,11 @@ LOOKUP_SEGMENTS = ("EHR_S05_vitals_B", "EHR_S06_social_history_B")   # no patien
 CLINICAL_DIR = "clinical"
 DOCUMENTS = "documents"
 ATTACHMENT_STATUS, ATTACHMENT_REASON, UPLOADED = "status", "reason", "uploaded"
+PATIENT_LIST = "patients.csv.gz"
+PATIENT_KEYS = {"demographicsmatch": "Client Record Number 1", "patientinsurance": "Client Record Number 1",
+                "clientrecordnumber": "Client Record Number"}   # the PM PatientId column of each patient file
+DEMOGRAPHICS_CATEGORY, CRN_CATEGORY = "Record Number Category 1", "Record Number Category"
+MISSING_CODES = ("NoSuchKey", "404", "NotFound")
 _LOAD_ID = re.compile(r"L[0-9]{3,}")
 _CODE = re.compile(r"[A-Za-z_]{1,40}")
 
@@ -102,18 +121,36 @@ def _write_rows(writer, rows: Iterable[list[str]]) -> None:
     writer.writerows(rows)
 
 
+def _missing(exc: ClientError) -> bool:
+    return exc.response.get("Error", {}).get("Code", "") in MISSING_CODES
+
+
+def _download(objects: ObjectStore, key: str, path: Path, name: str) -> None:
+    try:
+        objects.download(key, path)
+    except ClientError as exc:
+        if _missing(exc):
+            raise LoadError("OBJECT_MISSING", name) from None
+        raise
+
+
+def _gunzipped(records: Iterator[list[str]], name: str) -> Iterator[list[str]]:
+    try:
+        yield from records
+    except (gzip.BadGzipFile, EOFError, zlib.error):
+        raise LoadError("GZIP_CORRUPT", name) from None
+
+
 @contextlib.contextmanager
 def _part(objects: ObjectStore, key: str, tmp: Path, name: str) -> Iterator[tuple[list[str], Iterator[list[str]]]]:
     """One batch file (gzip CSV) downloaded to tmp: (header, rows); the local copy is removed on exit."""
     local = tmp / "part.csv.gz"
     try:
-        objects.download(key, local)
+        _download(objects, key, local, name)
         with gzip.open(local, "rt", encoding=CSV_ENCODING, newline="") as fh:
-            reader = csv.reader(fh)
-            header = next(reader, None)
-            if not header:
-                raise LoadError("CSV_HEADER_MISSING", name)
-            yield header, reader
+            records = _gunzipped(csv_records(fh, name), name)
+            header = next(records)
+            yield header, records
     finally:
         local.unlink(missing_ok=True)
 
@@ -213,6 +250,73 @@ def _attachment_sources(objects: ObjectStore, client: str, run_id: str, batches:
     return found
 
 
+# ---- the run's population ---------------------------------------------------------------------------------------------------
+
+def _patient_list(objects: ObjectStore, client: str, run_id: str) -> dict[int, PatientRow]:
+    key = keys.part_key(client, run_id, RUN_BATCH, "control", PATIENT_LIST)
+    try:
+        return {r.patient_profile_id: r for r in parse_patients(objects.read(key))}
+    except ClientError as exc:
+        if _missing(exc):
+            raise LoadError("OBJECT_MISSING", PATIENT_LIST) from None
+        raise
+    except PatientListError:
+        raise LoadError("PATIENT_LIST_INVALID", PATIENT_LIST) from None
+
+
+class _Population:
+    """Who the load is for: the run's patients (every batch profile) and their PM PatientIds; scan() counts a patient file's
+    patient keys in / not in the run (clientrecordnumber: only rows of demographicsmatch's record category - the others,
+    e.g. the EHR MRN rows, are counted as other_category)."""
+
+    def __init__(self, listed: dict[int, PatientRow], profiles: list[int]):
+        self.listed, self.profiles = listed, profiles
+        self.run_ids = {r.patient_id.strip() for p in profiles if (r := listed.get(p)) and r.patient_id.strip()}
+        self.exported: set[str] = set()
+        self.categories: set[str] = set()
+        self.files: dict[str, dict[str, int]] = {}
+
+    def scan(self, name: str, path: Path) -> None:
+        crn = name == "clientrecordnumber"
+        rows = csv_rows(path, name)
+        header = next(rows)
+        category_column = CRN_CATEGORY if crn else DEMOGRAPHICS_CATEGORY
+        if PATIENT_KEYS[name] not in header or (crn and category_column not in header):
+            raise LoadError("KEY_COLUMN_MISSING", name)
+        key = header.index(PATIENT_KEYS[name])
+        category = header.index(category_column) if category_column in header else None
+        counts = {"in_run": 0, "not_in_run": 0} | ({"other_category": 0} if crn else {})
+        for row in rows:
+            if crn and row[category] not in self.categories:
+                counts["other_category"] += 1
+                continue
+            if name == "demographicsmatch" and category is not None:
+                self.categories.add(row[category])
+            value = row[key].strip()
+            if value in self.run_ids:
+                counts["in_run"] += 1
+                if name == "demographicsmatch":
+                    self.exported.add(value)
+            else:
+                counts["not_in_run"] += 1
+        self.files[f"{name}.csv"] = counts
+
+    def summary(self) -> dict:
+        by = {"no_patient_id": 0, "not_included": 0, "dropped_by_etl": 0}
+        exported = unlisted = 0
+        for profile in self.profiles:
+            row = self.listed.get(profile)
+            patient_id = row.patient_id.strip() if row else ""
+            if row is None:
+                unlisted += 1
+            elif patient_id and patient_id in self.exported:
+                exported += 1
+            else:
+                by["no_patient_id" if not patient_id else "not_included" if not row.included else "dropped_by_etl"] += 1
+        return {"files": self.files, "patients": len(self.profiles), "exported": exported, "excluded": sum(by.values()),
+                "excluded_by": by, "unlisted": unlisted}
+
+
 # ---- the builder ------------------------------------------------------------------------------------------------------------
 
 class _Load:
@@ -263,7 +367,10 @@ def _balanced(recon: dict) -> bool:
     documents = (docs["rows_in"] == docs["uploaded"] + sum(docs["not_uploaded"].values())
                  and docs["uploaded"] == docs["rows_out"])
     staging = all(t["landed"] == t["loaded"] for t in recon["staging"].values())
-    return files and clinical and documents and staging
+    people = recon["population"]
+    population = (all(f["not_in_run"] == 0 for f in people["files"].values())
+                  and people["exported"] + people["excluded"] == people["patients"])
+    return files and clinical and documents and staging and population
 
 
 def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None) -> Load:
@@ -281,12 +388,16 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
         if f"{export}{name}.csv" not in present:
             raise LoadError("EXPORT_FILE_MISSING", f"{name}.csv")
     batches = sorted(ctx.state.batches(run.run_id), key=lambda b: batch_order(b.batch_id))
+    population = _Population(_patient_list(ctx.objects, ctx.client, run.run_id),
+                             [p for b in batches for p in b.patient_profile_ids])
     clinical: dict[str, dict[str, int]] = {}
     with tempfile.TemporaryDirectory(prefix="oregon-load-") as folder:
         tmp = Path(folder)
         load = _Load(ctx, run.load_id, sink or FileSink(ctx.objects, ctx.client), tmp)
         for name in PM_FILES:
-            ctx.objects.download(f"{export}{name}.csv", tmp / f"{name}.csv")
+            _download(ctx.objects, f"{export}{name}.csv", tmp / f"{name}.csv", f"{name}.csv")
+            if name in PATIENT_KEYS:
+                population.scan(name, tmp / f"{name}.csv")
             load.finish(f"{name}.csv", name, tmp / f"{name}.csv")
         for segment, sources in _ehr_sources(ctx.objects, ctx.client, run.run_id, batches).items():
             rows_in = _concat(ctx.objects, sources, tmp / f"{segment}.csv", tmp, segment)
@@ -301,12 +412,15 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
                          "not_uploaded": dict(sorted(counts.other.items()))}
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "batches": len(batches),
                  "patients": sum(len(b.patient_profile_ids) for b in batches), "files": load.entries, "clinical": clinical,
-                 "documents": documents, "staging": _staging(batches)}
+                 "documents": documents, "staging": _staging(batches), "population": population.summary()}
         recon["balanced"] = _balanced(recon)
         report = tmp / RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")
         load.artefacts.deliver(run.load_id, {RECONCILIATION: report})
-    built = Load(run.load_id, "awaiting_approval", load.files, None, None, 0 if existing is None else existing.version + 1)
+    hashed = {name: entry for name, entry in load.entries.items() if "key" in entry}
+    built = Load(run.load_id, "awaiting_approval", load.files, None, None, 0 if existing is None else existing.version + 1,
+                 run.run_id, {name: tuple(e["key"]) for name, e in hashed.items()},
+                 {name: e["duplicate_keys"] for name, e in hashed.items()}, recon["balanced"])
     ctx.state.put_load(built, None if existing is None else existing.version)
     ctx.log.info("load_built run=%s load=%s etl_run=%d files=%d rows=%d balanced=%s", run.run_id, run.load_id, run.etl_run,
                  len(load.files), sum(load.files.values()), recon["balanced"])
