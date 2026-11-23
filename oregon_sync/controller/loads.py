@@ -21,6 +21,7 @@ import re
 import tempfile
 from collections import Counter
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
@@ -147,11 +148,32 @@ def _code(value: str) -> str:
     return value if _CODE.fullmatch(value) else "OTHER"
 
 
-def _documents(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -> tuple[int, int, Counter[str]]:
-    """Uploaded attachment rows of every batch without status/reason; (rows in, uploaded, other rows by status/reason)."""
+@dataclass
+class _DocumentCounts:
+    rows_in: int = 0
+    uploaded: int = 0
+    other: Counter[str] = field(default_factory=Counter)   # rows not uploaded, by status/reason code
+
+
+def _uploaded(rows: Iterable[list[str]], header: list[str], counts: _DocumentCounts) -> Iterator[list[str]]:
+    """The uploaded rows without status/reason; every row counted."""
+    status, reason = header.index(ATTACHMENT_STATUS), header.index(ATTACHMENT_REASON)
+    keep = [i for i in range(len(header)) if i not in (status, reason)]
+    for row in rows:
+        counts.rows_in += 1
+        if len(row) != len(header):
+            raise LoadError("CSV_ROW_WIDTH", DOCUMENTS)
+        if row[status] == UPLOADED:
+            counts.uploaded += 1
+            yield [row[i] for i in keep]
+        else:
+            counts.other[f"{_code(row[status])}/{_code(row[reason])}"] += 1
+
+
+def _documents(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -> _DocumentCounts:
+    """The attachments metadata of every batch, uploaded rows only, without status/reason (identical headers required)."""
     header: list[str] | None = None
-    rows_in = uploaded = 0
-    other: Counter[str] = Counter()
+    counts = _DocumentCounts()
     with _csv_out(out) as fh:
         writer = _writer(fh)
         for key in sources:
@@ -160,26 +182,11 @@ def _documents(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -
                     if not {ATTACHMENT_STATUS, ATTACHMENT_REASON} <= set(part_header):
                         raise LoadError("ATTACHMENT_COLUMNS_MISSING", DOCUMENTS)
                     header = part_header
-                    keep = [i for i, c in enumerate(header) if c not in (ATTACHMENT_STATUS, ATTACHMENT_REASON)]
-                    status, reason = header.index(ATTACHMENT_STATUS), header.index(ATTACHMENT_REASON)
-                    writer.writerow([header[i] for i in keep])
+                    writer.writerow([c for c in header if c not in (ATTACHMENT_STATUS, ATTACHMENT_REASON)])
                 elif part_header != header:
                     raise LoadError("ATTACHMENT_HEADER_MISMATCH", DOCUMENTS)
-
-                def kept(rows: Iterator[list[str]] = rows) -> Iterator[list[str]]:
-                    nonlocal rows_in, uploaded
-                    for row in rows:
-                        rows_in += 1
-                        if len(row) != len(header):
-                            raise LoadError("CSV_ROW_WIDTH", DOCUMENTS)
-                        if row[status] == UPLOADED:
-                            uploaded += 1
-                            yield [row[i] for i in keep]
-                        else:
-                            other[f"{_code(row[status])}/{_code(row[reason])}"] += 1
-
-                _write_rows(writer, kept())
-    return rows_in, uploaded, other
+                _write_rows(writer, _uploaded(rows, header, counts))
+    return counts
 
 
 def _ehr_sources(objects: ObjectStore, client: str, run_id: str, batches: list[Batch]) -> dict[str, list[str]]:
@@ -287,10 +294,10 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
         documents = {"rows_in": 0, "uploaded": 0, "rows_out": 0, "not_uploaded": {}}
         attachments = _attachment_sources(ctx.objects, ctx.client, run.run_id, batches)
         if attachments:
-            rows_in, uploaded, other = _documents(ctx.objects, attachments, tmp / f"{DOCUMENTS}.csv", tmp)
+            counts = _documents(ctx.objects, attachments, tmp / f"{DOCUMENTS}.csv", tmp)
             rows_out = load.finish(f"{DOCUMENTS}.csv", DOCUMENTS, tmp / f"{DOCUMENTS}.csv")
-            documents = {"rows_in": rows_in, "uploaded": uploaded, "rows_out": rows_out,
-                         "not_uploaded": dict(sorted(other.items()))}
+            documents = {"rows_in": counts.rows_in, "uploaded": counts.uploaded, "rows_out": rows_out,
+                         "not_uploaded": dict(sorted(counts.other.items()))}
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "batches": len(batches),
                  "patients": sum(len(b.patient_profile_ids) for b in batches), "files": load.entries, "clinical": clinical,
                  "documents": documents, "staging": _staging(batches)}

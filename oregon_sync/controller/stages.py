@@ -46,7 +46,7 @@ class StageContext:
 
 
 def _counts(counts: dict[str, LoadCount]) -> dict[str, dict[str, int]]:
-    return {table: dict(zip(LOAD_COUNT_FIELDS, (c.landed, c.loaded, c.nulled))) for table, c in counts.items()}
+    return {table: dict(zip(LOAD_COUNT_FIELDS, (c.landed, c.loaded, c.nulled), strict=True)) for table, c in counts.items()}
 
 
 class LoadingStage:
