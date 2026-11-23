@@ -12,7 +12,7 @@ from oregon_sync.controller import planner
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.items import Run
 from oregon_sync.controller.operator import ControllerError
-from oregon_sync.controller.tests.fakes import OLD_MARKS, START, WATERMARK, bootstrap, run_of
+from oregon_sync.controller.tests.fakes import OLD_MARKS, START, WATERMARK, bootstrap, run_of, silence
 
 # ---- start-run ----------------------------------------------------------------------------------------------------------------
 
@@ -270,19 +270,23 @@ def test_without_a_stage_the_run_waits_in_loading_and_logs_once(env, caplog):
     assert sum("no_stage_configured" in r.getMessage() for r in caplog.records) == 1
 
 
-# ---- liveness and resume ------------------------------------------------------------------------------------------------------
+# ---- liveness ---------------------------------------------------------------------------------------------------------------
 
 def test_agent_silent_marks_unavailable_and_keeps_watermark(env):
     env.state.marks = dict(OLD_MARKS)
     ctl = bootstrap(env)                         # extract commands outstanding, the agent goes quiet
     sent = len(env.queue.sent)
-    env.clock.t += svc.AGENT_SILENT_S
-    assert ctl.tick() == 3
+    assert silence(env, ctl) == 3
     run = run_of(env)
     assert run.status == "agent_unavailable"
     assert env.state.marks == OLD_MARKS           # both marks exactly as they were
     assert run.pending_marks == {"pm": run.run_id, "ehr": WATERMARK}
     assert len(env.queue.sent) == sent           # nothing sent once the agent is judged silent
+    restarted = env.controller()                 # ECS restarts the task after exit 3
+    for _ in range(5):
+        env.clock.t += svc.AGENT_SILENT_S
+        assert restarted.tick() is None
+    assert run_of(env) == run and env.state.marks == OLD_MARKS and len(env.queue.sent) == sent
 
 
 def test_agent_not_silent_before_threshold(env):
@@ -295,8 +299,7 @@ def test_agent_not_silent_before_threshold(env):
 def test_agent_silent_during_bootstrap(env):
     ctl = env.controller()
     ctl.start_run(None)
-    env.clock.t += svc.AGENT_SILENT_S
-    assert ctl.tick() == 3
+    assert silence(env, ctl) == 3
     assert run_of(env).status == "agent_unavailable"
 
 
@@ -309,42 +312,92 @@ def test_silence_not_judged_without_outstanding_commands(env):
     assert run_of(env).status == "loading"
 
 
-def test_resume_from_agent_unavailable_keeps_command_ids(env):
-    ctl = bootstrap(env)
-    batch = env.state.batches(run_of(env).run_id)[0]
-    env.clock.t += svc.AGENT_SILENT_S
-    assert ctl.tick() == 3
-    restarted = env.controller()
-    restarted.resume()
+def test_poison_step_ends_in_stable_agent_unavailable_without_flapping(env):
+    env.agent.patients = synthetic_patients(1300)    # 3 batches
+    env.agent.drop = {"extract_ehr"}                 # one kind is never answered; everything else completes
+    env.controller().start_run(None)
+    ticks = {"n": 0}
+
+    def stop() -> bool:                              # before every tick: the agent answers, 10 minutes pass
+        ticks["n"] += 1
+        if ticks["n"] > 120:                         # 120 x 600 s: ten AGENT_SILENT_S windows
+            return True
+        env.agent.answer()
+        env.clock.t += 600
+        return False
+
+    codes, statuses = [], []
+    while ticks["n"] <= 120:
+        codes.append(env.controller().run_forever(stop))   # each call is one task life; exit 3 -> ECS restarts it
+        statuses.append(run_of(env).status)
+    assert codes == [3, 0]                           # exactly one exit 3, then the restarted task idles until stopped
     run = run_of(env)
-    assert run.status == "extracting" and run.last_result_at == env.clock.t
-    sent = len(env.queue.sent)
-    assert restarted.tick() is None
-    resent = env.queue.sent[sent:]
-    assert {c.command_id for c in resent} == set(batch.command_ids.values())   # same ids: idempotent through the journal
+    assert statuses == ["agent_unavailable", "agent_unavailable"]
+    assert planner.outstanding(env.state.batches(run.run_id)) > 0
+
+
+def test_poison_step_after_trip_changes_nothing_and_sends_nothing(env):
+    env.agent.drop = {"extract_ehr"}
+    ctl = bootstrap(env)
     env.agent.answer()
-    restarted.tick()
-    assert run_of(env).status == "loading"
+    ctl.tick()
+    assert silence(env, ctl) == 3
+    frozen, sent = run_of(env), len(env.queue.sent)
+    restarted = env.controller()
+    for _ in range(30):
+        env.clock.t += planner.RESEND_AFTER_S
+        env.agent.answer()
+        assert restarted.tick() is None
+    assert run_of(env) == frozen and len(env.queue.sent) == sent   # no status change, no re-sends
 
 
-def test_resume_during_bootstrap_goes_back_to_planning(env):
+def test_matching_result_resumes_the_run_and_is_applied(env):
+    env.agent.drop = {"extract_ehr"}
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()
+    assert silence(env, ctl) == 3
+    ehr = next(c for c in env.queue.sent if c.kind == "extract_ehr")
+    env.queue.push(encode(env.agent.result(ehr)))    # the agent is back: the outstanding step's answer arrives
+    env.controller().tick()
+    run = run_of(env)
+    assert run.status == "loading" and run.last_result_at == env.clock.t
+    assert env.state.batches(run.run_id)[0].steps == {"pm": "verified", "ehr": "verified"}
+    assert env.queue.in_flight == []
+
+
+def test_matching_bootstrap_result_resumes_to_planning(env):
     ctl = env.controller()
     ctl.start_run(None)
-    ids = dict(run_of(env).bootstrap)
-    env.clock.t += svc.AGENT_SILENT_S
-    assert ctl.tick() == 3
-    restarted = env.controller()
-    restarted.resume()
-    assert run_of(env).status == "planning"
-    restarted.tick()
-    assert {c.command_id: c.kind for c in env.queue.sent[4:]} == ids
+    assert silence(env, ctl) == 3
+    ping = next(c for c in env.queue.sent if c.kind == "ping")
+    env.queue.push(encode(env.agent.result(ping)))
+    ctl.tick()
+    run = run_of(env)
+    assert run.status == "planning" and run.bootstrap_done == ("ping",) and run.last_result_at == env.clock.t
 
 
-def test_resume_leaves_other_runs_alone(env):
+def test_late_duplicate_does_not_resume(env):
+    env.agent.drop = {"extract_ehr"}
     ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()                                       # the pm step is verified
+    assert silence(env, ctl) == 3
+    frozen = run_of(env)
+    pm = next(c for c in env.queue.sent if c.kind == "extract_pm")
+    receipt = env.queue.push(encode(env.agent.result(pm)))   # SQS redelivers the already-applied pm result
+    ctl.tick()
+    assert run_of(env) == frozen and receipt in env.queue.deleted
+
+
+def test_redelivered_result_does_not_reset_the_silence_clock(env):
+    ctl = bootstrap(env)
+    ping = next(c for c in env.queue.sent if c.kind == "ping")
     before = run_of(env)
-    ctl.resume()
-    assert run_of(env) == before
+    env.clock.t += 3000
+    receipt = env.queue.push(encode(env.agent.result(ping)))  # the bootstrap ping again: already applied
+    ctl.tick()
+    assert run_of(env) == before and receipt in env.queue.deleted
 
 
 # ---- run_forever --------------------------------------------------------------------------------------------------------------
@@ -362,12 +415,13 @@ def test_run_forever_stops_on_request(env):
     assert env.queue.receives == 2
 
 
-def test_run_forever_resumes_first(env):
+def test_run_forever_does_not_resume_and_idles_on_the_long_poll(env):
     ctl = bootstrap(env)
-    env.clock.t += svc.AGENT_SILENT_S
-    ctl.tick()
-    assert env.controller().run_forever(lambda: True) == 0
-    assert run_of(env).status == "extracting"
+    assert silence(env, ctl) == 3
+    frozen, receives = run_of(env), env.queue.receives
+    stops = iter([False] * 5 + [True])
+    assert env.controller().run_forever(lambda: next(stops)) == 0
+    assert run_of(env) == frozen and env.queue.receives == receives + 5
 
 
 def test_run_forever_logs_class_name_and_returns_1(env, caplog):

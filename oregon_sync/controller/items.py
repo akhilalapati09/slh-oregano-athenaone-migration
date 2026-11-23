@@ -93,6 +93,13 @@ def bump(obj: _T) -> _T:
     return replace(obj, version=obj.version + 1)
 
 
+def resumed(run: Run, now: float) -> Run:
+    """An agent_unavailable run back at what it was doing (planning until every bootstrap kind is done, else extracting) with
+    a fresh silence clock; its outstanding command ids are kept, so same-id re-sends and the agent's journal stay idempotent."""
+    status = "extracting" if set(BOOTSTRAP_KINDS) <= set(run.bootstrap_done) else "planning"
+    return replace(run, status=status, last_result_at=now)
+
+
 def utc_iso(epoch: float) -> str:
     """The stored time format (started_at, approved_at, command issued_at): UTC to the second, 'Z' suffix."""
     return datetime.fromtimestamp(epoch, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")

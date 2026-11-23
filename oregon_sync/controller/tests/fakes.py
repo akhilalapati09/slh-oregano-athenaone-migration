@@ -194,11 +194,13 @@ def patients_csv_gz(rows=PATIENTS, header=("patient_profile_id", "patient_id", "
 
 class FakeAgent:
     """Answers every command it has not answered yet: writes its files into the fake store (true size and sha256) and pushes
-    the encoded result. `fail` maps a kind to the error code to answer with instead."""
+    the encoded result. `fail` maps a kind to the error code to answer with instead; commands whose kind is in `drop` are
+    swallowed without an answer (a poison command the agent never finishes)."""
 
     def __init__(self, queue: FakeQueue, objects: FakeObjects, patients=PATIENTS, fail=None):
         self.queue, self.objects, self.patients, self.fail = queue, objects, patients, dict(fail or {})
         self.answered: set[str] = set()
+        self.drop: set[str] = set()
 
     def result(self, cmd: Command) -> Result:
         if cmd.kind in self.fail:
@@ -224,7 +226,8 @@ class FakeAgent:
         fresh = [c for c in self.queue.sent if c.command_id not in self.answered]
         for cmd in fresh:
             self.answered.add(cmd.command_id)
-            self.queue.push(encode(self.result(cmd)))
+            if cmd.kind not in self.drop:
+                self.queue.push(encode(self.result(cmd)))
         return len(fresh)
 
 
@@ -239,3 +242,9 @@ def bootstrap(env, ctl=None) -> svc.Controller:
     env.agent.answer()
     ctl.tick()
     return ctl
+
+
+def silence(env, ctl) -> int:
+    """Let the agent go quiet for AGENT_SILENT_S with commands outstanding; returns the tick's exit code."""
+    env.clock.t += svc.AGENT_SILENT_S
+    return ctl.tick()

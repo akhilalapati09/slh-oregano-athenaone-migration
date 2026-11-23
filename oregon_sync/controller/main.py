@@ -4,10 +4,13 @@
     python -m oregon_sync.controller.main run                                                  # the service loop
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
     python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer"               # copy to approved/, mark approved
+    python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
+    python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
 Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
 SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE and AWS_REGION. Command output goes to stdout, logs to stderr (ids, counts, codes and
 exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused request or configuration error,
-3 agent silent (the run is agent_unavailable; the next `run` resumes it).
+3 agent judged silent (the run is now agent_unavailable; the restarted `run` idles until the agent answers an outstanding
+command or the operator runs `resume`).
 build_app is the only place that builds AWS clients."""
 from __future__ import annotations
 
@@ -161,8 +164,21 @@ def _approve_load(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+def _resume(app: App, args: argparse.Namespace) -> int:
+    run = app.operator.resume(args.run)
+    print(f"resumed run={run.run_id} status={run.status}")
+    return 0
+
+
+def _fail_run(app: App, args: argparse.Namespace) -> int:
+    run = app.operator.fail_run(args.run, args.reason)
+    print(f"failed run={run.run_id} reason={args.reason}")
+    return 0
+
+
 COMMANDS: dict[str, Callable[[App, argparse.Namespace], int]] = {
-    "run": _run, "start-run": _start_run, "status": _status, "approve-load": _approve_load,
+    "run": _run, "start-run": _start_run, "status": _status, "approve-load": _approve_load, "resume": _resume,
+    "fail-run": _fail_run,
 }
 
 
@@ -179,6 +195,11 @@ def _parser() -> argparse.ArgumentParser:
     approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
     approve.add_argument("load_id", help="e.g. L001")
     approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")
+    resume = commands.add_parser("resume", help="send an agent_unavailable run back to planning / extracting")
+    resume.add_argument("--run", help="run id (default: the active run)")
+    fail = commands.add_parser("fail-run", help="mark a run failed (e.g. a command the agent never finishes)")
+    fail.add_argument("--run", help="run id (default: the active run)")
+    fail.add_argument("--reason", required=True, help="a code such as POISON_EHR_BATCH ([A-Za-z_][A-Za-z0-9_]{0,63})")
     return parser
 
 

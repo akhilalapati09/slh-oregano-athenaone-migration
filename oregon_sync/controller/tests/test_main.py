@@ -45,8 +45,8 @@ def fakes():
     clock = Clock()
     controller = svc.Controller(state, queue, objects, CLIENT, BUCKET, clock, Ids(), {})
     operator = Operator(state, objects, CLIENT, clock)
-    return dataclasses.make_dataclass("Fakes", ["state", "queue", "objects", "controller", "operator"])(
-        state, queue, objects, controller, operator)
+    return dataclasses.make_dataclass("Fakes", ["state", "queue", "objects", "clock", "controller", "operator"])(
+        state, queue, objects, clock, controller, operator)
 
 
 def cli(fakes, *argv):
@@ -85,7 +85,7 @@ def test_help_lists_the_sub_commands(capsys):
         m.main(["--help"])
     assert exit_info.value.code == 0
     out = capsys.readouterr().out
-    assert all(name in out for name in ("start-run", "run", "status", "approve-load"))
+    assert all(name in out for name in ("start-run", "run", "status", "approve-load", "resume", "fail-run"))
 
 
 def test_start_run_prints_run_id(fakes, capsys):
@@ -140,6 +140,25 @@ def test_approve_load_cli(fakes, capsys):
     assert capsys.readouterr().out.strip() == "approved load=L003 files=1"
     assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 2
     assert capsys.readouterr().err.strip() == "approve-load refused: NOT_AWAITING_APPROVAL"
+
+
+def test_resume_and_fail_run_cli(fakes, capsys):
+    agent = FakeAgent(fakes.queue, fakes.objects)
+    fakes.controller.start_run(None)
+    agent.answer()
+    fakes.controller.tick()
+    capsys.readouterr()
+    assert cli(fakes, "resume") == 2
+    assert capsys.readouterr().err.strip() == "resume refused: NOT_AGENT_UNAVAILABLE"
+    fakes.clock.t += svc.AGENT_SILENT_S
+    assert fakes.controller.tick() == 3
+    assert cli(fakes, "resume", "--run", "R20261123120000") == 0
+    assert capsys.readouterr().out.strip() == "resumed run=R20261123120000 status=extracting"
+    assert cli(fakes, "fail-run", "--reason", "bad reason") == 2
+    assert capsys.readouterr().err.strip() == "fail-run refused: BAD_REASON"
+    assert cli(fakes, "fail-run", "--reason", "POISON_EHR_BATCH") == 0
+    assert capsys.readouterr().out.strip() == "failed run=R20261123120000 reason=POISON_EHR_BATCH"
+    assert fakes.state.runs["R20261123120000"].status == "failed"
 
 
 def test_run_returns_the_loop_exit_code(fakes):

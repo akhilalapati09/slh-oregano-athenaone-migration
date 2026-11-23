@@ -19,7 +19,7 @@ from typing import Any, Protocol
 from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_result
 from oregon_sync.controller import planner, results
 from oregon_sync.controller.bootstrap import Bootstrap, Outcome, bootstrap_command
-from oregon_sync.controller.items import BOOTSTRAP_KINDS, Batch, Load, PatientState, Run, bump, utc_iso
+from oregon_sync.controller.items import BOOTSTRAP_KINDS, Batch, Load, PatientState, Run, bump, resumed, utc_iso
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.verify import verify_artifact
@@ -85,6 +85,14 @@ class StateStorePort(Protocol):
     def set_active_run_id(self, run_id: str | None, expected: str | None) -> None: ...
 
 
+def _answers_outstanding(run: Run, batches: list[Batch], result: Result) -> bool:
+    """True when `result` answers a bootstrap command still outstanding or a step currently sent (same id and kind)."""
+    if result.command_id in run.bootstrap:
+        return True
+    return any(b.steps.get(step) == "sent" and command_id == result.command_id and planner.KIND[step] == result.kind
+               for b in batches for step, command_id in b.command_ids.items())
+
+
 def _merge(batches: list[Batch], changed: Iterable[Batch]) -> list[Batch]:
     by_id = {b.batch_id: b for b in batches} | {b.batch_id: b for b in changed}
     return sorted(by_id.values(), key=lambda b: b.batch_id)
@@ -140,10 +148,10 @@ class Controller:
         return (run, self._state.batches(run.run_id)) if run is not None else None
 
     def run_forever(self, stop: Callable[[], bool]) -> int:
-        """resume(), then tick() until stop(): 0 stopped, 3 agent silent, 1 unexpected error (logged by class name; ECS restarts
-        the task and the stored state carries on)."""
+        """tick() until stop(): 0 stopped, 3 agent judged silent (once, when the run turns agent_unavailable), 1 unexpected error
+        (logged by class name; ECS restarts the task and the stored state carries on). A run already agent_unavailable is not
+        resumed here: the loop idles on the long poll until the agent answers or the operator runs `resume`."""
         try:
-            self.resume()
             while not stop():
                 code = self.tick()
                 if code is not None:
@@ -152,16 +160,6 @@ class Controller:
             log.error("controller_stopped code=%s", type(exc).__name__)
             return 1
         return 0
-
-    def resume(self) -> None:
-        """A run left agent_unavailable goes back to what it was doing with a fresh silence clock; its outstanding command ids are
-        kept, so the same-id re-sends and the agent's journal make the resume idempotent."""
-        run = self._active_run()
-        if run is None or run.status != "agent_unavailable":
-            return
-        status = "extracting" if set(BOOTSTRAP_KINDS) <= set(run.bootstrap_done) else "planning"
-        self._state.put_run(bump(replace(run, status=status, last_result_at=self._now())), run.version)
-        log.info("run_resumed run=%s status=%s", run.run_id, status)
 
     def commit_marks(self, run: Run) -> None:
         """Called by the stage that completes the run's load (M5/M6): writes each pending mark compare-and-set; the EHR watermark
@@ -189,13 +187,25 @@ class Controller:
             return ctx
         if (ctx is None or result.run_id != ctx[0].run_id) and self._state.get_active_run_id() == result.run_id:
             ctx = self._load()  # start-run (a separate task) moved the active pointer while this one sat in the long poll
-        if ctx is None or result.run_id != ctx[0].run_id or ctx[0].status not in WORKING:
-            log.info("result_ignored run=%s kind=%s reason=not_working", result.run_id, result.kind)
+        if ctx is None or result.run_id != ctx[0].run_id:
+            log.info("result_ignored run=%s kind=%s reason=not_active", result.run_id, result.kind)
             self._queue.delete(message.receipt)
             return ctx
         run, batches = ctx
+        answers = _answers_outstanding(run, batches, result)
+        working = run
+        if run.status == "agent_unavailable" and answers:
+            working = resumed(run, self._now())  # the agent is back: resume and apply in the same conditional write
+            log.info("run_resumed run=%s status=%s reason=result", run.run_id, working.status)
+        elif run.status not in WORKING:
+            log.info("result_ignored run=%s kind=%s reason=%s", result.run_id, result.kind, run.status)
+            self._queue.delete(message.receipt)
+            return ctx
         try:
-            outcome = self._apply(run, batches, result)
+            outcome = self._apply(working, batches, result, answers)
+            if outcome.run == run and not outcome.batches and not outcome.commands:
+                self._queue.delete(message.receipt)  # a late duplicate or an SQS redelivery of an applied result
+                return ctx
             for batch in outcome.batches:  # batches before the run: a crash in between is repaired by the redelivery
                 self._state.put_batch(batch, None if batch.version == 0 else batch.version - 1)
             stored = bump(outcome.run)
@@ -208,8 +218,9 @@ class Controller:
         self._queue.delete(message.receipt)
         return stored, _merge(batches, outcome.batches)
 
-    def _apply(self, run: Run, batches: list[Batch], result: Result) -> Outcome:
-        run = replace(run, last_result_at=self._now())
+    def _apply(self, run: Run, batches: list[Batch], result: Result, answers: bool) -> Outcome:
+        if answers:  # only an answer to an outstanding command proves the agent alive; a redelivery does not
+            run = replace(run, last_result_at=self._now())
         if result.command_id in run.bootstrap:
             return self._bootstrap.apply(run, batches, result)
         run, changed = results.apply_result(run, batches, result, lambda a: verify_artifact(self._objects, self._bucket, a))

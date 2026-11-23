@@ -3,11 +3,14 @@ Synthetic data only; no network.
    py -m pytest oregon_sync/controller/tests/test_operator.py -q"""
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from oregon_sync.controller.items import Load
 from oregon_sync.controller.operator import ControllerError
-from oregon_sync.controller.tests.fakes import CLIENT, OLD_MARKS, bootstrap
+from oregon_sync.controller.state import StaleState
+from oregon_sync.controller.tests.fakes import CLIENT, OLD_MARKS, bootstrap, run_of, silence
 
 # ---- status -------------------------------------------------------------------------------------------------------------------
 
@@ -20,7 +23,8 @@ def test_status_reports_counts_of_active_run(env):
     assert "batches=1" in text and "step=pm sent=1" in text and "step=ehr sent=1" in text
     assert "outstanding_commands=2 bootstrap_outstanding=0" in text
     assert "bootstrap_done=list_patients,ping,snapshot_ehr_mark,snapshot_pm" in text
-    assert f"mark_pm={OLD_MARKS['pm']} mark_ehr={OLD_MARKS['ehr']} pending_marks=ehr,pm" in text
+    assert f"mark_pm={OLD_MARKS['pm']} mark_ehr={OLD_MARKS['ehr']} mark_migration_done=None pending_marks=ehr,pm" in text
+    assert "outstanding_steps=B0001/pm,B0001/ehr" in text and "outstanding_bootstrap=none" in text
     assert "9000" not in text and "PMX" not in text   # no patient ids
 
 
@@ -105,3 +109,91 @@ def test_approve_load_status_changes_only_after_every_copy(env):
     assert env.state.loads["L001"].status == "awaiting_approval"
     assert env.operator().approve_load("L001", "Ops Reviewer") == 2      # the retry is safe
     assert env.state.loads["L001"].status == "approved"
+
+
+# ---- resume and fail-run ------------------------------------------------------------------------------------------------------
+
+def test_status_lists_outstanding_bootstrap_kinds_and_steps_by_id_only(env):
+    env.controller().start_run(None)
+    text = "\n".join(env.operator().status(None))
+    assert "outstanding_bootstrap=list_patients,ping,snapshot_ehr_mark,snapshot_pm" in text
+    assert "outstanding_steps=none" in text
+
+
+def test_resume_command_restarts_an_unavailable_run_with_its_command_ids(env):
+    ctl = bootstrap(env)
+    batch = env.state.batches(run_of(env).run_id)[0]
+    assert silence(env, ctl) == 3
+    run = env.operator().resume(None)
+    assert run.status == "extracting" and run_of(env) == run and run.last_result_at == env.clock.t
+    sent = len(env.queue.sent)
+    ctl.tick()
+    resent = env.queue.sent[sent:]
+    assert {c.command_id for c in resent} == set(batch.command_ids.values())   # same ids: idempotent through the journal
+    env.agent.answer()
+    ctl.tick()
+    assert run_of(env).status == "loading"
+
+
+def test_resume_command_during_bootstrap_goes_back_to_planning(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    ids = dict(run_of(env).bootstrap)
+    assert silence(env, ctl) == 3
+    assert env.operator().resume(run_of(env).run_id).status == "planning"
+    ctl.tick()
+    assert {c.command_id: c.kind for c in env.queue.sent[4:]} == ids
+
+
+def test_resume_command_refuses_a_run_that_is_not_unavailable(env):
+    bootstrap(env)
+    before = run_of(env)
+    with pytest.raises(ControllerError) as err:
+        env.operator().resume(None)
+    assert err.value.code == "NOT_AGENT_UNAVAILABLE" and run_of(env) == before
+    env.state.active = None
+    with pytest.raises(ControllerError) as err:
+        env.operator().resume(None)
+    assert err.value.code == "NO_RUN"
+
+
+@pytest.mark.parametrize("unavailable", [False, True])
+def test_fail_run_marks_the_run_failed(env, unavailable, caplog):
+    env.state.marks = dict(OLD_MARKS)
+    ctl = bootstrap(env)
+    if unavailable:
+        assert silence(env, ctl) == 3
+    before = run_of(env)
+    with caplog.at_level("INFO", logger="oregon_sync.controller.operator"):
+        failed = env.operator().fail_run(None, "POISON_EHR_BATCH")
+    assert failed.status == "failed" and failed.version == before.version + 1 and run_of(env) == failed
+    assert "reason=POISON_EHR_BATCH" in caplog.text and env.state.marks == OLD_MARKS
+    sent = len(env.queue.sent)
+    ctl.tick()
+    assert len(env.queue.sent) == sent           # a failed run gets no more commands
+
+
+@pytest.mark.parametrize("reason", ["", "has space", "1starts_with_digit", "x" * 65, "PMX-900001"])
+def test_fail_run_rejects_a_reason_that_is_not_a_code(env, reason):
+    bootstrap(env)
+    before = run_of(env)
+    with pytest.raises(ControllerError) as err:
+        env.operator().fail_run(None, reason)
+    assert err.value.code == "BAD_REASON" and run_of(env) == before
+
+
+@pytest.mark.parametrize("status", ["failed", "delivered", "empty"])
+def test_fail_run_refuses_a_finished_run(env, status):
+    bootstrap(env)
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status=status)
+    with pytest.raises(ControllerError) as err:
+        env.operator().fail_run(env.state.active, "MANUAL")
+    assert err.value.code == "RUN_FINISHED"
+
+
+def test_fail_run_put_is_conditional(env):
+    bootstrap(env)
+    env.state.stale_on.add("put_run")
+    with pytest.raises(StaleState):
+        env.operator().fail_run(None, "MANUAL")
+    assert run_of(env).status == "extracting"
