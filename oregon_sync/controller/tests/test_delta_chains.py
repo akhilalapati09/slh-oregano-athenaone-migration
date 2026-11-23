@@ -129,4 +129,5 @@ def test_a_repeated_id_only_in_the_export_is_pending_until_fixed_at_the_source(e
     twice = HISTORY + [HISTORY[1][:5] + ["11:00"] + HISTORY[1][6:]]
     load = cycle(env, ctx, 2, appointment_future=(APPT, FUTURE), appointment_history=(APPT, twice))
     note = recon(env, "L002")["appointments"]["note"]
-    assert load.appointments_pending == "duplicate_keys" and "fixed at the source" in note and "baseline" not in note.split("(")[0]
+    assert load.appointments_pending == "duplicate_keys" and "fixed at the source" in note
+    assert "baseline" not in note.split("(")[0]
