@@ -1,0 +1,20 @@
+# Oregon sync agent - client machine runtime (Windows, Python 3.15, win_amd64, no admin). Every package is pinned, including
+# the dependencies of the dependencies, and each has a ready-made wheel (py3-none-any, cp315 win_amd64 or abi3) - nothing is
+# compiled. Resolved with: pip download <these> --only-binary=:all: --python-version 3.15 --platform win_amd64 (2026-11-23).
+# Install (no admin needed):  py -m pip install --user -r requirements.txt     (or run setup.cmd in the package)
+# AWS (SQS + S3). botocore >= 1.36 is required: uploads use ChecksumAlgorithm CRC64NVME.
+boto3==1.44.9
+botocore==1.44.9
+s3transfer==0.19.3
+jmespath==1.1.0
+python-dateutil==2.9.0.post0
+six==1.17.0
+urllib3==2.8.0
+# EHR (Oracle 11g) - the signed-off clinical extract runner's driver
+oracledb==26.1.0
+cryptography==50.0.2
+cffi==2.1.1
+pycparser==3.12
+typing_extensions==4.16.0
+# PM database (SQL Server): pure-Python driver, no dependencies
+python-tds==1.17.1
