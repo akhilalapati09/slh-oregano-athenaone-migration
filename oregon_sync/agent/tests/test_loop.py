@@ -397,3 +397,19 @@ def test_sqs_delete_extend_and_send_result(sqs):
         queue.extend("rh", 900)
         queue.send_result("body")
         stub.assert_no_pending_responses()
+
+
+# ---- final review minor 7m: ids on the log lines ------------------------------------------------------------------------------
+
+def test_loop_log_lines_carry_the_command_and_run_ids(journal, caplog):
+    def handler(cmd, ctx):
+        raise KeyError(SECRET)
+
+    bad_version = json.dumps({**json.loads(p.encode(_command(command_id="c2", run_id="r 2"))), "version": 2})
+    queue = FakeQueue([_msg(), Message(bad_version, "rc9")])
+    with caplog.at_level("WARNING", logger="oregon_sync.agent.loop"):
+        run_once(queue, journal, None, {"ping": handler})
+        run_once(queue, journal, None, {"ping": handler})
+    assert "handler_failed command_id=c1 run_id=r1 kind=ping code=KeyError" in caplog.messages
+    assert "rejected command_id=c2 run_id=invalid code=BAD_VERSION answered=True" in caplog.messages[1]
+    assert SECRET not in caplog.text

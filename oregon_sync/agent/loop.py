@@ -22,6 +22,7 @@ from typing import Any, Protocol
 
 from oregon_sync.agent.journal import Journal
 from oregon_sync.agent.uploader import is_transient
+from oregon_sync.common import keys
 from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, decode_command, encode
 
 log = logging.getLogger(__name__)
@@ -90,6 +91,13 @@ def _failed(command_id: str, run_id: str, kind: str, error_code: str) -> str | N
         return None
 
 
+def log_ids(command_id: object, run_id: object) -> str:
+    """`command_id=<id> run_id=<id>` for a log line, so an operator can correlate it with the controller (ids are not PHI);
+    a value that is not a well-formed id is logged as `invalid`, never as given."""
+    shown = [value if keys.is_id(value) else "invalid" for value in (command_id, run_id)]
+    return f"command_id={shown[0]} run_id={shown[1]}"
+
+
 def _readable_ids(body: str) -> tuple[str, str, str] | None:
     """Tolerant parse of a rejected body: (command_id, run_id, kind-or-"unknown"), or None when the ids are unreadable."""
     try:
@@ -141,7 +149,7 @@ def _execute(command: Command, ctx: Any, registry: Mapping[str, Handler], queue:
         if _transient(exc):
             raise
         code = type(exc).__name__
-    log.warning("handler_failed kind=%s code=%s", command.kind, code)
+    log.warning("handler_failed %s kind=%s code=%s", log_ids(command.command_id, command.run_id), command.kind, code)
     return _failed(command.command_id, command.run_id, command.kind, code)
 
 
@@ -151,7 +159,8 @@ def _reject(queue: Queue, message: Message, error: ProtocolError) -> str:
     if body is not None:
         queue.send_result(body)
     queue.delete(message.receipt)
-    log.warning("rejected code=%s answered=%s", error.code, body is not None)
+    log.warning("rejected %s code=%s answered=%s", log_ids(*ids[:2]) if ids is not None else "command_id=unreadable",
+                error.code, body is not None)
     return "rejected"
 
 
@@ -169,7 +178,7 @@ def _handle(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Han
     body = _execute(command, ctx, registry, queue, message.receipt, heartbeat_s, visibility_s)
     if body is None:
         queue.delete(message.receipt)
-        log.warning("rejected code=UNENCODABLE_RESULT")
+        log.warning("rejected %s code=UNENCODABLE_RESULT", log_ids(command.command_id, command.run_id))
         return "rejected"
     journal.put(command.command_id, body)
     queue.send_result(body)

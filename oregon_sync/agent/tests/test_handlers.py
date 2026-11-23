@@ -553,3 +553,13 @@ def test_fit_shrinks_below_max_items_until_the_result_encodes():
     assert len(encode(fitted).encode("utf-8")) <= MAX_BODY_BYTES
     assert 0 < len(fitted.items) < 1000 and fitted.counts["items_truncated"] == 1500 - len(fitted.items)
     assert fitted.items == items[: len(fitted.items)]
+
+
+# ---- final review minor 7m: ids on the log lines ------------------------------------------------------------------------------
+
+def test_command_log_lines_carry_the_command_and_run_ids(tmp_path, caplog):
+    with caplog.at_level("INFO", logger="oregon_sync.agent.handlers"):
+        _run("ping", _ctx(tmp_path))
+        _run("ping", _ctx(tmp_path), command_id="..\\escape")
+    assert "command command_id=c1 run_id=run1 kind=ping status=ok" in caplog.messages[0]
+    assert "command command_id=invalid run_id=run1 kind=ping status=failed code=BAD_PARAMS" in caplog.messages[1]

@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from ehr_bridge import clinical_extract
-from oregon_sync.agent.loop import Handler, TransientFailure
+from oregon_sync.agent.loop import Handler, TransientFailure, log_ids
 from oregon_sync.agent.sources import attachments, ehr
 from oregon_sync.agent.sources.pm import PmSourceError
 from oregon_sync.agent.uploader import UploadError, is_transient, sha256_file
@@ -182,17 +182,20 @@ def _handler(body: Callable[[Command, AgentContext, Path], Outcome]) -> Handler:
             with _work_dir(ctx.work_dir / command.command_id) as work:
                 outcome = body(command, ctx, work)
         except Refused as exc:
-            log.info("command kind=%s status=failed code=%s", command.kind, exc.code)
+            log.info("command %s kind=%s status=failed code=%s", log_ids(command.command_id, command.run_id), command.kind,
+                     exc.code)
             return Result(command.command_id, command.run_id, command.kind, "failed", {}, error_code=exc.code,
                           finished_at=_now())
         except SOURCE_ERRORS as exc:
             if _source_transient(exc):
                 raise TransientFailure(type(exc).__name__) from exc
-            log.warning("command kind=%s status=failed code=QUERY_FAILED source_code=%s", command.kind, exc.code)
+            log.warning("command %s kind=%s status=failed code=QUERY_FAILED source_code=%s",
+                        log_ids(command.command_id, command.run_id), command.kind, exc.code)
             return Result(command.command_id, command.run_id, command.kind, "failed", {}, error_code="QUERY_FAILED",
                           finished_at=_now())
         status = "partial" if outcome.partial else "ok"
-        log.info("command kind=%s status=%s artifacts=%d", command.kind, status, len(outcome.artifacts))
+        log.info("command %s kind=%s status=%s artifacts=%d", log_ids(command.command_id, command.run_id), command.kind,
+                 status, len(outcome.artifacts))
         return _fit(Result(command.command_id, command.run_id, command.kind, status, outcome.counts,
                            tuple(outcome.artifacts), tuple(outcome.items), outcome.data, finished_at=_now()))
     return run

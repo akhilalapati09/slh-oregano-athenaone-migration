@@ -705,7 +705,7 @@ an AWS error code / exception class name for a permanent AWS/IO error.
 `BAD_SNAPSHOT_HEADER`, `BAD_SNAPSHOT_ROW`, `SNAPSHOT_NOT_SORTED`, `DUPLICATE_TABLE`, `BAD_IDS_HEADER`, `BAD_IDS_ROW`,
 `BAD_OVERLAP`.
 
-**Agent result codes** (controller log, agent `agent.log` `command kind=... status=failed code=...`): `BAD_PARAMS`,
+**Agent result codes** (controller log, agent `agent.log` `command command_id=... run_id=... kind=... status=failed code=...`): `BAD_PARAMS`,
 `OUTSIDE_WINDOW`, `QUERY_FAILED` (with `source_code=PM_LIST_FAILED | PM_EXTRACT_FAILED | PM_SNAPSHOT_FAILED |
 PM_COLUMNS_INCOMPLETE | PM_SNAPSHOT_UNSORTED | EHR_EXTRACT_FAILED | EHR_CHANGED_PATIENTS_FAILED | EHR_SERVER_TIME_FAILED |
 ...` in `agent.log`), `MANIFEST_CHANGED`, `NOT_UTF8` / `MISSING_COLUMNS` reported as `BAD_PARAMS` (manifest unusable), an
