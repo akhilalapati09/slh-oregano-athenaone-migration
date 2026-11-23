@@ -1,0 +1,203 @@
+"""Command line of the Oregon sync agent (runs in the RDP session on the client machine, from the bundle folder).
+
+    py -m oregon_sync.agent.main check --config agent_config.json      # PASS / FAIL <CODE> lines only; exit 0 = all pass
+    pythonw -m oregon_sync.agent.main run --config agent_config.json   # long-poll SQS until %LOCALAPPDATA%\\oregon_sync\\STOP
+Options: --secrets FILE (default %LOCALAPPDATA%\\oregon_sync\\.env.config).
+
+run logs to <state_dir>\\agent.log (size-rotated) and prints nothing; it refuses to start while the STOP file exists (the
+operator deletes it before the next start). Exit codes: 0 normal stop / all checks pass, 1 a check failed / STOP present /
+the agent stopped on an unexpected error, 2 config or secrets error. build_runtime is the only place that builds AWS clients
+and database connections; python-tds and oracledb are imported lazily (only when a connection is opened)."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import logging
+import sys
+import tempfile
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any
+
+from ehr_bridge import clinical_extract
+from oregon_sync.agent import config as cfg
+from oregon_sync.agent.config import AgentConfig, ConfigError, Secrets
+from oregon_sync.agent.handlers import REGISTRY, AgentContext
+from oregon_sync.agent.journal import Journal
+from oregon_sync.agent.loop import SqsQueue, run_forever
+from oregon_sync.agent.sources.ehr import EhrSource, EhrSourceError
+from oregon_sync.agent.sources.pm import LOGIN_TIMEOUT_S, QUERY_TIMEOUT_S, PmSource, PmSourceError
+from oregon_sync.agent.uploader import Uploader, UploadError
+
+log = logging.getLogger("oregon_sync.agent")
+
+AWS_TIMEOUTS = {"connect_timeout": 10, "read_timeout": 60, "retries": {"mode": "standard", "total_max_attempts": 3}}
+LOG_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 3
+LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+READ_ONLY_CODES = ("PM_WRITE_PERMISSION", "PM_PERMISSION_UNVERIFIED")
+CODED_ERRORS = (ConfigError, PmSourceError, EhrSourceError, UploadError)
+CHECKS = ("command_queue", "result_queue", "pm_read_only", "ehr_read", "work_dir")
+
+
+@dataclass
+class Runtime:
+    ctx: AgentContext
+    sqs: Any
+    close: Callable[[], None]  # closes the EHR connection
+
+
+def pm_connect(config: AgentConfig, password: str, tls: bool) -> Callable[[], Any]:
+    """The PmSource connect callable: python-tds with login timeout 15 s and query timeout 3,600 s (pm.py contract)."""
+    def connect() -> Any:
+        import pytds  # lazy: only needed when a PM command runs
+        return pytds.connect(dsn=config.pm_server, database=config.pm_database, user=config.pm_user, password=password,
+                             port=config.pm_port, login_timeout=LOGIN_TIMEOUT_S, timeout=QUERY_TIMEOUT_S, autocommit=True,
+                             cafile=str(config.pm_cafile) if tls else None)
+    return connect
+
+
+def build_runtime(config: AgentConfig, secrets: Secrets) -> Runtime:
+    """Real AWS clients (access key from the secrets file, timeouts, standard retries), PM and EHR sources. Connects nothing
+    yet: the EHR connection opens on first use and is closed by Runtime.close."""
+    import boto3
+    from botocore.config import Config
+
+    tls = cfg.pm_tls(config, openssl_available=importlib.util.find_spec("OpenSSL") is not None)
+    session = boto3.session.Session(aws_access_key_id=secrets.aws_access_key_id,
+                                    aws_secret_access_key=secrets.aws_secret_access_key, region_name=config.region)
+    sqs = session.client("sqs", config=Config(**AWS_TIMEOUTS))
+    s3 = session.client("s3", config=Config(**AWS_TIMEOUTS))
+    clinical_extract.st.TNS_ALIAS = config.ehr_tns_alias  # the runner's connect() reads the alias from this module constant
+    db = clinical_extract.Db(secrets.ehr_password)
+    ctx = AgentContext(
+        client=config.client, pm=PmSource(pm_connect(config, secrets.pm_password, tls)), ehr=EhrSource(db),
+        attachments_root=config.attachments_root, manifest_file=config.manifest_file, uploader=Uploader(s3, config.bucket),
+        work_dir=config.work_dir, window=config.window, now=datetime.now,
+    )
+    return Runtime(ctx, sqs, db.close)
+
+
+def error_code(exc: BaseException) -> str:
+    """A stable code for a PASS/FAIL line or log: our typed errors' code, the read-only verdict, else the class name."""
+    if isinstance(exc, CODED_ERRORS):
+        return exc.code
+    if isinstance(exc, PermissionError) and len(exc.args) == 1 and exc.args[0] in READ_ONLY_CODES:
+        return exc.args[0]
+    return type(exc).__name__
+
+
+def _attempt(action: Callable[[], Any]) -> tuple[Any, str | None]:
+    try:
+        return action(), None
+    except Exception as exc:  # noqa: BLE001 - every failure becomes a FAIL line with its code
+        return None, error_code(exc)
+
+
+def _report(name: str, code: str | None) -> bool:
+    print(f"PASS {name}" if code is None else f"FAIL {name} {code}")
+    return code is None
+
+
+def _work_dir_writable(work_dir: Path) -> None:
+    work_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=work_dir) as probe:
+        probe.write(b"ok")
+
+
+def _check(config_path: Path, secrets_path: Path) -> int:
+    config, config_error = _attempt(lambda: cfg.load_config(config_path))
+    secrets, secrets_error = _attempt(lambda: cfg.load_secrets(secrets_path))
+    ok = _report("config", config_error) & _report("secrets", secrets_error)
+    if not ok:
+        for name in CHECKS:
+            _report(name, "SKIPPED")
+        return 2
+    runtime, runtime_error = _attempt(lambda: build_runtime(config, secrets))
+    if runtime is None:
+        for name in CHECKS:
+            _report(name, runtime_error)
+        return 1
+    try:
+        checks: dict[str, Callable[[], Any]] = {
+            "command_queue": lambda: runtime.sqs.get_queue_attributes(QueueUrl=config.command_queue_url,
+                                                                      AttributeNames=["QueueArn"]),
+            "result_queue": lambda: runtime.sqs.get_queue_attributes(QueueUrl=config.result_queue_url,
+                                                                     AttributeNames=["QueueArn"]),
+            "pm_read_only": runtime.ctx.pm.assert_read_only,
+            "ehr_read": runtime.ctx.ehr.server_time,
+            "work_dir": lambda: _work_dir_writable(config.work_dir),
+        }
+        results = [_report(name, _attempt(checks[name])[1]) for name in CHECKS]
+    finally:
+        runtime.close()
+    return 0 if all(results) else 1
+
+
+def _setup_logging(state_dir: Path) -> logging.Handler:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    handler = RotatingFileHandler(state_dir / "agent.log", maxBytes=LOG_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
+    handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    root = logging.getLogger()
+    root.addHandler(handler)
+    root.setLevel(logging.INFO)
+    for noisy in ("botocore", "boto3", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    return handler
+
+
+def _run(config_path: Path, secrets_path: Path) -> int:
+    try:
+        config = cfg.load_config(config_path)
+        secrets = cfg.load_secrets(secrets_path)
+    except ConfigError as exc:
+        print(f"Agent not started: {exc.code} {exc.key}".rstrip(), file=sys.stderr)
+        return 2
+    stop_file = config.state_dir / "STOP"
+    if stop_file.exists():
+        print(f"Agent not started: delete {stop_file} first (it was created by 4_stop.cmd).", file=sys.stderr)
+        return 1
+    handler = _setup_logging(config.state_dir)
+    try:
+        return _serve(config, secrets, stop_file)
+    finally:
+        logging.getLogger().removeHandler(handler)
+        handler.close()
+
+
+def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path) -> int:
+    try:
+        runtime = build_runtime(config, secrets)
+    except ConfigError as exc:
+        log.error("agent_not_started code=%s", exc.code)
+        return 2
+    log.info("agent_started client=%s", config.client)
+    try:
+        queue = SqsQueue(runtime.sqs, config.command_queue_url, config.result_queue_url)
+        run_forever(queue, Journal(config.state_dir / "journal.jsonl"), runtime.ctx, REGISTRY, stop=stop_file.exists)
+        log.info("agent_stopped reason=STOP")
+        return 0
+    except Exception as exc:  # noqa: BLE001 - logged by class name only (driver messages can quote data)
+        log.error("agent_stopped code=%s", error_code(exc))
+        return 1
+    finally:
+        runtime.close()
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="oregon_sync.agent.main", description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name, help_text in (("check", "test config, secrets, queues, PM, EHR and the work folder"),
+                            ("run", "poll the command queue until the STOP file appears")):
+        sub = commands.add_parser(name, help=help_text)
+        sub.add_argument("--config", type=Path, default=Path("agent_config.json"))
+        sub.add_argument("--secrets", type=Path, default=cfg.default_secrets_path())
+    args = parser.parse_args(argv)
+    return {"check": _check, "run": _run}[args.command](args.config, args.secrets)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

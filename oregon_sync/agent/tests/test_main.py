@@ -1,0 +1,222 @@
+"""Unit tests for oregon_sync/agent/main.py: the check and run sub-commands and the wiring of the real clients. AWS, PM and
+EHR are fakes (boto3 clients are built but never called); synthetic values only.
+   py -m pytest oregon_sync/agent/tests/test_main.py -q"""
+from __future__ import annotations
+
+import json
+import logging
+import sys
+import types
+from datetime import time
+from pathlib import Path
+
+import pytest
+
+from oregon_sync.agent import main as m
+from oregon_sync.agent.config import load_config, load_secrets
+from oregon_sync.agent.handlers import AgentContext
+from oregon_sync.agent.sources.ehr import EhrSourceError
+from oregon_sync.agent.sources.pm import LOGIN_TIMEOUT_S, QUERY_TIMEOUT_S
+
+SECRETS = {"AWS_ACCESS_KEY_ID": "AKIATESTPATIENT0001", "AWS_SECRET_ACCESS_KEY": "s3cr3t-TESTPATIENT/value",
+           "PM_PASSWORD": "pm-pw-TESTPATIENT", "EHR_PASSWORD": "ehr-pw-TESTPATIENT"}
+
+
+@pytest.fixture
+def files(tmp_path):
+    state = tmp_path / "state"
+    config = {"client": "acme", "region": "us-east-1", "bucket": "acme-sync", "command_queue_url": "https://sqs/1/cmd",
+              "result_queue_url": "https://sqs/1/res", "pm_server": "pmhost", "pm_database": "PM", "pm_user": "reader",
+              "ehr_tns_alias": "test.world", "pm_allow_unencrypted": True, "state_dir": str(state),
+              "work_dir": str(tmp_path / "work")}
+    config_path = tmp_path / "agent_config.json"
+    config_path.write_text(json.dumps(config), encoding="utf-8")
+    secrets_path = tmp_path / ".env.config"
+    secrets_path.write_text("".join(f"{k}={v}\n" for k, v in SECRETS.items()), encoding="utf-8")
+    return types.SimpleNamespace(config=config_path, secrets=secrets_path, state=state, tmp=tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _restore_logging():
+    root = logging.getLogger()
+    before = list(root.handlers)
+    yield
+    for handler in [h for h in root.handlers if h not in before]:
+        root.removeHandler(handler)
+        handler.close()
+
+
+class FakeSqs:
+    def __init__(self, fail_url: str | None = None, on_receive=None):
+        self.fail_url, self.on_receive, self.calls = fail_url, on_receive, []
+
+    def get_queue_attributes(self, QueueUrl, AttributeNames):
+        self.calls.append(("attributes", QueueUrl))
+        if QueueUrl == self.fail_url:
+            raise ConnectionError("unreachable TESTPATIENT")
+        return {"Attributes": {"QueueArn": "arn"}}
+
+    def receive_message(self, **kw):
+        self.calls.append(("receive", kw["QueueUrl"]))
+        if self.on_receive:
+            self.on_receive()
+        return {}
+
+
+class FakePm:
+    def __init__(self, error=None):
+        self.error = error
+
+    def assert_read_only(self):
+        if self.error:
+            raise self.error
+
+
+class FakeEhr:
+    def __init__(self, error=None):
+        self.error = error
+
+    def server_time(self):
+        if self.error:
+            raise self.error
+        return "2026-11-23T14:05:09"
+
+
+def _fake_runtime(monkeypatch, sqs=None, pm=None, ehr=None, built=None):
+    closed = []
+
+    def build(config, secrets):
+        if built is not None:
+            built.append((config, secrets))
+        ctx = AgentContext(config.client, pm or FakePm(), ehr or FakeEhr(), None, None, None, config.work_dir,
+                           config.window, lambda: None)
+        return m.Runtime(ctx, sqs or FakeSqs(), lambda: closed.append(True))
+
+    monkeypatch.setattr(m, "build_runtime", build)
+    return closed
+
+
+def _lines(capsys) -> list[str]:
+    out = capsys.readouterr()
+    assert not [v for v in SECRETS.values() if v in out.out + out.err]
+    return out.out.splitlines()
+
+
+def test_check_all_pass(files, monkeypatch, capsys, caplog):
+    caplog.set_level(logging.DEBUG)
+    closed = _fake_runtime(monkeypatch)
+    code = m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)])
+    assert code == 0 and closed == [True]
+    assert _lines(capsys) == ["PASS config", "PASS secrets", "PASS command_queue", "PASS result_queue", "PASS pm_read_only",
+                              "PASS ehr_read", "PASS work_dir"]
+    assert not [v for v in SECRETS.values() if v in caplog.text]
+
+
+def test_check_failures_print_codes_only(files, monkeypatch, capsys):
+    _fake_runtime(monkeypatch, sqs=FakeSqs(fail_url="https://sqs/1/res"), pm=FakePm(PermissionError("PM_WRITE_PERMISSION")),
+                  ehr=FakeEhr(RuntimeError("ORA-01017 for TESTPATIENT")))
+    code = m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)])
+    lines = _lines(capsys)
+    assert code == 1
+    assert lines == ["PASS config", "PASS secrets", "PASS command_queue", "FAIL result_queue ConnectionError",
+                     "FAIL pm_read_only PM_WRITE_PERMISSION", "FAIL ehr_read RuntimeError", "PASS work_dir"]
+
+
+def test_check_source_error_codes(files, monkeypatch, capsys):
+    _fake_runtime(monkeypatch, pm=FakePm(PermissionError(13, "denied", "C:\\TESTPATIENT.txt")),
+                  ehr=FakeEhr(EhrSourceError("EHR_SERVER_TIME_FAILED", "server_time", "ExtractError")))
+    m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)])
+    lines = _lines(capsys)
+    assert "FAIL pm_read_only PermissionError" in lines and "FAIL ehr_read EHR_SERVER_TIME_FAILED" in lines
+
+
+def test_check_config_error_skips_the_rest(files, monkeypatch, capsys):
+    built = []
+    _fake_runtime(monkeypatch, built=built)
+    code = m.main(["check", "--config", str(files.tmp / "missing.json"), "--secrets", str(files.secrets)])
+    lines = _lines(capsys)
+    assert code == 2 and built == []
+    assert lines[0] == "FAIL config CONFIG_MISSING" and lines[1] == "PASS secrets"
+    assert lines[2:] == [f"FAIL {name} SKIPPED" for name in ("command_queue", "result_queue", "pm_read_only", "ehr_read",
+                                                             "work_dir")]
+
+
+def test_check_secrets_error_names_key(files, monkeypatch, capsys):
+    files.secrets.write_text("AWS_ACCESS_KEY_ID=x\n", encoding="utf-8")
+    _fake_runtime(monkeypatch)
+    code = m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)])
+    assert code == 2 and _lines(capsys)[1] == "FAIL secrets SECRETS_MISSING_KEY"
+
+
+def test_run_refuses_to_start_when_stop_file_exists(files, monkeypatch, capsys):
+    files.state.mkdir()
+    (files.state / "STOP").touch()
+    built = []
+    _fake_runtime(monkeypatch, built=built)
+    code = m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)])
+    out = capsys.readouterr()
+    assert code == 1 and built == [] and (files.state / "STOP").exists()
+    assert len((out.out + out.err).strip().splitlines()) == 1 and "STOP" in out.out + out.err
+
+
+def test_run_polls_until_stop_file_appears(files, monkeypatch, capsys):
+    sqs = FakeSqs(on_receive=lambda: (files.state / "STOP").touch())
+    closed = _fake_runtime(monkeypatch, sqs=sqs)
+    code = m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)])
+    out = capsys.readouterr()
+    assert code == 0 and closed == [True] and out.out == ""
+    assert sqs.calls == [("receive", "https://sqs/1/cmd")]
+    assert (files.state / "STOP").exists() and (files.state / "agent.log").exists()
+    log_text = (files.state / "agent.log").read_text(encoding="utf-8")
+    assert "agent_started" in log_text and "agent_stopped" in log_text
+    assert not [v for v in SECRETS.values() if v in log_text]
+
+
+def test_run_config_or_secrets_error_exits_2(files, monkeypatch, capsys):
+    _fake_runtime(monkeypatch)
+    assert m.main(["run", "--config", str(files.tmp / "missing.json"), "--secrets", str(files.secrets)]) == 2
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.tmp / "missing")]) == 2
+    out = capsys.readouterr()
+    assert "CONFIG_MISSING" in out.err and "SECRETS_FILE_MISSING" in out.err
+
+
+def test_build_runtime_wires_real_clients_with_timeouts(files, monkeypatch):
+    st = m.clinical_extract.st
+    monkeypatch.setattr(st, "TNS_ALIAS", st.TNS_ALIAS)
+    runtime = m.build_runtime(load_config(files.config), load_secrets(files.secrets))
+    try:
+        for client in (runtime.sqs, runtime.ctx.uploader._s3):
+            cfg = client.meta.config
+            assert (cfg.connect_timeout, cfg.read_timeout) == (10, 60)
+            assert cfg.retries == {"mode": "standard", "total_max_attempts": 3}  # 3 attempts in all (1 + 2 retries)
+            assert client.meta.region_name == "us-east-1"
+        assert runtime.ctx.client == "acme" and runtime.ctx.uploader._bucket == "acme-sync"
+        assert runtime.ctx.window == (time(19), time(6)) and runtime.ctx.work_dir == files.tmp / "work"
+        assert st.TNS_ALIAS == "test.world"
+        assert not [v for v in SECRETS.values() if v in repr(runtime)]
+    finally:
+        runtime.close()
+
+
+def test_pm_connect_uses_timeouts_and_tls_policy(files, monkeypatch):
+    calls = []
+    monkeypatch.setitem(sys.modules, "pytds", types.SimpleNamespace(connect=lambda **kw: calls.append(kw) or "conn"))
+    config = load_config(files.config)
+    assert m.pm_connect(config, "pm-pw-TESTPATIENT", tls=False)() == "conn"
+    assert calls[0] == {"dsn": "pmhost", "database": "PM", "user": "reader", "password": "pm-pw-TESTPATIENT", "port": 1433,
+                        "login_timeout": LOGIN_TIMEOUT_S, "timeout": QUERY_TIMEOUT_S, "autocommit": True, "cafile": None}
+    tls_config = load_config(_with(files, pm_cafile=str(files.tmp / "ca.pem"), pm_allow_unencrypted=False))
+    m.pm_connect(tls_config, "pw", tls=True)()
+    assert calls[1]["cafile"] == str(files.tmp / "ca.pem")
+
+
+def _with(files, **changes) -> Path:
+    data = {**json.loads(files.config.read_text(encoding="utf-8")), **changes}
+    files.config.write_text(json.dumps(data), encoding="utf-8")
+    return files.config
+
+
+def test_help_needs_no_database_drivers(capsys):
+    with pytest.raises(SystemExit) as exit_:
+        m.main(["--help"])
+    assert exit_.value.code == 0 and "check" in capsys.readouterr().out
