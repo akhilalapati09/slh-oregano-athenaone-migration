@@ -286,7 +286,8 @@ class Harness:
         return json.loads(self.objects.data[loads.load_prefix(CLIENT, load_id) + loads.RECONCILIATION])
 
 
-def scenario(h: Harness, apply_changes: Callable[[gen.Dataset, gen.Dataset], None]) -> None:
+def scenario(h: Harness, apply_changes: Callable[[gen.Dataset, gen.Dataset], None]) -> dict[str, set[str]]:
+    """The whole scenario; returns the Extraction Date values of L001's S01 rows and of the delta's S01 extract."""
     ds, roles = h.dataset, h.dataset.roles
     pid = {r["PatientProfileId"]: r["PatientId"] for r in ds.pm["PatientProfile"]}
 
@@ -333,6 +334,13 @@ def scenario(h: Harness, apply_changes: Callable[[gen.Dataset, gen.Dataset], Non
     assert [(r["Appointment Record Number 1"], r["Appointment Cancel Reason"]) for r in cancelled] == [
         (str(roles["deleted_appointment"]), "deleted in source")]
     assert [r["src_problem_id"] for r in h.rows("L002", "clinical/EHR_S01_problems.csv")] == [str(roles["edited_problem"])]
+    clinical = h.reconciliation("L002")["clinical"]   # patient 1 re-extracted (touched by PM): its rows are unchanged
+    assert (clinical["EHR_S01_problems"]["changed"], clinical["EHR_S01_problems"]["unchanged"]) == (1, 2)
+    assert (clinical["EHR_S02_medications"]["unchanged"], clinical["EHR_S02_medications"]["sent"]) == (1, 0)
+    extracted = {"L001": {r["Extraction Date"] for r in h.rows("L001", "clinical/EHR_S01_problems.csv")},
+                 "delta": {row[header.index("Extraction Date")] for key in h.objects.keys(f"{CLIENT}/sync/{delta.run_id}/")
+                           if key.endswith("/ehr/EHR_S01_problems.csv.gz")
+                           for header, rows in [read_gz_csv(h.objects.data[key])] for row in rows}}
     h.operator.approve_load("L002", REVIEWER)
     assert h.run().status == "delivered" and h.state.marks["last_load"] == "L002"
 
@@ -347,6 +355,7 @@ def scenario(h: Harness, apply_changes: Callable[[gen.Dataset, gen.Dataset], Non
         run = h.pump({"empty"})
         assert h.state.loads[run.load_id].status == "empty" and h.state.loads[run.load_id].files == {}
     assert run.status == "empty"
+    return extracted
 
 
 # ---- PmSource / EhrSource stand-ins over a dataset (no database) ----------------------------------------------------------
@@ -408,12 +417,9 @@ class DatasetPm:
 
 
 class DatasetEhr:
-    """EhrSource stand-in: S00 (one row per chart) and S01 (current problems, not FH OF / S/P) in the runner's CSV dialect,
-    server time from a settable clock, changed_patients from the rows' DB dates (SERVER_NOW = when apply() ran)."""
-
-    S00 = ("Record Number Category 1", "Client Record Number 1", "Last Name", "First Name", "DOB")
-    S01 = ("Record Number Category 1", "Client Record Number 1", "Last Name", "Problem Note", "src_problem_id",
-           "src_db_updated")
+    """EhrSource stand-in: every S00-S09 output with the signed-off headers (make_synthetic_source.ehr_outputs) in the
+    runner's CSV dialect (CRLF; header-only files for empty outputs), server time from a settable clock, changed_patients
+    from the rows' DB dates (SERVER_NOW = when apply() ran)."""
 
     def __init__(self, dataset: gen.Dataset, now: datetime):
         self.dataset, self.now, self.changed_at = dataset, now, now
@@ -427,28 +433,16 @@ class DatasetEhr:
     def server_time(self) -> str:
         return self.now.strftime("%Y-%m-%dT%H:%M:%S")
 
-    def _charts(self) -> dict[int, str]:
-        return {e["INTERNALID"]: e["EXTERNALID"] for e in self.dataset.ehr["EXTID"] if e["EXTERNALSPACE"] == gen.PM_SPACE}
-
     def changed_patients(self, since: str) -> list[str]:
-        start, charts = datetime.strptime(since, "%Y-%m-%dT%H:%M:%S"), self._charts()
+        start = datetime.strptime(since, "%Y-%m-%dT%H:%M:%S")
+        charts = {e["INTERNALID"]: e["EXTERNALID"] for e in self.dataset.ehr["EXTID"] if e["EXTERNALSPACE"] == gen.PM_SPACE}
         pids = {r["PID"] for table in gen.EHR_COLUMNS for r in self.dataset.ehr[table] if "PID" in r
                 and max(self._stamp(r["DB_CREATE_DATE"]), self._stamp(r["DB_UPDATED_DATE"])) >= start}
         return sorted({charts[p] for p in pids if p in charts})
 
     def extract(self, pm_patient_ids: Sequence[str], out_dir: Path, segments: Sequence[str] = ()) -> dict[str, int]:
-        charts = {p: i for p, i in self._charts().items() if i in set(pm_patient_ids)}
-        people = {r["PID"]: r for r in self.dataset.ehr["PERSON"] if r["PID"] in charts}
-        scope = [["Legacy Patient ID", charts[p], r["LASTNAME"], r["FIRSTNAME"], r["DATEOFBIRTH"].strftime("%m/%d/%Y")]
-                 for p, r in sorted(people.items(), key=lambda kv: charts[kv[0]])]
-        problems = sorted(([charts[r["PID"]], r] for r in self.dataset.ehr["PROBLEM"] if r["PID"] in charts
-                           and r["XID"] == gen.CURRENT_XID and r["QUALIFIER"] not in ("FH OF", "S/P")),
-                          key=lambda item: (item[0], item[1]["SPRID"]))
-        rows = [["Legacy Patient ID", pm_id, people[r["PID"]]["LASTNAME"], r["DESCRIPTION"], str(r["SPRID"]),
-                 self._stamp(r["DB_UPDATED_DATE"]).strftime("%m/%d/%Y %H:%M")] for pm_id, r in problems]
-        return {"EHR_S00_patient_scope": _write_gz(out_dir / "EHR_S00_patient_scope.csv.gz", self.S00, scope, "\r\n"),
-                "EHR_S01_problems": _write_gz(out_dir / "EHR_S01_problems.csv.gz", self.S01, rows, "\r\n")}
-
+        outputs = gen.ehr_outputs(self.dataset, pm_patient_ids, self.changed_at)
+        return {key: _write_gz(out_dir / f"{key}.csv.gz", header, rows, "\r\n") for key, (header, rows) in outputs.items()}
 
 def test_harness_runs_the_scenario_on_dataset_sources(tmp_path):
     ds = gen.build_dataset(1)
@@ -460,8 +454,10 @@ def test_harness_runs_the_scenario_on_dataset_sources(tmp_path):
         ehr.now += timedelta(days=1)    # the EHR server clock moved on since the migration's watermark
         ehr.apply(after)
 
-    scenario(h, apply_changes)
+    extracted = scenario(h, apply_changes)
     assert h.drain_agent() == 0 and not h.queue.inbox
+    # the delta extract ran on a later day: Extraction Date differs, yet the unchanged rows were not re-sent (scenario)
+    assert extracted == {"L001": {"11/23/2026"}, "delta": {"11/24/2026"}}
 
 
 def test_staging_box_replaces_a_patient_rows_and_keeps_the_others(tmp_path):

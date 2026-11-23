@@ -5,11 +5,12 @@ from __future__ import annotations
 
 import csv
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from ehr_bridge import clinical_extract
 from oregon_sync.agent.sources import attachments, pm
 from oregon_sync.tools import make_synthetic_source as gen
 
@@ -116,6 +117,89 @@ def test_every_ehr_row_has_the_columns_of_its_table(ds):
         assert all(r[c] is not None for r in rows for c in mandatory), table
 
 
+# ---- EHR outputs: the signed-off queries' headers ---------------------------------------------------------------------------
+
+def _top_select(text: str) -> int:
+    """Index just after the last SELECT at parenthesis depth 0 (the statement's final select list)."""
+    depth, quote, last = 0, None, -1
+    for i, ch in enumerate(text):
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "()":
+            depth += 1 if ch == "(" else -1
+        elif depth == 0 and text[i:i + 6].upper() == "SELECT" and (i == 0 or not text[i - 1].isalnum()):
+            last = i
+    return last + 6
+
+
+def select_header(statement: str) -> list[str]:
+    """The output header of one statement as the runner writes it: quoted aliases kept, unquoted names through
+    clinical_extract.column_name (Oracle upper-cases them; names with '_' come back lower case)."""
+    text = re.sub(r"--[^\n]*", "", statement)
+    items, depth, quote, current, i = [], 0, None, "", _top_select(text)
+    while i < len(text):
+        ch = text[i]
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch in "()":
+            depth += 1 if ch == "(" else -1
+        elif depth == 0 and ch == ",":
+            items.append(current)
+            current, i = "", i + 1
+            continue
+        elif depth == 0 and re.match(r"FROM\b", text[i:], re.IGNORECASE) and not text[i - 1].isalnum():
+            items.append(current)
+            break
+        current += ch
+        i += 1
+    header = []
+    for item in (s.strip() for s in items):
+        quoted = re.search(r'AS\s+"([^"]+)"$', item)
+        header.append(quoted[1] if quoted else clinical_extract.column_name(re.search(r"(\w+)$", item)[1].upper()))
+    return header
+
+
+def signed_off_headers() -> dict[str, list[str]]:
+    out = {}
+    for path in EHR_QUERIES:
+        statements = clinical_extract.st.statements(path.read_text(encoding="utf-8"))
+        for n, statement in enumerate(statements):
+            out[path.stem + ("" if len(statements) == 1 else "_" + "ABCDEFGH"[n])] = select_header(statement)
+    return out
+
+
+def test_generator_ehr_headers_equal_the_signed_off_queries():
+    headers = signed_off_headers()
+    assert len(headers) == 12 and headers["EHR_S05_vitals_B"][0] == "HDID"
+    assert {k: list(v) for k, v in gen.EHR_OUTPUT_COLUMNS.items()} == headers
+    assert all("Extraction Date" in headers[k] for k in ("EHR_S01_problems", "EHR_S02_medications", "EHR_S03_allergies",
+                                                         "EHR_S04_immunizations"))
+
+
+def test_ehr_outputs_cover_every_query_with_its_header_and_the_extraction_day(ds):
+    linked = [r["PatientId"] for r in ds.pm["PatientProfile"] if r["PatientId"]]
+    outputs = gen.ehr_outputs(ds, linked, datetime(2026, 11, 23, 12, 0))
+    assert set(outputs) == set(gen.EHR_OUTPUT_COLUMNS)
+    for key, (header, rows) in outputs.items():
+        assert header == gen.EHR_OUTPUT_COLUMNS[key] and rows, key
+        assert all(len(row) == len(header) and all(isinstance(v, str) for v in row) for row in rows), key
+    s01 = outputs["EHR_S01_problems"]
+    assert {row[s01[0].index("Extraction Date")] for row in s01[1]} == {"11/23/2026"} and len(s01[1]) == 3
+    later = gen.ehr_outputs(gen.mutate(ds), linked, datetime(2026, 11, 24, 12, 0))["EHR_S01_problems"]
+    assert {row[later[0].index("Extraction Date")] for row in later[1]} == {"11/24/2026"}
+
+
+def test_ehr_outputs_only_for_the_asked_charts(ds):
+    one = next(r["PatientId"] for r in ds.pm["PatientProfile"] if r["PatientProfileId"] == ds.roles["past_visit"])
+    outputs = gen.ehr_outputs(ds, [one], datetime(2026, 11, 23))
+    patient_rows = [row for key, (header, rows) in outputs.items() if "Client Record Number 1" in header for row in rows]
+    assert patient_rows and {row[1] for row in patient_rows} == {one}
+
+
 # ---- attachments ------------------------------------------------------------------------------------------------------------
 
 def test_attachments_drop_gives_three_rejects_with_the_expected_reasons(ds, tmp_path):
@@ -137,6 +221,7 @@ def test_manifest_has_the_fifteen_template_columns(ds):
 def test_mutate_applies_exactly_the_phase2_changes(ds):
     after = gen.mutate(ds)
     assert after is not ds and gen.build_dataset(1) == ds          # the input is left as it was
+    assert (ds.extraction_date, after.extraction_date) == (ds.today, ds.today + timedelta(days=1))
     changes = gen.changes(gen.PM_KEYS, ds.pm, after.pm)
     summary = sorted((c.table, c.op) for c in changes)
     assert summary == [("Appointments", "delete"), ("Appointments", "update"), ("PatientProfile", "insert")]

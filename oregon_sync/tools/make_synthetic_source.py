@@ -157,6 +157,59 @@ EHR_KEYS = {"PERSON": ("PID",), "EXTID": ("INTERNALID", "EXTERNALSPACE"), "EXTID
             "ORDERS": ("ORDERID",)}
 
 
+_PERSON_COLS = ("Record Number Category 1", "Client Record Number 1", "Last Name", "First Name", "DOB")
+_AUDIT_COLS = ("src_entered_in_document", "src_entered_location", "src_signed_by", "src_db_created", "src_db_updated")
+_FLAG_COLS = ("include_flag", "exclude_reason")
+# The header of every output of the signed-off queries (sql/oregon_migration_queries/3_ehr_extract), as the runner writes
+# it (clinical_extract.column_name: unquoted aliases lower case). A test parses the query files and compares.
+EHR_OUTPUT_COLUMNS: dict[str, tuple[str, ...]] = {
+    "EHR_S00_patient_scope": _PERSON_COLS[:4] + (
+        "Middle Name", "DOB", "Legal Sex", "src_ehr_mrn", "src_ehr_pid", "src_ehr_status", "src_live_charts_for_pm_id",
+        "src_nkda", "src_home_location", "home_location_owned", "src_responsible_provider", "restricted_chart",
+        "other_id_spaces", "chart_merges", "src_last_signed_document"),
+    "EHR_S01_problems": _PERSON_COLS + (
+        "Sex", "Problem Code Type", "Problem Code", "ICD-10 Codes", "Start Date", "Status", "Problem Note", "End Date",
+        "Extraction Date", "src_ehr_mrn", "src_problem_id", "src_qualifier", "src_code", "src_stop_reason") + _AUDIT_COLS
+        + _FLAG_COLS,
+    "EHR_S02_medications": _PERSON_COLS + (
+        "Legal Sex", "Medication Name", "Medication ID", "Concept Type", "Sig", "Fill Date", "Start Date", "Stop Date",
+        "Stop Reason", "Status", "Note", "Extraction Date", "src_ehr_mrn", "src_medication_id", "src_stop_reason",
+        "src_med_category") + _AUDIT_COLS + _FLAG_COLS,
+    "EHR_S03_allergies": _PERSON_COLS + (
+        "Legal Sex", "Allergy Code", "Allergy Concept Type", "Allergy Name", "Onset Date", "Allergy Status", "Notes",
+        "Extraction Date", "Allergy Reaction 1", "Allergy Reaction Severity 1", "src_ehr_mrn", "src_allergy_id",
+        "src_allergy_class", "src_snomed", "src_reaction_flags", "src_approx_onset", "src_stop_reason", "src_stop_date")
+        + _AUDIT_COLS + _FLAG_COLS,
+    "EHR_S04_immunizations": _PERSON_COLS + (
+        "Legal Sex", "Genus ID", "Genus Name", "Concept Type", "Administered Date", "Vaccinator", "Route", "Vaccine Site",
+        "Lot Number", "Manufacturer of the Vaccine", "Expiration Date", "Extraction Date", "Amount", "Units", "Date on VIS",
+        "VIS Given", "src_ehr_mrn", "src_immunization_id", "src_historical", "src_signed") + _AUDIT_COLS
+        + ("src_signed_date", "src_was_given") + _FLAG_COLS,
+    "EHR_S05_vitals_A": _PERSON_COLS + (
+        "Legal Sex", "Vital Name", "Value", "Units", "Date Recorded", "Time Recorded", "src_ehr_mrn", "src_obs_name",
+        "src_obs_id") + _AUDIT_COLS + _FLAG_COLS,
+    "EHR_S05_vitals_B": ("HDID", "NAME", "DESCRIPTION", "LOINCCODE", "UNIT", "OBSTYPE"),
+    "EHR_S06_social_history_A": _PERSON_COLS + (
+        "Legal Sex", "Section Name", "Notes", "Note Date", "src_ehr_mrn", "src_obs_name", "src_obs_id"),
+    "EHR_S06_social_history_B": ("HDID", "NAME", "DESCRIPTION", "OBSTYPE"),
+    "EHR_S07_family_history": _PERSON_COLS + (
+        "Legal Sex", "Section Name", "Notes", "Note Date", "src_ehr_mrn", "src_table", "src_id"),
+    "EHR_S08_surgical_history": _PERSON_COLS + (
+        "Sex", "Procedure Code Type", "Procedure", "Surgery Date", "Note", "src_ehr_mrn", "src_problem_id",
+        "src_approx_date") + _FLAG_COLS,
+    "EHR_S09_documents_index": _PERSON_COLS + (
+        "Legal Sex", "Department", "Document Date/Time", "Document Category", "Document Label", "Document Link",
+        "Internal Notes/Description", "Notes", "Deleted Y/N", "src_ehr_mrn", "src_document_id", "src_doc_type",
+        "src_category", "src_status", "src_mimetype", "src_location_id", "src_addenda", "src_signed_by",
+        "src_final_signature", "src_origin", "src_external_source", "src_external_doc_id", "src_confidentiality",
+        "src_visible_doc_id", "src_db_created", "src_db_updated", "location_owned") + _FLAG_COLS,
+}
+VITALS_LOOKUP = ("WEIGHT", "HEIGHT", "BMI", "BP ", "BLOOD PRESS", "PULSE", "TEMP", "RESP", "O2", "OXIM", "SPO2", "HEAD CIRC",
+                 "WAIST", "PAIN")
+SOCIAL_LOOKUP = ("SMOK", "TOBAC", "CIGAR", "VAP", "ALCOH", "ETOH", "DRINK", "DRUG USE", "SUBSTANCE", "EXERC", "OCCUP",
+                 "MARITAL", "CAFF", "SEXUAL")
+
+
 class _ServerNow:
     """The database server's current time: rendered as SYSDATE (never a bind), so a changed row is newer than the
     watermark the agent read from the same server. One instance; copies are the same object."""
@@ -196,6 +249,7 @@ class Dataset:
     ehr: dict[str, tuple[dict[str, Any], ...]]
     documents: tuple[Document, ...]
     roles: dict[str, int] = field(default_factory=dict)   # what the e2e test asserts on -> profile / appointment / SPRID id
+    extraction_date: date = REFERENCE_DATE   # the day the EHR queries run (their "Extraction Date" = SYSDATE)
 
 
 @dataclass(frozen=True)
@@ -411,7 +465,7 @@ def build_dataset(seed: int, today: date = REFERENCE_DATE) -> Dataset:
     day and splits future from past appointments."""
     pm_rows, roles = _pm_rows(seed, today)
     ehr_rows, edited = _ehr_rows(seed, pm_rows, today)
-    return Dataset(seed, today, pm_rows, ehr_rows, _documents(seed, pm_rows), {**roles, "edited_problem": edited})
+    return Dataset(seed, today, pm_rows, ehr_rows, _documents(seed, pm_rows), {**roles, "edited_problem": edited}, today)
 
 
 def mutate(dataset: Dataset) -> Dataset:
@@ -444,7 +498,8 @@ def mutate(dataset: Dataset) -> Dataset:
                        "DB_CREATE_DATE": SERVER_NOW, "DB_UPDATED_DATE": SERVER_NOW}
         problems.append(problem)
     ehr_rows["PROBLEM"] = tuple(problems)
-    return Dataset(dataset.seed, dataset.today, pm_rows, ehr_rows, dataset.documents, dict(roles))
+    return Dataset(dataset.seed, dataset.today, pm_rows, ehr_rows, dataset.documents, dict(roles),
+                   dataset.extraction_date + timedelta(days=1))   # the delta's extract runs on a later day
 
 
 # ---- derived views (pure) -----------------------------------------------------------------------------------------------
@@ -499,6 +554,167 @@ def ehr_changed_patients(before: Dataset, after: Dataset) -> set[str]:
     """PM PatientIds of the charts with an EHR row that differs between the two datasets (what changed_patients.sql finds)."""
     pids = {c.row["PID"] for c in changes(EHR_KEYS, before.ehr, after.ehr) if "PID" in c.row}
     return {e["EXTERNALID"] for e in after.ehr["EXTID"] if e["INTERNALID"] in pids and e["EXTERNALSPACE"] == PM_SPACE}
+
+
+def _d(value: Any) -> str:
+    return value.strftime("%m/%d/%Y") if value else ""
+
+
+def _dt(value: Any, server_now: datetime) -> str:
+    value = server_now if value is SERVER_NOW else value
+    return value.strftime("%m/%d/%Y %H:%M") if value else ""
+
+
+def _s(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def ehr_outputs(dataset: Dataset, pm_patient_ids: Iterable[str], server_now: datetime
+                ) -> dict[str, tuple[tuple[str, ...], list[list[str]]]]:
+    """What the signed-off S00-S09 queries return for these PM PatientIds on this dataset (a stand-in for the Oracle run:
+    the same headers - EHR_OUTPUT_COLUMNS -, the same row selection rules for the shapes the dataset holds, values formatted
+    as the queries' TO_CHAR masks; SERVER_NOW dates read as `server_now`). Query key -> (header, rows); lookup outputs
+    (S05 / S06 query B) do not depend on the patients."""
+    ehr, wanted = dataset.ehr, set(pm_patient_ids)
+    pm_of = {e["INTERNALID"]: e["EXTERNALID"] for e in ehr["EXTID"] if e["EXTERNALSPACE"] == PM_SPACE
+             and e["EXTERNALID"] in wanted}
+    people = {p["PID"]: p for p in ehr["PERSON"] if p["PID"] in pm_of and p["ISPATIENT"] == "Y" and p["PSTATUS"] != "O"}
+    diagnoses = {(m["MASTERDIAGNOSISID"], m["CODETYPE"]): m for m in ehr["MASTERDIAGNOSIS"]}
+    places = {loc["LOCID"]: loc["NAME"] for loc in ehr["LOCREG"]}
+    users = {u["PVID"]: f"{u['LASTNAME']}, {u['FIRSTNAME']}" for u in ehr["USR"]}
+    notes = {d["SDID"]: d for d in ehr["DOCUMENT"]}
+    heads = {h["HDID"]: h for h in ehr["OBSHEAD"]}
+    stamp = dataset.extraction_date.strftime("%m/%d/%Y")
+    out: dict[str, list[dict[str, str]]] = {key: [] for key in EHR_OUTPUT_COLUMNS}
+
+    def person(pid: int, sex: str = "Legal Sex") -> dict[str, str]:
+        p = people[pid]
+        return {"Record Number Category 1": "Legacy Patient ID", "Client Record Number 1": pm_of[pid],
+                "Last Name": p["LASTNAME"], "First Name": p["FIRSTNAME"], "DOB": _d(p["DATEOFBIRTH"]), sex: _s(p["SEX"]),
+                "src_ehr_mrn": p["PATIENTID"]}
+
+    def audit(row: dict) -> dict[str, str]:
+        note = notes.get(row["SDID"]) or {}
+        return {"src_entered_in_document": _s(row["SDID"]), "src_entered_location": places.get(note.get("LOCOFCARE"), ""),
+                "src_signed_by": users.get(row["PUBUSER"], ""), "src_db_created": _dt(row["DB_CREATE_DATE"], server_now),
+                "src_db_updated": _dt(row["DB_UPDATED_DATE"], server_now)}
+
+    def code(row: dict, column: str, kind: int) -> str:
+        found = diagnoses.get((row[column], kind))
+        return found["CODE"] if found else ""
+
+    signed = {}
+    for d in ehr["DOCUMENT"]:
+        if d["STATUS"] == "S" and d["PID"] in people:
+            signed[d["PID"]] = max(signed.get(d["PID"], 0), d["CLINICALDATE"])
+    for pid, p in people.items():
+        last = signed.get(pid)
+        out["EHR_S00_patient_scope"].append(person(pid) | {
+            "Middle Name": _s(p["MIDDLENAME"]), "src_ehr_pid": _s(pid), "src_ehr_status": _s(p["PSTATUS"]),
+            "src_live_charts_for_pm_id": "1", "src_nkda": _s(p["NKDA"]), "src_home_location": places.get(p["HOMELOCATION"], ""),
+            "home_location_owned": "UNCONFIRMED", "src_responsible_provider": users.get(p["RESPPROVID"], ""),
+            "restricted_chart": "Y" if p["SENSITIVECHART"] == 1 or p["USEREXCLUSIONTYPE"] == 1 else "N",
+            "chart_merges": "0", "src_last_signed_document": _d(EPOCH_1960 + timedelta(microseconds=last)) if last else ""})
+    current = [r for r in ehr["PROBLEM"] if r["PID"] in people and r["XID"] == CURRENT_XID
+               and r["CHANGE"] not in (10, 11, 12) and r["STOPREASON"] not in ("E", "T")]
+    for r in (r for r in current if r["QUALIFIER"] not in ("FH OF", "S/P")):
+        sn, i10 = code(r, "SNOMEDMASTERDIAGNOSISID", 2), code(r, "ICD10MASTERDIAGNOSISID", 8)
+        out["EHR_S01_problems"].append(person(r["PID"], "Sex") | audit(r) | {
+            "Problem Code Type": "SNOMED" if sn else "ICD-10" if i10 else "", "Problem Code": sn or i10, "ICD-10 Codes": i10,
+            "Start Date": _d(r["ONSETDATE"]), "Status": "active", "Problem Note": r["DESCRIPTION"], "Extraction Date": stamp,
+            "src_problem_id": _s(r["SPRID"]), "src_qualifier": _s(r["QUALIFIER"]), "src_code": _s(r["CODE"]),
+            "include_flag": "Y" if sn or i10 else "N",
+            "exclude_reason": "" if sn or i10 else "uncoded - Notesfield PROBLEMLIST"})
+    for r in (r for r in current if r["QUALIFIER"] == "FH OF"):
+        out["EHR_S07_family_history"].append(person(r["PID"]) | {
+            "Section Name": "FAMILYHISTORY", "Notes": f"Family history of {r['DESCRIPTION']}", "Note Date": _d(r["ONSETDATE"]),
+            "src_table": "PROBLEM FH OF", "src_id": _s(r["SPRID"])})
+    for r in (r for r in current if r["QUALIFIER"] == "S/P"):
+        sn = code(r, "SNOMEDMASTERDIAGNOSISID", 2)
+        out["EHR_S08_surgical_history"].append(person(r["PID"], "Sex") | {
+            "Procedure Code Type": "SNOMED" if sn else "", "Procedure": sn or r["DESCRIPTION"],
+            "Surgery Date": _d(r["ONSETDATE"]), "Note": r["DESCRIPTION"], "src_problem_id": _s(r["SPRID"]), "src_approx_date": _s(r["APROXONSETDATE"]),
+            "include_flag": "Y" if sn else "N", "exclude_reason": "" if sn else "no SNOMED code - Notesfield SURGICALHISTORY"})
+    for m in (m for m in ehr["MEDICATE"] if m["PID"] in people and m["XID"] == CURRENT_XID):
+        concept = "RxNorm_ID" if m["RXNORMIDENTIFIER"] else ""
+        out["EHR_S02_medications"].append(person(m["PID"]) | audit(m) | {
+            "Medication Name": _s(m["DESCRIPTION"]), "Medication ID": _s(m["RXNORMIDENTIFIER"]), "Concept Type": concept,
+            "Sig": _s(m["INSTRUCTIONS"] or m["DOSESTRING"]), "Start Date": _d(m["STARTDATE"]), "Status": "1",
+            "Note": _s(m["COMMENTS"]), "Extraction Date": stamp, "src_medication_id": _s(m["MID"]),
+            "src_med_category": _s(m["MEDCATEGORY"]), "include_flag": "Y" if concept else "N",
+            "exclude_reason": "" if concept else "uncoded - Notesfield MEDICATIONLIST"})
+    for a in (a for a in ehr["ALLERGY"] if a["PID"] in people and a["XID"] == CURRENT_XID):
+        ndc = f"{a['NDCLABPROD']}{a['NDCPACKAGE']}" if a["NDCLABPROD"] and a["NDCPACKAGE"] else ""
+        out["EHR_S03_allergies"].append(person(a["PID"]) | audit(a) | {
+            "Allergy Code": ndc, "Allergy Concept Type": "NDC" if ndc else "", "Allergy Name": _s(a["NAME"]),
+            "Onset Date": _d(a["ONSETDATE"]), "Allergy Status": "1", "Notes": _s(a["DESCRIPTION"]), "Extraction Date": stamp,
+            "src_allergy_id": _s(a["AID"]), "src_allergy_class": _s(a["ALLCLASS"]), "src_snomed": _s(a["SNOMED"]),
+            "src_reaction_flags": "Rash" if a["RASH"] == "Y" else "", "include_flag": "Y" if ndc else "N",
+            "exclude_reason": "" if ndc else "non-drug or uncoded - Notesfield ALLERGY"})
+    for i in (i for i in ehr["IMMUNIZATION"] if i["PID"] in people and i["INACTIVE"] == "0" and i["FILEDINERROR"] != "Y"):
+        out["EHR_S04_immunizations"].append(person(i["PID"]) | audit({**i, "PUBUSER": i["SIGNEDBYPVID"]}) | {
+            "Genus ID": _s(i["CVXCODE"]), "Genus Name": _s(i["VACCINENAME"]), "Concept Type": "CVX" if i["CVXCODE"] else "",
+            "Administered Date": _d(i["ADMINISTEREDDATE"]), "Vaccinator": users.get(i["ADMINISTEREDBYPVID"], ""),
+            "Lot Number": _s(i["LOTNUMBER"]), "Extraction Date": stamp, "Amount": _s(i["ADMINISTEREDDOSE"]),
+            "Units": _s(i["ADMINISTEREDDOSEUNITS"]), "src_immunization_id": _s(i["IMMUNIZATIONID"]),
+            "src_historical": i["HISTORICAL"], "src_signed": i["SIGNED"], "src_signed_date": _d(i["SIGNEDDATE"]),
+            "src_was_given": i["WASGIVEN"], "include_flag": "Y" if i["CVXCODE"] and i["WASGIVEN"] != "N" else "N"})
+    obs = [o for o in ehr["OBS"] if o["PID"] in people and o["XID"] == CURRENT_XID and o["CHANGE"] not in (10, 11, 12)]
+    vitals = {"WEIGHT": "Weight", "HEIGHT": "Height", "BMI": "BMI", "PULSE RATE": "Pulse Rate"}
+    pressure: dict[tuple, dict[str, dict]] = {}
+    for o in obs:
+        name = heads[o["HDID"]]["NAME"]
+        if name in vitals:
+            out["EHR_S05_vitals_A"].append(_vital(person(o["PID"]) | audit(o), vitals[name], o["OBSVALUE"],
+                                                  heads[o["HDID"]]["UNIT"], o, name))
+        elif name in ("BP SYSTOLIC", "BP DIASTOLIC"):
+            pressure.setdefault((o["PID"], o["SDID"], o["OBSDATE"]), {})[name] = o
+        elif name == "SMOK STATUS" and (o["OBSVALUE"] or "").strip():
+            label = heads[o["HDID"]]["DESCRIPTION"] or name
+            out["EHR_S06_social_history_A"].append(person(o["PID"]) | {
+                "Section Name": "SOCIALHISTORY", "Notes": f"{label}: {o['OBSVALUE'].strip()}", "Note Date": _d(o["OBSDATE"]),
+                "src_obs_name": name, "src_obs_id": _s(o["OBSID"])})
+    for parts in pressure.values():
+        first = min(parts.values(), key=lambda o: o["OBSID"])
+        value = f"{_s(parts.get('BP SYSTOLIC', {}).get('OBSVALUE'))}/{_s(parts.get('BP DIASTOLIC', {}).get('OBSVALUE'))}"
+        out["EHR_S05_vitals_A"].append(_vital(person(first["PID"]) | audit(first), "Blood Pressure", value, "mmHg", first,
+                                              "BP SYSTOLIC + BP DIASTOLIC"))
+    for f in (f for f in ehr["FAMILYHEALTHHISTORY"] if f["PID"] in people and f["FILEDINERROR"] != "Y"):
+        relation = next((r["RELATION"] for r in ehr["FHXRELATIONSHIP"] if r["FHXRELATIONSHIPID"] == f["FHXRELATIONSHIPID"]), "")
+        text = f"{relation}: {f['DESCRIPTION']}" + (f" - {f['FHXCOMMENTS']}" if f["FHXCOMMENTS"] else "")
+        out["EHR_S07_family_history"].append(person(f["PID"]) | {
+            "Section Name": "FAMILYHISTORY", "Notes": ("(inactive) " if f["INACTIVE"] == "Y" else "") + text,
+            "Note Date": _d(f["SIGNEDDATE"]), "src_table": "FAMILYHEALTHHISTORY", "src_id": _s(f["FAMILYHEALTHHISTORYID"])})
+    types = {t["DTID"]: t["DESCRIPTION"] for t in ehr["DOCTYPES"]}
+    for d in (d for d in ehr["DOCUMENT"] if d["PID"] in people):
+        kind = types.get(d["DOCTYPE"], "")
+        category = "Encounter Document - Progress Note" if kind == "Office Visit" else "UNMAPPED"
+        when = EPOCH_1960 + timedelta(microseconds=d["CLINICALDATE"])
+        out["EHR_S09_documents_index"].append(person(d["PID"]) | {
+            "Department": places.get(d["LOCOFCARE"], ""), "Document Date/Time": when.strftime("%m/%d/%Y %H:%M"),
+            "Document Category": "" if category == "UNMAPPED" else category,
+            "Internal Notes/Description": f"{kind} - {d['SUMMARY']}" if d["SUMMARY"] else kind,
+            "Notes": users.get(d["USRID"], ""), "Deleted Y/N": "N", "src_document_id": _s(d["SDID"]), "src_doc_type": kind,
+            "src_category": category, "src_status": _s(d["STATUS"]), "src_mimetype": _s(d["MIMETYPE"]),
+            "src_location_id": _s(d["LOCOFCARE"]), "src_addenda": "0", "src_signed_by": users.get(d["PUBUSER"], ""),
+            "src_final_signature": _s(d["FINALSIGN"]), "src_origin": _s(d["ORIGIN"]), "src_confidentiality": _s(d["CONFTYPE"]),
+            "src_visible_doc_id": _s(d["VISDOCID"]), "src_db_created": _dt(d["DB_CREATE_DATE"], server_now),
+            "src_db_updated": _dt(d["DB_UPDATED_DATE"], server_now), "location_owned": "UNCONFIRMED",
+            "include_flag": "Y" if d["STATUS"] == "S" and category != "UNMAPPED" else "N"})
+    for key, words in (("EHR_S05_vitals_B", VITALS_LOOKUP), ("EHR_S06_social_history_B", SOCIAL_LOOKUP)):
+        for h in sorted(ehr["OBSHEAD"], key=lambda h: h["NAME"]):
+            if any(w in f"{h['NAME']} {h['DESCRIPTION'] or ''}".upper() for w in words):
+                out[key].append({c: _s(h[c]) for c in EHR_OUTPUT_COLUMNS[key]})
+    return {key: (EHR_OUTPUT_COLUMNS[key], [[row.get(c, "") for c in EHR_OUTPUT_COLUMNS[key]] for row in rows])
+            for key, rows in out.items()}
+
+
+def _vital(base: dict[str, str], vital: str, value: str, unit: str | None, obs: dict, name: str) -> dict[str, str]:
+    numeric = all(part.replace(".", "", 1).isdigit() for part in value.split("/")) if value else False
+    return base | {"Vital Name": vital, "Value": value, "Units": _s(unit), "Date Recorded": _d(obs["OBSDATE"]),
+                   "Time Recorded": obs["OBSDATE"].strftime("%H:%M") if obs["OBSDATE"] else "", "src_obs_name": name,
+                   "src_obs_id": _s(obs["OBSID"]), "include_flag": "Y" if numeric else "N",
+                   "exclude_reason": "" if numeric else "value not numeric / BP half missing"}
 
 
 def manifest_text(dataset: Dataset) -> str:
