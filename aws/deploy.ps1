@@ -20,6 +20,12 @@
   .\deploy.ps1 -Action teardown  -Client oregano
   .\deploy.ps1 -Action leftovers [-Client oregano]                                      # all clients when omitted
 
+  # sync stack (queues, state table, agent policy, ECS controller; stack slh-migration-<client>-sync)
+  .\deploy.ps1 -Action deploy-sync   -Client oregano -Owner "<team>" -ExpiresOn 2027-01-31 `
+                                     -ClusterArn <ecs cluster arn> -SubnetIds subnet-a,subnet-b -SecurityGroupId sg-x
+  .\deploy.ps1 -Action sync-status   -Client oregano
+  .\deploy.ps1 -Action teardown-sync -Client oregano                                    # confirms first
+
 .NOTES
   Uses the shared CLI profile slh-migration-deployer (permissions: deployer-policy.json).
   deploy = create-or-update and is safe to re-run; parameters not passed keep their previous values.
@@ -28,7 +34,7 @@
 param(
   [Parameter(Mandatory)]
   [ValidateSet('create-bucket', 'upload', 'list-files', 'deploy', 'status', 'restore', 'shell', 'tunnel', 'password',
-               'tune-down', 'stop', 'start', 'leftovers', 'teardown')]
+               'tune-down', 'stop', 'start', 'leftovers', 'teardown', 'deploy-sync', 'sync-status', 'teardown-sync')]
   [string]$Action,
   [ValidatePattern('^[a-z0-9]{2,10}$')] [string]$Client,
   [string]$ClientName,
@@ -48,6 +54,12 @@ param(
   [string]$Owner,
   [ValidatePattern('^\d{4}-\d{2}-\d{2}$')] [string]$ExpiresOn,
   [switch]$AllowReplacement,
+  [ValidatePattern('^(arn:aws:ecs:[a-z0-9-]+:\d{12}:cluster/[A-Za-z0-9_-]+)?$')] [string]$ClusterArn,   # deploy-sync
+  [ValidatePattern('^(subnet-[0-9a-f]{8,17})?$')] [string[]]$SubnetIds,                                  # deploy-sync
+  [ValidatePattern('^(sg-[0-9a-f]{8,17})?$')] [string]$SecurityGroupId,                                  # deploy-sync
+  [ValidatePattern('^(i-[0-9a-f]{8,17})?$')] [string]$BoxInstanceId,          # deploy-sync; default: migration box stack
+  [ValidatePattern('^(arn:aws:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+)?$')] [string]$BoxSaSecretArn,  # deploy-sync
+  [ValidatePattern('^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$')] [string]$ImageTag,                         # deploy-sync
   [ValidateRange(1024, 65535)] [int]$LocalPort = 14333   # tunnel: localhost port for IntelliJ / DBeaver / SSMS
 )
 
@@ -153,11 +165,27 @@ function Invoke-OnBox([string]$instanceId, [string]$script, [int]$waitSec = 60) 
 
 function Get-SharedBucket { (Get-StackOutputs $SharedStack).BucketName }
 
+# Read-only: approximate message counts of one sync queue, or a note if the queue does not exist.
+function Get-QueueDepth([string]$queueName) {
+  try {
+    $url = (Invoke-Aws sqs get-queue-url --queue-name $queueName).QueueUrl
+    $a = (Invoke-Aws sqs get-queue-attributes --queue-url $url --attribute-names ApproximateNumberOfMessages `
+            ApproximateNumberOfMessagesNotVisible).Attributes
+    return "{0,-45} waiting={1} in-flight={2}" -f $queueName, $a.ApproximateNumberOfMessages,
+           $a.ApproximateNumberOfMessagesNotVisible
+  } catch { return "{0,-45} (not found)" -f $queueName }
+}
+
+function Get-SyncQueueNames {
+  'commands', 'commands-dlq', 'results', 'results-dlq' | ForEach-Object { "slh-migration-$Client-sync-$_" }
+}
+
 $clientActions = 'upload', 'list-files', 'deploy', 'status', 'restore', 'shell', 'password', 'tune-down', 'stop', 'start',
-                 'teardown'
+                 'teardown', 'deploy-sync', 'sync-status', 'teardown-sync'
 if ($Action -in $clientActions -and -not $Client) { throw "-Client <code> is required for -Action $Action" }
 $Stack = "slh-migration-$Client-$SourceSystem-to-$TargetSystem"
 $Project = "slh-$Client-$SourceSystem-to-$TargetSystem-migration"
+$SyncStack = "slh-migration-$Client-sync"
 
 switch ($Action) {
   'create-bucket' {
@@ -272,6 +300,61 @@ switch ($Action) {
     $r = Invoke-Aws resourcegroupstaggingapi get-resources --tag-filters $filter
     if (-not $r.ResourceTagMappingList) { "Nothing tagged $filter remains." }
     else { $r.ResourceTagMappingList | ForEach-Object { $_.ResourceARN } }
+  }
+
+  'deploy-sync' {
+    if (-not (Test-StackExists $SyncStack)) {
+      foreach ($p in 'Owner', 'ExpiresOn', 'ClusterArn', 'SubnetIds', 'SecurityGroupId') {
+        if (-not (Get-Variable $p -ValueOnly)) { throw "-$p is required when creating $SyncStack" }
+      }
+      if (-not $BoxInstanceId -or -not $BoxSaSecretArn) {   # not passed: read them from the client's migration box stack
+        $box = Get-StackOutputs $Stack
+        if (-not $BoxInstanceId) { $BoxInstanceId = $box.InstanceId }
+        if (-not $BoxSaSecretArn) { $BoxSaSecretArn = $box.SaPasswordSecretArn }
+      }
+    }
+    $tags = @()
+    if ($Owner -and $ExpiresOn) {
+      $tags = @("Project=slh-$Client-migration-sync", 'Workload=data-migration', "Client=$Client",
+                'Application=oregon-migration-sync', 'Environment=migration', "Owner=$Owner", "ExpiresOn=$ExpiresOn",
+                'DataClassification=PHI', 'ManagedBy=CloudFormation')
+    }
+    # Only the stack: no image push, no service start (DesiredCount stays 0 until it is started on purpose).
+    Invoke-Deploy $SyncStack 'sync-stack.yaml' @{
+      Client = $Client; ClusterArn = $ClusterArn; SubnetIds = ($SubnetIds -join ','); SecurityGroupId = $SecurityGroupId
+      BoxInstanceId = $BoxInstanceId; BoxSaSecretArn = $BoxSaSecretArn; ImageTag = $ImageTag
+      Owner = $Owner; ExpiresOn = $ExpiresOn } $tags
+    Get-StackOutputs $SyncStack | Format-Table -AutoSize
+    Write-Host 'Next: an AWS admin creates the agent IAM user and attaches AgentPolicyArn (README, Sync stack).'
+  }
+
+  'sync-status' {
+    $o = Get-StackOutputs $SyncStack
+    $o | Format-Table -AutoSize
+    Get-SyncQueueNames | ForEach-Object { Get-QueueDepth $_ }
+    $cluster = ((Invoke-Aws cloudformation describe-stacks --stack-name $SyncStack).Stacks[0].Parameters |
+                Where-Object ParameterKey -eq 'ClusterArn').ParameterValue
+    $svc = (Invoke-Aws ecs describe-services --cluster $cluster --services $o.ServiceName).services[0]
+    "service {0}: desired={1} running={2} pending={3}" -f $svc.serviceName, $svc.desiredCount, $svc.runningCount,
+      $svc.pendingCount
+  }
+
+  'teardown-sync' {
+    $o = Get-StackOutputs $SyncStack
+    Write-Warning "Deletes $SyncStack : the queues below (unprocessed messages are LOST), the ECR repository and ALL its images,"
+    Write-Warning 'the ECS service and task definition, the roles, the agent policy and the log group.'
+    Get-SyncQueueNames | ForEach-Object { Get-QueueDepth $_ }
+    $repo = ($o.EcrRepositoryUri -split '/', 2)[1]
+    $images = @((Invoke-Aws ecr list-images --repository-name $repo).imageIds).Count
+    Write-Warning "ECR repository $repo : $images image(s) will be deleted."
+    Write-Warning "The state table $($o.StateTableName) is RETAINED (deletion protection, DeletionPolicy Retain): delete by hand."
+    Write-Warning 'The agent IAM user and its access key are not part of this stack: an admin removes them.'
+    $answer = Read-Host "Type the stack name '$SyncStack' to confirm"
+    if ($answer -ne $SyncStack) { throw 'Confirmation did not match - nothing deleted' }
+    Invoke-Aws cloudformation delete-stack --stack-name $SyncStack | Out-Null
+    & aws cloudformation wait stack-delete-complete --stack-name $SyncStack @common
+    if ($LASTEXITCODE -ne 0) { throw 'Stack delete did not complete - check stack events' }
+    "Stack deleted. Retained: DynamoDB table $($o.StateTableName)."
   }
 
   'teardown' {

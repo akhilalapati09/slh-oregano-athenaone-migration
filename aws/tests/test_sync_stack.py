@@ -1,0 +1,466 @@
+"""Structural tests for aws/sync-stack.yaml and the sync additions to aws/deployer-policy.json.
+
+No AWS calls: the template is parsed locally (CloudFormation short tags become plain dicts) and asserted on.
+"""
+import json
+import re
+from pathlib import Path
+
+import pytest
+import yaml
+
+AWS_DIR = Path(__file__).resolve().parent.parent
+TEMPLATE = AWS_DIR / "sync-stack.yaml"
+DEPLOYER_POLICY = AWS_DIR / "deployer-policy.json"
+
+ACCOUNT = "366218099789"
+REGION = "us-east-1"
+
+# Resource types that cannot carry tags in CloudFormation.
+NON_TAGGABLE_TYPES = {"AWS::SQS::QueuePolicy", "AWS::IAM::ManagedPolicy"}
+REQUIRED_TAGS = {"DataClassification": "PHI", "Workload": "data-migration", "Application": "oregon-migration-sync"}
+
+AGENT_ACTIONS_COMMANDS = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"}
+AGENT_ACTIONS_RESULTS = {"sqs:SendMessage"}
+AGENT_ACTIONS_S3 = {"s3:PutObject", "s3:AbortMultipartUpload"}
+
+
+# ---------------------------------------------------------------- loading helpers
+class _CfnLoader(yaml.SafeLoader):
+    """SafeLoader that turns CloudFormation short-form tags into their long-form dicts."""
+
+
+def _construct_tag(loader, suffix, node):
+    if isinstance(node, yaml.ScalarNode):
+        value = loader.construct_scalar(node)
+    elif isinstance(node, yaml.SequenceNode):
+        value = loader.construct_sequence(node, deep=True)
+    else:
+        value = loader.construct_mapping(node, deep=True)
+    if suffix == "Ref":
+        return {"Ref": value}
+    if suffix == "Condition":
+        return {"Condition": value}
+    if suffix == "GetAtt" and isinstance(value, str):
+        value = value.split(".", 1)
+    return {f"Fn::{suffix}": value}
+
+
+_CfnLoader.add_multi_constructor("!", _construct_tag)
+
+
+def _render(node):
+    """Readable string for a template value: Ref -> ${X}, GetAtt -> ${X.Attr}, Sub -> its text with variables rendered."""
+    if isinstance(node, str):
+        return node.replace("${AWS::Partition}", "aws")
+    if isinstance(node, dict) and set(node) == {"Ref"}:
+        return "${%s}" % node["Ref"]
+    if isinstance(node, dict) and set(node) == {"Fn::GetAtt"}:
+        return "${%s}" % ".".join(node["Fn::GetAtt"])
+    if isinstance(node, dict) and set(node) == {"Fn::Sub"}:
+        value = node["Fn::Sub"]
+        if isinstance(value, str):
+            return _render(value)
+        text, variables = value
+        for name, sub in variables.items():
+            text = text.replace("${%s}" % name, _render(sub))
+        return _render(text)
+    return json.dumps(node, sort_keys=True)
+
+
+@pytest.fixture(scope="module")
+def template():
+    return yaml.load(TEMPLATE.read_text(encoding="utf-8"), Loader=_CfnLoader)
+
+
+@pytest.fixture(scope="module")
+def resources(template):
+    return template["Resources"]
+
+
+@pytest.fixture(scope="module")
+def deployer():
+    return json.loads(DEPLOYER_POLICY.read_text(encoding="utf-8"))
+
+
+def _of_type(resources, rtype):
+    return {name: r for name, r in resources.items() if r["Type"] == rtype}
+
+
+def _one(resources, rtype, name_suffix=None):
+    found = _of_type(resources, rtype)
+    if name_suffix:
+        found = {n: r for n, r in found.items() if n.endswith(name_suffix)}
+    assert len(found) == 1, f"expected one {rtype} {name_suffix or ''}, got {sorted(found)}"
+    return next(iter(found.values()))
+
+
+def _statements(policy_document):
+    stmts = policy_document["Statement"]
+    return stmts if isinstance(stmts, list) else [stmts]
+
+
+def _actions(stmt):
+    actions = stmt["Action"]
+    return [actions] if isinstance(actions, str) else list(actions)
+
+
+def _resources_of(stmt):
+    res = stmt["Resource"]
+    return [_render(res)] if not isinstance(res, list) else [_render(r) for r in res]
+
+
+def _by_action(policy_document):
+    """action -> list of (effect, rendered resources, condition) over all statements."""
+    out = {}
+    for stmt in _statements(policy_document):
+        for action in _actions(stmt):
+            out.setdefault(action, []).append((stmt["Effect"], _resources_of(stmt), stmt.get("Condition")))
+    return out
+
+
+def _tags(resource):
+    return {t["Key"]: _render(t["Value"]) for t in resource["Properties"]["Tags"]}
+
+
+def _task_role_policy(resources):
+    role = _one(resources, "AWS::IAM::Role", "TaskRole")
+    (policy,) = role["Properties"]["Policies"]
+    return policy["PolicyDocument"]
+
+
+def _execution_role_policy(resources):
+    role = _one(resources, "AWS::IAM::Role", "ExecutionRole")
+    (policy,) = role["Properties"]["Policies"]
+    return policy["PolicyDocument"]
+
+
+# ---------------------------------------------------------------- template: interface
+def test_outputs_and_parameters_match_the_interface(template):
+    assert {
+        "CommandQueueUrl", "ResultQueueUrl", "StateTableName", "AgentPolicyArn", "EcrRepositoryUri", "TaskRoleArn",
+        "ServiceName", "LogGroupName",
+    } <= set(template["Outputs"])
+    assert {
+        "Client", "Bucket", "ClusterArn", "SubnetIds", "SecurityGroupId", "BoxInstanceId", "BoxSaSecretArn", "ImageTag",
+        "Owner", "ExpiresOn",
+    } <= set(template["Parameters"])
+    assert template["Parameters"]["ImageTag"]["Default"] == "latest"
+
+
+# ---------------------------------------------------------------- agent managed policy
+def test_agent_policy_write_only_prefix_scoped(resources):
+    policy = _one(resources, "AWS::IAM::ManagedPolicy")
+    by_action = _by_action(policy["Properties"]["PolicyDocument"])
+    commands = "${CommandsQueue.Arn}"
+    results = "${ResultsQueue.Arn}"
+    s3_sync = "arn:aws:s3:::${Bucket}/${Client}/sync/*"
+
+    assert set(by_action) == AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3
+    for action in AGENT_ACTIONS_COMMANDS:
+        assert by_action[action] == [("Allow", [commands], None)]
+    for action in AGENT_ACTIONS_RESULTS:
+        assert by_action[action] == [("Allow", [results], None)]
+    for action in AGENT_ACTIONS_S3:
+        assert by_action[action] == [("Allow", [s3_sync], None)]
+    assert "s3:GetObject" not in by_action
+    assert "s3:ListBucket" not in by_action
+    assert "s3:DeleteObject" not in by_action
+
+
+def test_no_iam_user_or_access_key_in_stack(resources):
+    assert not {r["Type"] for r in resources.values()} & {"AWS::IAM::User", "AWS::IAM::AccessKey"}
+
+
+# ---------------------------------------------------------------- queues
+def test_queues_encrypted_with_dlq(resources):
+    queues = _of_type(resources, "AWS::SQS::Queue")
+    dlq_names = {n for n, q in queues.items() if "RedrivePolicy" not in q["Properties"]}
+    live = {n: q for n, q in queues.items() if n not in dlq_names}
+    assert len(live) == 2 and len(dlq_names) == 2
+    for queue in queues.values():
+        assert queue["Properties"]["SqsManagedSseEnabled"] is True
+    for name, queue in live.items():
+        props = queue["Properties"]
+        assert props["VisibilityTimeout"] == 900
+        assert props["MessageRetentionPeriod"] == 345600
+        redrive = props["RedrivePolicy"]
+        assert redrive["maxReceiveCount"] == 5
+        target = redrive["deadLetterTargetArn"]["Fn::GetAtt"]
+        assert target[0] in dlq_names and target[1] == "Arn"
+    assert len({q["Properties"]["RedrivePolicy"]["deadLetterTargetArn"]["Fn::GetAtt"][0] for q in live.values()}) == 2
+    for name in dlq_names:
+        assert queues[name]["Properties"]["MessageRetentionPeriod"] == 1209600
+
+
+def test_queue_names_follow_convention(resources):
+    names = sorted(_render(q["Properties"]["QueueName"]) for q in _of_type(resources, "AWS::SQS::Queue").values())
+    assert names == [
+        "slh-migration-${Client}-sync-commands", "slh-migration-${Client}-sync-commands-dlq",
+        "slh-migration-${Client}-sync-results", "slh-migration-${Client}-sync-results-dlq",
+    ]
+
+
+def test_queue_policies_deny_non_tls_requests(resources):
+    queues = _of_type(resources, "AWS::SQS::Queue")
+    live = {n for n, q in queues.items() if "RedrivePolicy" in q["Properties"]}
+    policies = _of_type(resources, "AWS::SQS::QueuePolicy")
+    covered = set()
+    for policy in policies.values():
+        (stmt,) = _statements(policy["Properties"]["PolicyDocument"])
+        assert stmt["Effect"] == "Deny"
+        assert stmt["Principal"] == "*"
+        assert stmt["Condition"] == {"Bool": {"aws:SecureTransport": "false"}}
+        (queue_ref,) = policy["Properties"]["Queues"]
+        covered.add(queue_ref["Ref"])
+        assert _render(stmt["Resource"]) == "${%s.Arn}" % queue_ref["Ref"]
+    assert covered >= live
+
+
+# ---------------------------------------------------------------- state table
+def test_state_table_pitr_and_sse(resources):
+    table = _one(resources, "AWS::DynamoDB::Table")
+    props = table["Properties"]
+    assert props["BillingMode"] == "PAY_PER_REQUEST"
+    assert props["PointInTimeRecoverySpecification"]["PointInTimeRecoveryEnabled"] is True
+    assert props["SSESpecification"]["SSEEnabled"] is True
+    assert props["KeySchema"] == [
+        {"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"},
+    ]
+    assert {a["AttributeName"]: a["AttributeType"] for a in props["AttributeDefinitions"]} == {"pk": "S", "sk": "S"}
+    assert _render(props["TableName"]) == "slh-migration-${Client}-sync-state"
+
+
+def test_state_table_survives_stack_delete(resources):
+    table = _one(resources, "AWS::DynamoDB::Table")
+    assert table["DeletionPolicy"] == "Retain"
+    assert table["UpdateReplacePolicy"] == "Retain"
+    assert table["Properties"]["DeletionProtectionEnabled"] is True
+
+
+# ---------------------------------------------------------------- task role
+def test_task_role_ssm_limited_to_box(resources):
+    by_action = _by_action(_task_role_policy(resources))
+    instance = "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${BoxInstanceId}"
+    document = "arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript"
+    assert by_action["ssm:SendCommand"] == [("Allow", [instance, document], None)]
+    assert by_action["ssm:GetCommandInvocation"] == [("Allow", ["*"], None)]
+    assert {a for a in by_action if a.startswith("ssm:")} == {"ssm:SendCommand", "ssm:GetCommandInvocation"}
+
+
+def test_task_role_ec2_start_stop_tag_conditioned(resources):
+    by_action = _by_action(_task_role_policy(resources))
+    instance = "arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/${BoxInstanceId}"
+    tagged = {"StringEquals": {"aws:ResourceTag/Workload": "data-migration"}}
+    for action in ("ec2:StartInstances", "ec2:StopInstances"):
+        assert by_action[action] == [("Allow", [instance], tagged)]
+    assert by_action["ec2:DescribeInstances"] == [("Allow", ["*"], None)]
+    assert {a for a in by_action if a.startswith("ec2:")} == {
+        "ec2:StartInstances", "ec2:StopInstances", "ec2:DescribeInstances",
+    }
+
+
+def test_task_role_secret_read_limited_to_box_secret(resources):
+    by_action = _by_action(_task_role_policy(resources))
+    assert by_action["secretsmanager:GetSecretValue"] == [("Allow", ["${BoxSaSecretArn}"], None)]
+    assert {a for a in by_action if a.startswith("secretsmanager:")} == {"secretsmanager:GetSecretValue"}
+
+
+def test_task_role_sqs_dynamodb_s3_scoped(resources):
+    by_action = _by_action(_task_role_policy(resources))
+    assert by_action["sqs:SendMessage"] == [("Allow", ["${CommandsQueue.Arn}"], None)]
+    for action in ("sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"):
+        assert by_action[action] == [("Allow", ["${ResultsQueue.Arn}"], None)]
+    assert {a for a in by_action if a.startswith("sqs:")} == {
+        "sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes",
+    }
+    ddb = {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem", "dynamodb:Query"}
+    assert {a for a in by_action if a.startswith("dynamodb:")} == ddb
+    for action in ddb:
+        assert by_action[action] == [("Allow", ["${StateTable.Arn}"], None)]
+    objects = ["arn:aws:s3:::${Bucket}/${Client}/sync/*", "arn:aws:s3:::${Bucket}/${Client}/athena-loads/*"]
+    assert by_action["s3:GetObject"] == [("Allow", objects, None)]
+    assert by_action["s3:PutObject"] == [("Allow", objects, None)]
+    ((effect, bucket, condition),) = by_action["s3:ListBucket"]
+    assert (effect, bucket) == ("Allow", ["arn:aws:s3:::${Bucket}"])
+    prefixes = condition["StringLike"]["s3:prefix"]
+    assert sorted(_render(p) for p in prefixes) == ["${Client}/athena-loads/*", "${Client}/sync/*"]
+    assert {a for a in by_action if a.startswith("s3:")} == {"s3:GetObject", "s3:PutObject", "s3:ListBucket"}
+
+
+def test_no_wildcard_actions_and_only_documented_wildcard_resources(resources):
+    agent = _statements(_one(resources, "AWS::IAM::ManagedPolicy")["Properties"]["PolicyDocument"])
+    task = _statements(_task_role_policy(resources))
+    for stmt in agent + task:
+        assert stmt["Effect"] == "Allow"
+        assert all("*" not in a for a in _actions(stmt)), stmt
+    star_actions = sorted(a for s in agent + task if "*" in _resources_of(s) for a in _actions(s))
+    assert star_actions == ["ec2:DescribeInstances", "ssm:GetCommandInvocation"]
+
+
+def test_wildcard_resource_exceptions_are_commented_in_the_template():
+    text = TEMPLATE.read_text(encoding="utf-8")
+    assert re.search(r"(?i)GetCommandInvocation.*(resource-level|not support)", text, re.S)
+    assert re.search(r"(?i)DescribeInstances.*(resource-level|not support)", text, re.S)
+
+
+def test_assume_role_principals(resources):
+    task = _one(resources, "AWS::IAM::Role", "TaskRole")["Properties"]
+    execution = _one(resources, "AWS::IAM::Role", "ExecutionRole")["Properties"]
+    for props in (task, execution):
+        (stmt,) = props["AssumeRolePolicyDocument"]["Statement"]
+        assert stmt["Principal"] == {"Service": "ecs-tasks.amazonaws.com"}
+        assert stmt["Action"] == "sts:AssumeRole"
+        assert re.fullmatch(r"slh-migration-\$\{Client\}-sync-[a-z-]+", _render(props["RoleName"]))
+
+
+def test_execution_role_only_pulls_this_repo_and_writes_this_log_group(resources):
+    by_action = _by_action(_execution_role_policy(resources))
+    assert by_action["ecr:GetAuthorizationToken"] == [("Allow", ["*"], None)]  # does not support resource-level scoping
+    for action in ("ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability"):
+        assert by_action[action] == [("Allow", ["${Repository.Arn}"], None)]
+    for action in ("logs:CreateLogStream", "logs:PutLogEvents"):
+        assert by_action[action] == [("Allow", ["${LogGroup.Arn}"], None)]
+    assert set(by_action) == {
+        "ecr:GetAuthorizationToken", "ecr:BatchGetImage", "ecr:GetDownloadUrlForLayer", "ecr:BatchCheckLayerAvailability",
+        "logs:CreateLogStream", "logs:PutLogEvents",
+    }
+
+
+# ---------------------------------------------------------------- ECR, logs, ECS
+def test_ecr_repository_scan_on_push_keep_ten(resources):
+    repo = _one(resources, "AWS::ECR::Repository")["Properties"]
+    assert repo["ImageScanningConfiguration"] == {"ScanOnPush": True}
+    assert repo["EmptyOnDelete"] is True
+    (rule,) = json.loads(repo["LifecyclePolicy"]["LifecyclePolicyText"])["rules"]
+    assert rule["selection"]["countType"] == "imageCountMoreThan"
+    assert rule["selection"]["countNumber"] == 10
+    assert rule["action"] == {"type": "expire"}
+    assert _render(repo["RepositoryName"]).startswith("slh-migration-${Client}-sync-")
+
+
+def test_log_group_retention_ninety_days(resources):
+    group = _one(resources, "AWS::Logs::LogGroup")["Properties"]
+    assert group["RetentionInDays"] == 90
+    assert _render(group["LogGroupName"]).startswith("/slh-migration/")
+
+
+def test_task_definition_fargate_size_and_container_hardening(resources):
+    task = _one(resources, "AWS::ECS::TaskDefinition")["Properties"]
+    assert task["Cpu"] == "1024" and task["Memory"] == "2048"
+    assert task["RequiresCompatibilities"] == ["FARGATE"] and task["NetworkMode"] == "awsvpc"
+    assert task["TaskRoleArn"] == {"Fn::GetAtt": ["TaskRole", "Arn"]}
+    assert task["ExecutionRoleArn"] == {"Fn::GetAtt": ["ExecutionRole", "Arn"]}
+    (container,) = task["ContainerDefinitions"]
+    assert container["ReadonlyRootFilesystem"] is True
+    assert container["User"] not in ("0", "root", "0:0") and re.fullmatch(r"[1-9]\d*(:[1-9]\d*)?", container["User"])
+    log = container["LogConfiguration"]
+    assert log["LogDriver"] == "awslogs"
+    assert log["Options"]["awslogs-group"] == {"Ref": "LogGroup"}
+    assert log["Options"]["awslogs-region"] == {"Ref": "AWS::Region"}
+    assert _render(container["Image"]) == "${Repository.RepositoryUri}:${ImageTag}"
+
+
+def test_container_environment_has_references_only_no_secret_values(resources):
+    (container,) = _one(resources, "AWS::ECS::TaskDefinition")["Properties"]["ContainerDefinitions"]
+    env = {e["Name"]: _render(e["Value"]) for e in container["Environment"]}
+    assert env == {
+        "SYNC_CLIENT": "${Client}", "SYNC_BUCKET": "${Bucket}", "SYNC_COMMAND_QUEUE_URL": "${CommandsQueue}",
+        "SYNC_RESULT_QUEUE_URL": "${ResultsQueue}", "SYNC_STATE_TABLE": "${StateTable}",
+        "SYNC_BOX_INSTANCE_ID": "${BoxInstanceId}", "SYNC_BOX_SA_SECRET_ARN": "${BoxSaSecretArn}",
+        "AWS_REGION": "${AWS::Region}",
+    }
+    assert "Secrets" not in container
+
+
+def test_service_desired_zero_rootfs_readonly(resources):
+    service = _one(resources, "AWS::ECS::Service")["Properties"]
+    assert service["DesiredCount"] == 0
+    assert service["LaunchType"] == "FARGATE"
+    assert service["Cluster"] == {"Ref": "ClusterArn"}
+    vpc = service["NetworkConfiguration"]["AwsvpcConfiguration"]
+    assert vpc["AssignPublicIp"] == "DISABLED"
+    assert vpc["Subnets"] == {"Ref": "SubnetIds"}
+    assert vpc["SecurityGroups"] == [{"Ref": "SecurityGroupId"}]
+    (container,) = _one(resources, "AWS::ECS::TaskDefinition")["Properties"]["ContainerDefinitions"]
+    assert container["ReadonlyRootFilesystem"] is True
+
+
+# ---------------------------------------------------------------- tags
+def test_every_resource_tagged_phi_and_workload(resources):
+    for name, resource in resources.items():
+        if resource["Type"] in NON_TAGGABLE_TYPES:
+            continue
+        tags = _tags(resource)
+        for key, value in REQUIRED_TAGS.items():
+            assert tags.get(key) == value, f"{name}: tag {key}"
+        assert {"Name", "Owner", "ExpiresOn", "ManagedBy"} <= set(tags), name
+        assert tags["Owner"] == "${Owner}" and tags["ExpiresOn"] == "${ExpiresOn}"
+
+
+# ---------------------------------------------------------------- deployer policy
+_ACCT_REGION = f"{REGION}:{ACCOUNT}"
+_ALLOWED_RESOURCE = re.compile(
+    rf"arn:aws:(sqs:{_ACCT_REGION}:slh-migration-\*"
+    rf"|dynamodb:{_ACCT_REGION}:table/slh-migration-\*"
+    rf"|iam::{ACCOUNT}:(policy/slh-migration-\*|role/slh-migration-\*-sync-\*)"
+    rf"|ecr:{_ACCT_REGION}:repository/slh-migration-\*"
+    rf"|logs:{_ACCT_REGION}:log-group:/slh-migration/\*"
+    rf"|ecs:{_ACCT_REGION}:(service/\*/slh-migration-\*|task-definition/slh-migration-\*:\*))"
+)
+_ECS_TASK_ARN = f"arn:aws:ecs:{_ACCT_REGION}:task/*/*"
+_ECS_UNSCOPABLE = {"ecs:RegisterTaskDefinition", "ecs:DeregisterTaskDefinition", "ecs:DescribeTaskDefinition"}
+
+
+def _sync_statements(deployer):
+    stmts = [s for s in deployer["Statement"] if s["Sid"].startswith("Sync")]
+    assert stmts, "no Sync* statements in deployer-policy.json"
+    return stmts
+
+
+def test_deployer_additions_only_on_slh_migration_names(deployer):
+    for stmt in _sync_statements(deployer):
+        assert stmt["Effect"] == "Allow"
+        assert all("*" not in a.split(":", 1)[1] for a in _actions(stmt)), stmt["Sid"]
+        resources = stmt["Resource"] if isinstance(stmt["Resource"], list) else [stmt["Resource"]]
+        for resource in resources:
+            if resource == "*":
+                assert set(_actions(stmt)) <= _ECS_UNSCOPABLE or "kms:ViaService" in json.dumps(stmt["Condition"]), stmt["Sid"]
+            elif resource == _ECS_TASK_ARN:
+                assert "ecs:cluster" in json.dumps(stmt["Condition"]), stmt["Sid"]
+            else:
+                assert _ALLOWED_RESOURCE.fullmatch(resource), f"{stmt['Sid']}: {resource}"
+
+
+def test_deployer_covers_the_brief_actions(deployer):
+    granted = {a for s in _sync_statements(deployer) for a in _actions(s)}
+    brief = {
+        "sqs:CreateQueue", "sqs:DeleteQueue", "sqs:SetQueueAttributes", "sqs:GetQueueAttributes", "sqs:TagQueue",
+        "dynamodb:CreateTable", "dynamodb:DeleteTable", "dynamodb:DescribeTable", "dynamodb:UpdateTable",
+        "dynamodb:UpdateContinuousBackups", "dynamodb:TagResource",
+        "iam:CreatePolicy", "iam:DeletePolicy", "iam:GetPolicy", "iam:CreatePolicyVersion", "iam:DeletePolicyVersion",
+        "iam:ListPolicyVersions",
+        "ecr:CreateRepository", "ecr:DeleteRepository", "ecr:DescribeRepositories",
+        "logs:CreateLogGroup", "logs:DeleteLogGroup", "logs:PutRetentionPolicy",
+        "ecs:RegisterTaskDefinition", "ecs:DeregisterTaskDefinition", "ecs:CreateService", "ecs:UpdateService",
+        "ecs:DeleteService", "ecs:DescribeServices", "ecs:RunTask", "ecs:DescribeTasks", "iam:PassRole",
+    }
+    assert brief <= granted
+
+
+def test_deployer_pass_role_only_to_ecs_tasks(deployer):
+    (stmt,) = [s for s in _sync_statements(deployer) if "iam:PassRole" in _actions(s)]
+    assert _actions(stmt) == ["iam:PassRole"]
+    assert stmt["Resource"] == f"arn:aws:iam::{ACCOUNT}:role/slh-migration-*-sync-*"
+    assert stmt["Condition"] == {"StringEquals": {"iam:PassedToService": "ecs-tasks.amazonaws.com"}}
+
+
+def test_deployer_ecs_unscoped_actions_are_only_task_definitions(deployer):
+    star = [s for s in _sync_statements(deployer) if s["Resource"] == "*" and any(a.startswith("ecs:") for a in _actions(s))]
+    assert {a for s in star for a in _actions(s)} == _ECS_UNSCOPABLE
+
+
+def test_deployer_policy_is_valid_and_existing_statements_are_untouched(deployer):
+    sids = [s["Sid"] for s in deployer["Statement"]]
+    assert len(sids) == len(set(sids))
+    assert {"CloudFormationMigrationStacksOnly", "SharedBucketObjects", "Leftovers"} <= set(sids)

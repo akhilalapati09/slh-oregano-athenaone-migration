@@ -1,0 +1,468 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Oregon migration SYNC stack (one per client): command/result SQS queues (+ DLQs), DynamoDB state table, the agent's
+  write-only IAM managed policy, the controller's ECS Fargate task/service (desired count 0) with its roles, ECR
+  repository and log group. Does NOT create the agent's IAM user or access key. Stack name: slh-migration-<Client>-sync.
+  HOLDS PHI.
+
+Parameters:
+  Client:
+    Type: String
+    Default: oregano
+    AllowedPattern: '^[a-z0-9]{2,10}$'
+    Description: Short lowercase client id used in names and the S3 prefixes, e.g. oregano.
+  Bucket:
+    Type: String
+    Default: slh-migration-files-366218099789-us-east-1
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Shared migration bucket (stack slh-migration-shared-s3). The agent writes <Client>/sync/, the controller
+      writes <Client>/athena-loads/.
+  ClusterArn:
+    Type: String
+    AllowedPattern: '^arn:aws:ecs:[a-z0-9-]+:\d{12}:cluster/[A-Za-z0-9_-]+$'
+    Description: ARN of the existing ECS cluster that runs the controller service.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Private subnets for the controller task (outbound through NAT; no public IP is assigned).
+  SecurityGroupId:
+    Type: AWS::EC2::SecurityGroup::Id
+    Description: Security group for the controller task; needs outbound HTTPS and reach to the box's SQL Server (1433).
+  BoxInstanceId:
+    Type: AWS::EC2::Instance::Id
+    Description: The migration box (stack slh-migration-<Client>-athenapm-to-athenaone, output InstanceId).
+  BoxSaSecretArn:
+    Type: String
+    AllowedPattern: '^arn:aws:secretsmanager:[a-z0-9-]+:\d{12}:secret:.+$'
+    Description: ARN of the box's sa password secret (output SaPasswordSecretArn). Only the ARN is passed to the task.
+  ImageTag:
+    Type: String
+    Default: latest
+    AllowedPattern: '^[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$'
+    Description: Tag of the controller image in the ECR repository.
+  Owner:
+    Type: String
+    MinLength: 1
+    Description: Team or person accountable for cleanup.
+  ExpiresOn:
+    Type: String
+    AllowedPattern: '^\d{4}-\d{2}-\d{2}$'
+    Description: YYYY-MM-DD after which this stack should be deleted.
+
+Resources:
+  # ------------------------------------------------------------------ queues (SQS-managed SSE, TLS only, DLQ after 5 receives)
+  CommandsDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'slh-migration-${Client}-sync-commands-dlq'
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-commands-dlq'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  ResultsDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'slh-migration-${Client}-sync-results-dlq'
+      SqsManagedSseEnabled: true
+      MessageRetentionPeriod: 1209600
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-results-dlq'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  CommandsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'slh-migration-${Client}-sync-commands'
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 900
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt CommandsDlq.Arn
+        maxReceiveCount: 5
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-commands'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  ResultsQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'slh-migration-${Client}-sync-results'
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 900
+      MessageRetentionPeriod: 345600
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ResultsDlq.Arn
+        maxReceiveCount: 5
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-results'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  CommandsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref CommandsQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt CommandsQueue.Arn
+            Condition: {Bool: {aws:SecureTransport: 'false'}}
+
+  ResultsQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref ResultsQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt ResultsQueue.Arn
+            Condition: {Bool: {aws:SecureTransport: 'false'}}
+
+  # ------------------------------------------------------------------ state (~98k patients: must survive a stack delete)
+  StateTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'slh-migration-${Client}-sync-state'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      PointInTimeRecoverySpecification: {PointInTimeRecoveryEnabled: true}
+      SSESpecification: {SSEEnabled: true}
+      DeletionProtectionEnabled: true
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-state'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  # ------------------------------------------------------------------ agent policy (attached by an admin to the agent IAM user)
+  AgentPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'slh-migration-${Client}-sync-agent-policy'
+      Description: !Sub 'Sync agent for ${Client}: take commands, send results, write <bucket>/${Client}/sync/. Nothing else.'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: TakeCommands
+            Effect: Allow
+            Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
+            Resource: !GetAtt CommandsQueue.Arn
+          - Sid: SendResults
+            Effect: Allow
+            Action: sqs:SendMessage
+            Resource: !GetAtt ResultsQueue.Arn
+          - Sid: WriteOwnSyncPrefixOnly
+            Effect: Allow
+            Action: [s3:PutObject, s3:AbortMultipartUpload]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/sync/*'
+
+  # ------------------------------------------------------------------ controller roles
+  TaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'slh-migration-${Client}-sync-task-role'
+      Description: !Sub 'Sync controller for ${Client} - own queues, state table, S3 prefixes and the migration box only.'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub 'slh-migration-${Client}-sync-task-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: SendCommands
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt CommandsQueue.Arn
+              - Sid: ConsumeResults
+                Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt ResultsQueue.Arn
+              - Sid: StateTableItems
+                Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem, dynamodb:UpdateItem, dynamodb:DeleteItem, dynamodb:Query]
+                Resource: !GetAtt StateTable.Arn
+              - Sid: ObjectsInSyncAndAthenaLoads
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/sync/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/athena-loads/*'
+              - Sid: ListOwnPrefixesOnly
+                Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}'
+                Condition:
+                  StringLike:
+                    s3:prefix: [!Sub '${Client}/sync/*', !Sub '${Client}/athena-loads/*']
+              - Sid: RunShellScriptOnBoxOnly
+                Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${BoxInstanceId}'
+                  - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}::document/AWS-RunShellScript'
+              # ssm:GetCommandInvocation does not support resource-level permissions, so '*' is the only possible
+              # scope. A command id is unguessable and is returned only to the caller of SendCommand.
+              - Sid: ReadCommandResults
+                Effect: Allow
+                Action: ssm:GetCommandInvocation
+                Resource: '*'
+              - Sid: StartStopBoxOnly
+                Effect: Allow
+                Action: [ec2:StartInstances, ec2:StopInstances]
+                Resource: !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/${BoxInstanceId}'
+                Condition:
+                  StringEquals: {aws:ResourceTag/Workload: data-migration}
+              # ec2:DescribeInstances does not support resource-level permissions ('*' is the only possible scope).
+              - Sid: DescribeInstances
+                Effect: Allow
+                Action: ec2:DescribeInstances
+                Resource: '*'
+              - Sid: ReadBoxSaSecret
+                Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref BoxSaSecretArn
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-task-role'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub 'slh-migration-${Client}-sync-execution-role'
+      Description: !Sub 'Fargate agent for the ${Client} sync controller - pull its image and write its logs only.'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: ecs-tasks.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: !Sub 'slh-migration-${Client}-sync-execution-policy'
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              # ecr:GetAuthorizationToken does not support resource-level permissions.
+              - Sid: EcrLogin
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: '*'
+              - Sid: PullOwnImage
+                Effect: Allow
+                Action: [ecr:BatchGetImage, ecr:GetDownloadUrlForLayer, ecr:BatchCheckLayerAvailability]
+                Resource: !GetAtt Repository.Arn
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt LogGroup.Arn
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-execution-role'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  # ------------------------------------------------------------------ controller runtime
+  Repository:
+    Type: AWS::ECR::Repository
+    Properties:
+      RepositoryName: !Sub 'slh-migration-${Client}-sync-controller'
+      EmptyOnDelete: true
+      ImageScanningConfiguration: {ScanOnPush: true}
+      EncryptionConfiguration: {EncryptionType: AES256}
+      LifecyclePolicy:
+        LifecyclePolicyText: |
+          {"rules": [{"rulePriority": 1, "description": "Keep the last 10 images",
+            "selection": {"tagStatus": "any", "countType": "imageCountMoreThan", "countNumber": 10},
+            "action": {"type": "expire"}}]}
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-controller'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  LogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/slh-migration/${Client}-sync/controller'
+      RetentionInDays: 90
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-controller-logs'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  TaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub 'slh-migration-${Client}-sync-controller'
+      RequiresCompatibilities: [FARGATE]
+      NetworkMode: awsvpc
+      Cpu: '1024'
+      Memory: '2048'
+      RuntimePlatform: {OperatingSystemFamily: LINUX, CpuArchitecture: X86_64}
+      TaskRoleArn: !GetAtt TaskRole.Arn
+      ExecutionRoleArn: !GetAtt ExecutionRole.Arn
+      Volumes:
+        - Name: tmp
+      ContainerDefinitions:
+        - Name: controller
+          Image: !Sub '${Repository.RepositoryUri}:${ImageTag}'
+          Essential: true
+          User: '10001:10001'
+          ReadonlyRootFilesystem: true
+          MountPoints:
+            - {SourceVolume: tmp, ContainerPath: /tmp, ReadOnly: false}
+          Environment:
+            - {Name: SYNC_CLIENT, Value: !Ref Client}
+            - {Name: SYNC_BUCKET, Value: !Ref Bucket}
+            - {Name: SYNC_COMMAND_QUEUE_URL, Value: !Ref CommandsQueue}
+            - {Name: SYNC_RESULT_QUEUE_URL, Value: !Ref ResultsQueue}
+            - {Name: SYNC_STATE_TABLE, Value: !Ref StateTable}
+            - {Name: SYNC_BOX_INSTANCE_ID, Value: !Ref BoxInstanceId}
+            - {Name: SYNC_BOX_SA_SECRET_ARN, Value: !Ref BoxSaSecretArn}
+            - {Name: AWS_REGION, Value: !Ref 'AWS::Region'}
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref LogGroup
+              awslogs-region: !Ref 'AWS::Region'
+              awslogs-stream-prefix: controller
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-controller'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  Service:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: !Sub 'slh-migration-${Client}-sync-controller'
+      Cluster: !Ref ClusterArn
+      TaskDefinition: !Ref TaskDefinition
+      DesiredCount: 0          # started on purpose, after the image is pushed: aws ecs update-service --desired-count 1
+      LaunchType: FARGATE
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: [!Ref SecurityGroupId]
+      Tags:
+        - {Key: Name, Value: !Sub 'slh-migration-${Client}-sync-controller'}
+        - {Key: Project, Value: !Sub 'slh-${Client}-migration-sync'}
+        - {Key: Workload, Value: data-migration}
+        - {Key: Client, Value: !Ref Client}
+        - {Key: Application, Value: oregon-migration-sync}
+        - {Key: Environment, Value: migration}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ExpiresOn, Value: !Ref ExpiresOn}
+        - {Key: DataClassification, Value: PHI}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+Outputs:
+  CommandQueueUrl:
+    Value: !Ref CommandsQueue
+  ResultQueueUrl:
+    Value: !Ref ResultsQueue
+  StateTableName:
+    Value: !Ref StateTable
+  AgentPolicyArn:
+    Description: Attach to the agent IAM user (created by hand by an AWS admin).
+    Value: !Ref AgentPolicy
+  EcrRepositoryUri:
+    Value: !GetAtt Repository.RepositoryUri
+  TaskRoleArn:
+    Value: !GetAtt TaskRole.Arn
+  ExecutionRoleArn:
+    Value: !GetAtt ExecutionRole.Arn
+  ServiceName:
+    Value: !GetAtt Service.Name
+  LogGroupName:
+    Value: !Ref LogGroup
