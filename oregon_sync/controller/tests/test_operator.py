@@ -549,6 +549,21 @@ def test_a_file_less_unbalanced_load_approves_only_with_allow_unbalanced(env):
 def test_status_warns_while_a_load_carries_pending_appointments(env):
     run = migration_awaiting(env, phase="delta")
     assert not any(line.startswith("warning:") for line in env.operator().status(run.run_id))
-    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], appointments_pending=True)
+    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], appointments_pending="composite")
     warnings = [line for line in env.operator().status(run.run_id) if line.startswith("warning:")]
-    assert warnings == [operator_module.PENDING_WARNING] and env.operator().appointments_pending("L001")
+    assert warnings == [operator_module.PENDING_WARNINGS["composite"]]
+    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], appointments_pending="duplicate_keys")
+    assert env.operator().pending_warning("L001") == operator_module.PENDING_WARNINGS["duplicate_keys"]
+    assert "repeated" in operator_module.PENDING_WARNINGS["duplicate_keys"]
+
+
+
+def test_re_approving_a_delivered_run_s_load_writes_its_missing_marks(env):
+    run = migration_awaiting(env)                             # approved before the last_load mark existed
+    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], status="approved")
+    env.state.runs[run.run_id] = dataclasses.replace(run, status="delivered")
+    env.state.marks = {"pm": run.run_id, "ehr": "2026-11-23T11:00:00", "migration_done": run.run_id}
+    env.operator().approve_load("L001", "Ops Reviewer")
+    assert env.state.marks["last_load"] == "L001" and env.state.runs[run.run_id].status == "delivered"
+    env.clock.t += 60                                         # a new run id
+    assert env.controller().start_run(None, phase="delta").phase == "delta"     # no APPROVAL_IN_PROGRESS any more

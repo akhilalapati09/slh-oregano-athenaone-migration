@@ -73,6 +73,7 @@ class Run:
     snapshot_tables: tuple[str, ...] = ()                   # delta: the tables of this run's PM snapshot
     touched: dict[str, int] = field(default_factory=dict)   # delta: TOUCHED_COUNTS (counts only)
     full_snapshot: bool = False                             # delta: every listed patient touched (re-baseline)
+    request: str | None = None                              # the sync-now request this run served (cleared once only)
 
 
 @dataclass(frozen=True)
@@ -119,7 +120,8 @@ class Load:
     rejected_by: str | None = None
     rejected_at: str | None = None
     rejected_reason: str | None = None
-    appointments_pending: bool = False   # a delta that carried its appointment baseline (unsafe key): changes still pending
+    appointments_pending: str | None = None   # a delta that carried its appointment baseline: why ("composite" key or
+                                              # "duplicate_keys" under the id key) - its appointment changes still wait
 
 
 def bump(obj: _T) -> _T:
@@ -262,6 +264,7 @@ def run_to_item(run: Run) -> dict[str, Any]:
         "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
         "etl_run": run.etl_run, "failed_in": run.failed_in, "build_refused": run.build_refused,
         "snapshot_tables": list(run.snapshot_tables), "touched": run.touched, "full_snapshot": run.full_snapshot,
+        "request": run.request,
     })
 
 
@@ -273,7 +276,7 @@ def item_to_run(item: dict[str, Any]) -> Run:
         a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
         float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
         a.get("etl_run"), a.get("failed_in"), a.get("build_refused"), tuple(a.get("snapshot_tables", ())),
-        a.get("touched", {}), a.get("full_snapshot", False),
+        a.get("touched", {}), a.get("full_snapshot", False), a.get("request"),
     )
 
 
@@ -325,4 +328,4 @@ def item_to_load(item: dict[str, Any]) -> Load:
     return Load(a["load_id"], a["status"], a["files"], a.get("approved_by"), a.get("approved_at"), a["version"],
                 a.get("run_id"), {name: tuple(cols) for name, cols in a.get("keys", {}).items()}, a.get("duplicate_keys", {}),
                 a.get("balanced"), a.get("rejected_by"), a.get("rejected_at"), a.get("rejected_reason"),
-                a.get("appointments_pending", False))
+                a.get("appointments_pending"))

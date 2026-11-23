@@ -136,7 +136,7 @@ def test_a_request_is_cleared_only_after_its_run_started(env):
     env.operator().sync_now()
     ctl = scheduled(env)
 
-    def refused(manifest_sha256, phase, full_snapshot=False):
+    def refused(manifest_sha256, phase, **options):
         raise ControllerError("RUN_ACTIVE")
 
     ctl.start_run = refused
@@ -193,3 +193,33 @@ def test_pause_schedule_validates_the_operator_and_writes_conditionally(env):
     assert err.value.code == "BAD_APPROVER"
     env.operator().pause_schedule("Ops Reviewer")
     assert env.state.marks["schedule"].startswith("paused|") and "Ops Reviewer" in env.state.marks["schedule"]
+
+
+
+def test_a_plain_sync_now_does_not_drop_a_pending_full_snapshot_request(env):
+    migration_delivered(env)
+    env.operator().sync_now(full_snapshot=True)
+    env.clock.t += 60
+    assert env.operator().sync_now().startswith("pending-full:")           # full wins
+
+
+def test_a_request_already_served_by_the_active_run_is_cleared_not_run_again(env):
+    migration_delivered(env)
+    request = env.operator().sync_now(full_snapshot=True)
+    ctl = scheduled(env)
+    real = env.state.set_mark
+
+    def killed_on_clear(name, value, expected):
+        if name == "sync_request" and value.startswith("done:"):
+            raise RuntimeError("killed")
+        real(name, value, expected)
+
+    env.state.set_mark = killed_on_clear
+    with pytest.raises(RuntimeError):
+        ctl.tick()                                                         # started, then killed before the clear
+    served = run_of(env)
+    assert served.request == request and env.state.marks["sync_request"] == request
+    env.state.set_mark = real
+    env.state.runs[served.run_id] = dataclasses.replace(served, status="empty")
+    ctl.tick()
+    assert env.state.active == served.run_id and env.state.marks["sync_request"].startswith("done:")

@@ -56,6 +56,8 @@ CANCEL_COLUMN, CANCEL_REASON = "Appointment Cancel Reason", "deleted in source"
 STATE_DIR = "_state"
 UNSAFE = ("appointments: not diffed - unsafe key (baseline carried forward; changes pending until Appointment Record "
           "Number 1 carries the PM appointment id in both the baseline and the current export)")
+REPEATED = ("appointments: not diffed - repeated appointment id (baseline carried forward; changes pending until the "
+            "repeated Appointment Record Number 1 is fixed at the source or the appointments are re-migrated)")
 KEY_CHANGED = "key changed since baseline"
 NOTES = ("clientrecordnumber: import as insert (no update)", "clinical: additions and changes only",
          "provider_worksheet, EHR_S00 and lookup outputs: not part of a delta load")
@@ -189,7 +191,7 @@ class _Delta:
         self.keys: dict[str, tuple[str, ...]] = {}
         self.duplicates: dict[str, int] = {}
         self.refused = False     # a file refused for a changed key: the load is not balanced
-        self.pending = False     # the appointments were not diffed (unsafe key): their changes wait for a later cycle
+        self.pending: str | None = None   # why the appointments were not diffed ("composite" / "duplicate_keys")
 
     def deliver(self, name: str, path: Path, rows: int) -> None:
         if rows:
@@ -284,12 +286,14 @@ class _Delta:
         if current_kind != baseline_kind or current_kind == "composite" or repeated:
             if current_kind != baseline_kind:
                 self.refused = True
+                note = KEY_CHANGED
             else:
-                self.pending = True
+                self.pending = "composite" if current_kind == "composite" else "duplicate_keys"
+                note = UNSAFE if self.pending == "composite" else REPEATED
             for name in APPOINTMENT_FILES:
                 self.carry(name, f"{name}.csv", base_keys[name])
                 self.carry_state(name)
-            return {"note": KEY_CHANGED if current_kind != baseline_kind else UNSAFE, "rows": rows}
+            return {"note": note, "rows": rows}
         with contextlib.ExitStack() as stack:
             now = [stack.enter_context(open_manifest(manifests[n]))[1] for n in APPOINTMENT_FILES]
             before = [stack.enter_context(open_manifest(bases[n]))[1] for n in APPOINTMENT_FILES]
@@ -378,7 +382,7 @@ def _balanced(recon: dict) -> bool:
     if any(e.get("note") == KEY_CHANGED for e in [*entries, appointments]):
         return False
     rows = all(e["sent"] == e["to_send"] for e in entries)
-    if appointments.get("note") == UNSAFE:
+    if appointments.get("note") in (UNSAFE, REPEATED):
         return rows and all(t["landed"] == t["loaded"] for t in recon["staging"].values())
     appointment_rows = all(appointments[f"sent_{n}"] == appointments[f"to_send_{n}"] for n in APPOINTMENT_FILES)
     staging = all(t["landed"] == t["loaded"] for t in recon["staging"].values())
@@ -427,19 +431,22 @@ def build_delta_load(ctx: StageContext, run: Run, sink: loads.AthenaSink | None 
             counts = loads.documents_file(ctx.objects, attachments, tmp / f"{loads.DOCUMENTS}.csv", tmp, exported)
             excluded.patients |= counts.excluded.patients
             documents = delta.run_file(loads.DOCUMENTS, f"{loads.DOCUMENTS}.csv", tmp / f"{loads.DOCUMENTS}.csv",
-                                       counts.uploaded)
+                                       counts.uploaded) | {"excluded_rows": counts.excluded.rows}
         for name, spec in ATHENA_FILES.items():
             file_name = f"{loads.CLINICAL_DIR}/{name}.csv" if name.startswith("EHR_") else f"{name}.csv"
             if (spec.source.startswith("ehr") or name == loads.DOCUMENTS) and spec.hashed and file_name not in delta.keys \
                     and f"{delta.base_prefix}{loads.HASHES_DIR}/{name}.csv.gz" in delta.base_keys:
                 delta.carry(name, file_name)
-        empty = not delta.files and not delta.refused
+        staging = loads.staging_totals(batches)
+        staging_balanced = all(t["landed"] == t["loaded"] for t in staging.values())
+        empty = not delta.files and not delta.refused and staging_balanced   # a staging gap is never an empty cycle
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "phase": "delta",
                  "baseline": baseline.load_id, "touched": run.touched, "batches": len(batches), "files": files,
                  "appointments": appointments, "clinical": clinical, "documents": documents,
-                 "not_in_delta": skipped, "notes": list(NOTES), "staging": loads.staging_totals(batches), "empty": empty,
+                 "not_in_delta": skipped, "notes": list(NOTES), "staging": staging, "empty": empty,
                  "appointments_pending": delta.pending,
-                 "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows}}
+                 "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows,
+                              "excluded_document_rows": documents.get("excluded_rows", 0)}}
         recon["balanced"] = _balanced(recon)
         report = tmp / loads.RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")

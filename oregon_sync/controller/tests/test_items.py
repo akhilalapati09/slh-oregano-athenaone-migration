@@ -217,5 +217,5 @@ def test_delta_run_fields_round_trip_and_validate():
 
 
 def test_load_appointments_pending_round_trip():
-    load = dataclasses.replace(LOAD, appointments_pending=True)
-    assert item_to_load(load_to_item(load)) == load and LOAD.appointments_pending is False
+    load = dataclasses.replace(LOAD, appointments_pending="duplicate_keys")
+    assert item_to_load(load_to_item(load)) == load and LOAD.appointments_pending is None

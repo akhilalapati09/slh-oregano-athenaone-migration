@@ -166,6 +166,11 @@ def csv_writer(fh):
     return csv.writer(fh, lineterminator="\r\n")   # the ETL export's dialect (etl/run_etl.py TO_CSV)
 
 
+def patient_id(value: str) -> str:
+    """The one normalisation of a PM PatientId compared across files (export, clinical, documents): surrounding blanks."""
+    return value.strip()
+
+
 @dataclass
 class Excluded:
     """Rows of patients the ETL excluded (not in demographicsmatch): never delivered, only counted."""
@@ -175,7 +180,7 @@ class Excluded:
 
 def _kept(rows: Iterable[list[str]], column: int | None, keep: set[str] | None, excluded: Excluded) -> Iterator[list[str]]:
     for row in rows:
-        if keep is not None and column is not None and len(row) > column and row[column] not in keep:
+        if keep is not None and column is not None and len(row) > column and patient_id(row[column]) not in keep:
             excluded.rows += 1
             excluded.patients.add(row[column])
         else:
@@ -213,7 +218,7 @@ def column_values(path: Path, name: str, column: str) -> set[str]:
         if column not in header:
             raise LoadError("KEY_COLUMN_MISSING", name)
         index = header.index(column)
-        return {row[index] for row in rows}
+        return {patient_id(row[index]) for row in rows}
     finally:
         rows.close()
 
@@ -240,7 +245,7 @@ def _uploaded(rows: Iterable[list[str]], header: list[str], counts: _DocumentCou
         counts.rows_in += 1
         if len(row) != len(header):
             raise LoadError("CSV_ROW_WIDTH", DOCUMENTS)
-        if patients is not None and patient is not None and row[patient] not in patients:
+        if patients is not None and patient is not None and patient_id(row[patient]) not in patients:
             counts.excluded.rows += 1
             counts.excluded.patients.add(row[patient])
         elif row[status] == UPLOADED:
@@ -315,7 +320,7 @@ class _Population:
 
     def __init__(self, listed: dict[int, PatientRow], profiles: list[int]):
         self.listed, self.profiles = listed, profiles
-        self.run_ids = {r.patient_id.strip() for p in profiles if (r := listed.get(p)) and r.patient_id.strip()}
+        self.run_ids = {patient_id(r.patient_id) for p in profiles if (r := listed.get(p)) and patient_id(r.patient_id)}
         self.exported: set[str] = set()
         self.categories: set[str] = set()
         self.files: dict[str, dict[str, int]] = {}
@@ -342,7 +347,7 @@ class _Population:
                 continue
             if name == "demographicsmatch" and category is not None:
                 self.categories.add(row[category])
-            value = row[key].strip()
+            value = patient_id(row[key])
             if value in self.run_ids:
                 counts["in_run"] += 1
                 if name == "demographicsmatch":
@@ -356,13 +361,13 @@ class _Population:
         exported = unlisted = 0
         for profile in self.profiles:
             row = self.listed.get(profile)
-            patient_id = row.patient_id.strip() if row else ""
+            pid = patient_id(row.patient_id) if row else ""
             if row is None:
                 unlisted += 1
-            elif patient_id and patient_id in self.exported:
+            elif pid and pid in self.exported:
                 exported += 1
             else:
-                by["no_patient_id" if not patient_id else "not_included" if not row.included else "dropped_by_etl"] += 1
+                by["no_patient_id" if not pid else "not_included" if not row.included else "dropped_by_etl"] += 1
         return {"files": self.files, "patients": len(self.profiles), "exported": exported, "excluded": sum(by.values()),
                 "excluded_by": by, "unlisted": unlisted}
 
@@ -469,7 +474,8 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "batches": len(batches),
                  "patients": sum(len(b.patient_profile_ids) for b in batches), "files": load.entries, "clinical": clinical,
                  "documents": documents, "staging": staging_totals(batches), "population": population.summary(),
-                 "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows}}
+                 "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows,
+                              "excluded_document_rows": documents["excluded_rows"]}}
         recon["balanced"] = _balanced(recon)
         report = tmp / RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")

@@ -127,7 +127,8 @@ class Controller:
 
     # ---- start-run --------------------------------------------------------------------------------------------------------
 
-    def start_run(self, manifest_sha256: str | None, phase: str = "migration", full_snapshot: bool = False) -> Run:
+    def start_run(self, manifest_sha256: str | None, phase: str = "migration", full_snapshot: bool = False,
+                  request: str | None = None) -> Run:
         """A new migration run owning the agent. Refused with MIGRATION_DONE once a migration load was approved (the
         migration_done mark, written by approve-load), MIGRATION_AWAITING_APPROVAL while a migration run's load waits for
         the operator (approve-load or reject-load first), and RUN_ACTIVE while the active run is not terminal. A migration
@@ -139,8 +140,8 @@ class Controller:
         active_id = self._state.get_active_run_id()
         active = self._state.get_run(active_id) if active_id is not None else None
         if phase == "delta":
-            if self._state.get_mark("migration_done") is None:
-                raise ControllerError("NO_MIGRATION")
+            if self._state.get_mark("migration_done") is None or self._state.get_mark("ehr") is None:
+                raise ControllerError("NO_MIGRATION")   # a delta asks the EHR from the approved migration's watermark
             if active is not None and active.load_id is not None and active.load_id != self._state.get_mark("last_load"):
                 load = self._state.get_load(active.load_id)
                 if load is not None and load.status == "approved":   # approve-load stopped before last_load moved
@@ -156,7 +157,8 @@ class Controller:
         commands = {self._new_id(): kind for kind in kinds}
         run_id = "R" + datetime.fromtimestamp(now, UTC).strftime("%Y%m%d%H%M%S")
         run = Run(run_id, phase, "planning", None, utc_iso(now), 0, manifest_sha256, commands,
-                  {kind: 1 for kind in kinds}, (), now, {}, now, full_snapshot=full_snapshot and phase == "delta")
+                  {kind: 1 for kind in kinds}, (), now, {}, now, full_snapshot=full_snapshot and phase == "delta",
+                  request=request)
         try:
             self._state.put_run(run, None)
         except StaleState:
@@ -212,6 +214,9 @@ class Controller:
         between keeps it; a second start is refused while the first run is in progress."""
         active = self._active_run()
         request = self._state.get_mark("sync_request")
+        if request is not None and active is not None and active.request == request:
+            self._clear_request(request, active.run_id)   # served already (killed before the clear): never run it again
+            return
         started = active.started_at if active is not None and active.phase == "delta" else None
         reason = scheduler.due(self._now(), self._state.get_mark("migration_done") is not None,
                                active.status if active is not None else None, started, self._schedule_hours, request,
@@ -220,16 +225,19 @@ class Controller:
             return
         full = reason == "requested" and request.startswith(scheduler.PENDING_FULL)
         try:
-            run = self.start_run(None, "delta", full_snapshot=full)
+            run = self.start_run(None, "delta", full_snapshot=full, request=request if reason == "requested" else None)
         except (ControllerError, StaleState) as exc:
             log.warning("delta_not_started reason=%s code=%s", reason, getattr(exc, "code", type(exc).__name__))
             return
         log.info("delta_scheduled run=%s reason=%s full_snapshot=%s", run.run_id, reason, full)
         if reason == "requested":
-            try:
-                self._state.set_mark("sync_request", scheduler.DONE + utc_iso(self._now()), request)
-            except StaleState:
-                log.warning("sync_request_changed run=%s action=keep", run.run_id)   # a newer request: served next time
+            self._clear_request(request, run.run_id)
+
+    def _clear_request(self, request: str, run_id: str) -> None:
+        try:
+            self._state.set_mark("sync_request", scheduler.DONE + utc_iso(self._now()), request)
+        except StaleState:
+            log.warning("sync_request_changed run=%s action=keep", run_id)   # a newer request: served next time
 
     def _handle(self, message: Message, ctx: tuple[Run, list[Batch]] | None) -> tuple[Run, list[Batch]] | None:
         try:

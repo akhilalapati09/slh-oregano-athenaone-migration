@@ -147,7 +147,12 @@ class DeltaRuns:
         table_seen = [""]
         try:
             touched, counts = self._touched(run, table_seen)
-        except (deltas.DeltaError, PatientListError, _Missing) as exc:
+        except deltas.DeltaError as exc:
+            if exc.__cause__ is not None and is_transient(exc.__cause__):   # a dropped connection while reading the gzip
+                log.warning("delta_planning_deferred run=%s code=%s", run.run_id, fault_code(exc.__cause__))
+                raise PlanningDeferred(fault_code(exc.__cause__)) from None
+            return self._failed(run, exc.code, exc.table or table_seen[0])
+        except (PatientListError, _Missing) as exc:
             return self._failed(run, exc.code, getattr(exc, "table", "") or table_seen[0])
         except Exception as exc:
             if is_transient(exc):

@@ -87,9 +87,14 @@ controller approve-load L00x --by "<name>"                         # or: control
   are carried into each load unchanged and no appointment row is sent - the changes are deferred, not lost, but they
   are only delivered once both the baseline and the export carry the id. Populating the column after L001 makes the
   next delta refuse the appointments as `key changed since baseline` (still carried, load not balanced): that needs a
-  decision on re-sending the appointments; it is not automated.
+  decision on re-sending the appointments; it is not automated. A REPEATED appointment id (warning "a repeated
+  Appointment Record Number 1") keeps the appointments pending too: that needs a data fix at the source, or a
+  re-migration of the appointments.
 - `key changed since baseline`: a file's key columns differ from the baseline load's - the file is not compared, its
-  baseline is carried forward unchanged (its changes stay pending) and the load is not balanced. `--allow-unbalanced`
+  baseline is carried forward unchanged and the load is not balanced. For a PM file (a full export every cycle) its
+  changes stay pending and go out once the key is settled; for a clinical file or documents (only the touched patients'
+  rows each cycle) that cycle's changes go out only when the patient is touched again, or with
+  `controller sync-now --full-snapshot` once the key is settled. `--allow-unbalanced`
   approves such a load after review (a load with no file to send is then approved without copies: only the marks move).
   `reject-load` leaves every mark where it was: the next cycle finds the same changes again.
 - `failed_in=planning`: the previous PM snapshot, a patient list or the changed-ids file could not be used

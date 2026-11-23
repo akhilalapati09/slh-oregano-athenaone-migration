@@ -174,7 +174,7 @@ def test_reconciliation_counts_balance(env, ctx, ready):
     assert recon["balanced"] is True
     assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 5, "rows_out": 5, "batches": 2, "excluded_rows": 0}
     assert recon["clinical"]["EHR_S05_vitals_B"] == {"rows_in": 2, "rows_out": 2, "batches": 1, "excluded_rows": 0}
-    assert recon["excluded"] == {"excluded_patients": 0, "excluded_clinical_rows": 0}
+    assert recon["excluded"] == {"excluded_patients": 0, "excluded_clinical_rows": 0, "excluded_document_rows": 0}
     assert recon["documents"] == {"rows_in": 5, "uploaded": 2, "rows_out": 2, "excluded_rows": 0,
                                   "not_uploaded": {"failed/FILE_LOCKED": 1, "rejected/FILE_MISSING": 2}}
     assert recon["staging"] == {"PatientProfile": {"landed": 4, "loaded": 4, "nulled": 0},
@@ -506,5 +506,14 @@ def test_clinical_rows_and_documents_of_excluded_patients_are_not_delivered(env,
     assert all(r[1] != "PMX900102" for r in problems) and len(problems) == 4
     recon = reconciliation(env)
     assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 5, "rows_out": 4, "batches": 2, "excluded_rows": 1}
-    assert recon["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1}
+    assert recon["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1, "excluded_document_rows": 0}
     assert recon["balanced"] is True
+
+
+
+def test_padded_patient_ids_are_matched_in_the_full_load(env, ctx, ready):
+    demo = read_csv(env.objects.data[EXPORT + "demographicsmatch.csv"])
+    env.objects.put(EXPORT + "demographicsmatch.csv", csv_bytes(demo[0], [r[:3] + [f" {r[3]} "] for r in demo[1:]]))
+    loads.build_full_load(ctx, ready)
+    assert reconciliation(env)["excluded"]["excluded_clinical_rows"] == 0
+    assert reconciliation(env)["population"]["exported"] == 4

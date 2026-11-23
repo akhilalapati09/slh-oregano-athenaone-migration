@@ -155,7 +155,7 @@ def test_appointments_whose_key_fell_back_to_the_composite_are_refused_and_carri
     load = delta_loads.build_delta_load(ctx, delta_run(env))
     assert not any(n.startswith("appointment") for n in load.files)
     assert recon(env)["appointments"]["note"] == "key changed since baseline"
-    assert load.balanced is False and load.status == "awaiting_approval" and not load.appointments_pending
+    assert load.balanced is False and load.status == "awaiting_approval" and load.appointments_pending is None
     for name in ("appointment_future", "appointment_history"):                         # the baseline is carried unchanged
         assert env.objects.data[L2 + f"_hashes/{name}.csv.gz"] == env.objects.data[L1 + f"_hashes/{name}.csv.gz"]
         assert env.objects.data[L2 + f"_state/{name}.csv"] == env.objects.data[L1 + f"{name}.csv"]
@@ -318,7 +318,7 @@ def test_obsolete_patient_not_resent_as_new(env, ctx, baseline):
     load = delta_loads.build_delta_load(ctx, delta_run(env, edited))
     assert "clinical/EHR_S01_problems.csv" not in load.files                           # nothing sent for them
     assert recon(env)["files"]["demographicsmatch.csv"]["removed"] == 1
-    assert recon(env)["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1}
+    assert recon(env)["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1, "excluded_document_rows": 0}
     assert recon(env)["clinical"]["EHR_S01_problems"]["excluded_rows"] == 1
 
 
@@ -350,3 +350,36 @@ def test_manifests_with_different_volatile_lists_are_not_compared(env, ctx, base
     load = delta_loads.build_delta_load(ctx, delta_run(env, full.problem_rows(2, 100, extracted="11/24/2026")))
     assert recon(env)["clinical"]["EHR_S01_problems"]["note"] == "key changed since baseline"
     assert env.objects.data[L2 + "_hashes/EHR_S01_problems.csv.gz"] == env.objects.data[manifest] and not load.balanced
+
+
+
+# ---- M6 re-review follow-ups ---------------------------------------------------------------------------------------------
+
+def test_unbalanced_staging_counts_never_make_an_empty_delta(env, ctx, baseline):
+    export(env, 8)
+    run = delta_run(env)
+    batch = env.state.batch_map[(DELTA, "B0001")]
+    env.state.batch_map[(DELTA, "B0001")] = dataclasses.replace(
+        batch, load_counts={"PatientProfile": {"landed": 2, "loaded": 1, "nulled": 0}})
+    load = delta_loads.build_delta_load(ctx, run)
+    assert (load.status, load.balanced, load.files) == ("awaiting_approval", False, {})
+
+
+def test_padded_patient_ids_match_on_both_sides(env, ctx, baseline):
+    header, demo = table(env, "demographicsmatch")
+    export(env, 8, demographicsmatch=(header, [r[:3] + [f" {r[3]} "] for r in demo]))   # padded in the export
+    edited = full.problem_rows(2, 100)
+    edited[1] = edited[1][:4] + ["9999"] + edited[1][5:]
+    load = delta_loads.build_delta_load(ctx, delta_run(env, edited))
+    assert load.files["clinical/EHR_S01_problems.csv"] == 1 and recon(env)["excluded"]["excluded_patients"] == 0
+
+
+def test_excluded_document_rows_are_counted_in_a_delta(env, ctx, baseline):
+    header, demo = table(env, "demographicsmatch")
+    export(env, 8, demographicsmatch=(header, [r for r in demo if r[3] != "PMX900101"]))
+    run = delta_run(env)
+    env.objects.put(keys.part_key(CLIENT, DELTA, "B0001", "attachments", "attachments.csv.gz"),
+                    full.gz(full.ATTACH, [["PMX900101", "TESTPATIENT", "01/15/1970", "D9", "D9.pdf", "k", "ab" * 32,
+                                           "uploaded", ""]]))
+    delta_loads.build_delta_load(ctx, run)
+    assert recon(env)["documents"]["excluded_rows"] == 1 and recon(env)["excluded"]["excluded_document_rows"] == 1

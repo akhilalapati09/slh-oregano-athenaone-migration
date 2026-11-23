@@ -335,7 +335,7 @@ def test_sync_now_cli_and_the_interval_setting(fakes, capsys):
 
 def test_approve_load_cli_warns_about_pending_appointments(fakes, capsys):
     fakes.state.loads["L006"] = Load("L006", "awaiting_approval", {"patients.csv": 1}, None, None, 0, balanced=True,
-                                     appointments_pending=True)
+                                     appointments_pending="composite")
     fakes.objects.put(f"{CLIENT}/athena-loads/L006/patients.csv", b"synthetic")
     assert cli(fakes, "approve-load", "L006", "--by", "Ops Reviewer") == 0
     out = capsys.readouterr().out.strip().splitlines()

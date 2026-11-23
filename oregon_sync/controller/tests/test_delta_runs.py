@@ -3,6 +3,7 @@ changed_ehr) and the touched patients it plans batches for, over the in-memory f
 only; no network.   py -m pytest oregon_sync/controller/tests/test_delta_runs.py -q"""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 
 import pytest
@@ -246,3 +247,42 @@ def test_an_ehr_change_of_an_excluded_patient_does_not_touch_them(env):
     delta(env)
     run = run_of(env)
     assert run.status == "empty" and run.touched["excluded_ehr_ids"] == 1 and run.touched["unknown_ehr_ids"] == 0
+
+
+
+class _Dropping:
+    """A stream whose read fails like a dropped connection."""
+
+    def read(self, *args):
+        raise ConnectionResetError("reset")
+
+    readinto = read
+
+
+def test_a_connection_error_inside_the_snapshot_read_defers_instead_of_failing(env):
+    migration_delivered(env)
+    real, calls = env.objects.open, []
+
+    @contextlib.contextmanager
+    def dropping(key):
+        if f"/{OLD_RUN}/snapshots/" in key and not calls:
+            calls.append(key)
+            yield _Dropping()
+            return
+        with real(key) as fh:
+            yield fh
+
+    env.objects.open = dropping
+    ctl = delta(env)
+    assert run_of(env).status == "planning" and len(env.queue.in_flight) == 1      # deferred, not failed
+    env.queue.requeue()
+    ctl.tick()
+    assert run_of(env).status == "empty"
+
+
+def test_a_delta_without_an_ehr_mark_is_refused_as_no_migration(env):
+    migration_delivered(env)
+    del env.state.marks["ehr"]
+    with pytest.raises(ControllerError) as err:
+        env.controller().start_run(None, phase="delta")
+    assert err.value.code == "NO_MIGRATION"

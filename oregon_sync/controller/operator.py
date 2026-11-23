@@ -30,8 +30,12 @@ _LOAD_ID = re.compile(r"L[0-9]{3,}")
 _APPROVER = re.compile(r"[A-Za-z0-9 ._@-]{1,64}")
 _REASON = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # an identifier-shaped code, never free text
 FINISHED = ("failed", "delivered", "empty")
-PENDING_WARNING = ("warning: appointments not diffed - changes pending until Appointment Record Number 1 carries the PM "
-                   "appointment id")
+PENDING_WARNINGS = {
+    "composite": ("warning: appointments not diffed - changes pending until Appointment Record Number 1 carries the PM "
+                  "appointment id"),
+    "duplicate_keys": ("warning: appointments not diffed - a repeated Appointment Record Number 1: changes pending until it "
+                       "is fixed at the source or the appointments are re-migrated"),
+}
 
 
 class ControllerError(RuntimeError):
@@ -98,8 +102,9 @@ class Operator:
             lines.append("touched " + " ".join(f"{k}={v}" for k, v in run.touched.items()))
         if run.phase == "delta" and run.status not in scheduler.IN_PROGRESS:
             lines.append(f"outcome={run.status}")
-        if run.load_id is not None and self.appointments_pending(run.load_id):
-            lines.append(PENDING_WARNING)
+        warning = self.pending_warning(run.load_id) if run.load_id is not None else None
+        if warning:
+            lines.append(warning)
         lines.append(schedule)
         return lines
 
@@ -169,16 +174,17 @@ class Operator:
             self._state.put_load(bump(replace(load, status="approved", approved_by=by, approved_at=utc_iso(self._now()))),
                                  load.version)
             log.info("load_approved load=%s files=%d balanced=%s", load_id, len(load.files), load.balanced)  # no name
-        if run is not None and run.status == "awaiting_approval" and run.load_id == load_id:
-            marks.commit_run_marks(self._state, run, load_id)
-            self._state.put_run(bump(replace(run, status="delivered")), run.version)
-            log.info("run_delivered run=%s load=%s", run.run_id, load_id)
+        if run is not None and run.status in ("awaiting_approval", "delivered") and run.load_id == load_id:
+            marks.commit_run_marks(self._state, run, load_id)   # idempotent: a delivered run's missing marks are written
+            if run.status == "awaiting_approval":
+                self._state.put_run(bump(replace(run, status="delivered")), run.version)
+                log.info("run_delivered run=%s load=%s", run.run_id, load_id)
         return len(load.files)
 
-    def appointments_pending(self, load_id: str) -> bool:
-        """True when the load carried its appointment baseline forward (unsafe key): its appointment changes still wait."""
+    def pending_warning(self, load_id: str) -> str | None:
+        """The warning line when the load carried its appointment baseline forward (its appointment changes still wait)."""
         load = self._state.get_load(load_id) if _LOAD_ID.fullmatch(load_id) else None
-        return load is not None and load.appointments_pending
+        return PENDING_WARNINGS.get(load.appointments_pending) if load is not None and load.appointments_pending else None
 
     def reject_load(self, load_id: str, by: str, reason: str) -> Load:
         """The operator refuses a load: it becomes rejected (never approvable) and its run failed with failed_in="approval",
@@ -238,7 +244,8 @@ class Operator:
         if self._state.get_mark("migration_done") is None:
             raise ControllerError("NO_MIGRATION")
         current = self._state.get_mark("sync_request")
-        request = (scheduler.PENDING_FULL if full_snapshot else scheduler.PENDING) + utc_iso(self._now())
+        full = full_snapshot or (current is not None and current.startswith(scheduler.PENDING_FULL))   # full wins
+        request = (scheduler.PENDING_FULL if full else scheduler.PENDING) + utc_iso(self._now())
         self._state.set_mark("sync_request", request, current)
         log.info("sync_requested")
         return request
