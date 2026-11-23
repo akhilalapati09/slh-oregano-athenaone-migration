@@ -283,4 +283,4 @@ def test_building_through_the_controller_commits_marks_only_with_the_built_load(
     ctl.tick()                                                               # built
     run = env.state.runs[RUN_ID]
     assert run.status == "awaiting_approval" and env.state.loads["L001"].status == "awaiting_approval"
-    assert env.state.marks == {"pm": RUN_ID, "migration_done": RUN_ID}
+    assert env.state.marks == {"pm": RUN_ID}

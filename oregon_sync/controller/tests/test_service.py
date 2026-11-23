@@ -70,15 +70,26 @@ def test_new_migration_run_allowed_after_one_failed_before_building(env):
     assert "migration_done" not in env.state.marks
 
 
-@pytest.mark.parametrize("status", ["building", "awaiting_approval", "delivered", "empty"])
-def test_start_run_refused_once_the_migration_reached_building(env, status):
-    first = env.controller().start_run(None)        # pointer only, no mark: the crash gap before the mark is written
+@pytest.mark.parametrize("status,code", [("loading", "RUN_ACTIVE"), ("building", "RUN_ACTIVE"),
+                                         ("awaiting_approval", "MIGRATION_AWAITING_APPROVAL")])
+def test_start_run_refused_while_a_migration_run_is_in_progress_or_awaits_approval(env, status, code):
+    first = env.controller().start_run(None)
     env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status=status)
     env.clock.t += 60
     with pytest.raises(ControllerError) as err:
         env.controller().start_run(None)
-    assert err.value.code == "MIGRATION_DONE"
+    assert err.value.code == code
     assert len(env.state.runs) == 1 and len(env.queue.sent) == 4
+
+
+@pytest.mark.parametrize("failed_in", ["loading", "approval", "operator"])
+def test_a_new_migration_is_allowed_after_a_migration_run_failed_without_an_approved_load(env, failed_in):
+    first = env.controller().start_run(None)
+    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status="failed", load_id="L001",
+                                                       etl_run=7, failed_in=failed_in)
+    env.clock.t += 60
+    second = env.controller().start_run(None)
+    assert env.state.active == second.run_id != first.run_id and env.state.marks == {}
 
 
 def test_start_run_refused_while_migration_done_mark_is_set(env):
@@ -251,32 +262,15 @@ def test_stage_seam_calls_registered_stages_and_persists_their_run(env):
     assert calls == ["loading", "building"] and run_of(env).status == "awaiting_approval"
 
 
-def test_migration_done_mark_written_after_the_run_reached_building(env):
+def test_the_stage_seam_writes_no_migration_done_mark(env):
     ctl = bootstrap(env)
     env.agent.answer()
     ctl.tick()                                      # all verified, no stage yet: the run waits in loading
-    staged = env.controller({"loading": lambda run: dataclasses.replace(run, status="building")})
-    env.state.stale_on.add("put_run")               # the stage's run write loses once: no flag for a run not in building
+    staged = env.controller({"loading": lambda run: dataclasses.replace(run, status="building"),
+                             "building": to_awaiting})
     staged.tick()
-    run_id = env.state.active
-    assert run_of(env).status == "loading" and env.state.marks == {}
-    staged.tick()                                   # the stage runs again and the run converges to building, then the flag
-    assert run_of(env).status == "building" and env.state.marks == {"migration_done": run_id}
-
-
-def test_a_crash_between_the_building_write_and_the_flag_still_refuses_a_new_migration(env):
-    ctl = bootstrap(env)
-    env.agent.answer()
-    ctl.tick()
-    staged = env.controller({"loading": lambda run: dataclasses.replace(run, status="building")})
-    env.state.set_mark = lambda name, value, expected: (_ for _ in ()).throw(RuntimeError("killed"))
-    with pytest.raises(RuntimeError):
-        staged.tick()                               # the task dies right after the run write
-    assert run_of(env).status == "building" and env.state.marks == {}
-    env.clock.t += 60
-    with pytest.raises(ControllerError) as err:     # start_run's active-run check covers the missing flag
-        env.controller().start_run(None)
-    assert err.value.code == "MIGRATION_DONE"
+    staged.tick()
+    assert run_of(env).status == "awaiting_approval" and "migration_done" not in env.state.marks   # approve-load writes it
 
 
 def to_awaiting(run: Run) -> Run:
@@ -295,7 +289,7 @@ def test_pending_marks_are_committed_with_the_move_to_awaiting_approval(env):
     assert run_of(env).status == "building" and env.state.marks == {"pm": run_id, "ehr": WATERMARK}
     staged.tick()
     assert run_of(env).status == "awaiting_approval"
-    assert env.state.marks == {"pm": run_id, "ehr": WATERMARK, "migration_done": run_id}
+    assert env.state.marks == {"pm": run_id, "ehr": WATERMARK}
 
 
 def test_marks_are_not_committed_while_the_load_is_not_built(env):
@@ -566,7 +560,7 @@ def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
     ctl.tick()                                       # load built
     run = run_of(env)
     assert (run.status, run.load_id, run.etl_run) == ("awaiting_approval", "L001", 7)
-    assert env.state.marks == {"pm": run.run_id, "ehr": WATERMARK, "migration_done": run.run_id}
+    assert env.state.marks == {"pm": run.run_id, "ehr": WATERMARK}          # migration_done only once approved
     prefix = f"{CLIENT}/athena-loads/L001/"
     recon = json.loads(env.objects.data[prefix + "reconciliation.json"])
     assert recon["balanced"] is True and recon["batches"] == 3 and recon["patients"] == 1300
@@ -578,4 +572,8 @@ def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
     approved = sorted(k.removeprefix(prefix + "approved/") for k in env.objects.keys(prefix + "approved/"))
     assert copied == len(approved) and "clinical/EHR_S01_problems.csv" in approved and "demographicsmatch.csv" in approved
     assert not any(n.startswith("_hashes/") or n == "reconciliation.json" for n in approved)
-    assert env.state.loads["L001"].status == "approved"
+    assert env.state.loads["L001"].status == "approved" and env.state.marks["migration_done"] == run.run_id
+    env.clock.t += 60
+    with pytest.raises(ControllerError) as err:
+        ctl.start_run(None)
+    assert err.value.code == "MIGRATION_DONE"

@@ -40,8 +40,9 @@ def test_status_of_named_and_missing_runs(env):
 
 # ---- approve-load -------------------------------------------------------------------------------------------------------------
 
-def awaiting(env, load_id: str, status: str = "awaiting_approval") -> None:
-    env.state.loads[load_id] = Load(load_id, status, {"patients.csv": 2}, None, None, 4)
+def awaiting(env, load_id: str, status: str = "awaiting_approval", files=None, balanced=True, run_id=None) -> None:
+    files = {"patients.csv": 2, "sub/encounters.csv": 3} if files is None else files
+    env.state.loads[load_id] = Load(load_id, status, files, None, None, 4, run_id, balanced=balanced)
 
 
 def test_approve_load_copies_only_that_load(env):
@@ -85,14 +86,14 @@ def test_approve_load_refusals_change_nothing(env, load_id, by, status, code):
 
 
 def test_approve_load_with_no_files_is_refused(env):
-    awaiting(env, "L001")
+    awaiting(env, "L001", files={})
     with pytest.raises(ControllerError) as err:
         env.operator().approve_load("L001", "Ops Reviewer")
     assert err.value.code == "EMPTY_LOAD"
 
 
 def test_approve_load_status_changes_only_after_every_copy(env):
-    awaiting(env, "L001")
+    awaiting(env, "L001", files={"a.csv": 1, "b.csv": 1})
     for name in ("a.csv", "b.csv"):
         env.objects.put(f"{CLIENT}/athena-loads/L001/{name}", b"synthetic")
     real_copy = env.objects.copy
@@ -272,10 +273,149 @@ def test_status_shows_staging_progress_the_etl_wait_and_the_load_id(env):
 # ---- approve-load skips the operator artefacts --------------------------------------------------------------------------------
 
 def test_approve_load_skips_hash_manifests_and_the_reconciliation(env):
-    awaiting(env, "L001")
+    awaiting(env, "L001", files={"demographicsmatch.csv": 4, "clinical/EHR_S01_problems.csv": 5})
     for name in ("demographicsmatch.csv", "clinical/EHR_S01_problems.csv", "_hashes/demographicsmatch.csv.gz",
                  "reconciliation.json"):
         env.objects.put(f"{CLIENT}/athena-loads/L001/{name}", b"synthetic")
     assert env.operator().approve_load("L001", "Ops Reviewer") == 2
     assert sorted(dest.removeprefix(f"{CLIENT}/athena-loads/L001/") for _, dest in env.objects.copies) == [
         "approved/clinical/EHR_S01_problems.csv", "approved/demographicsmatch.csv"]
+
+
+# ---- fix round 1: approve exactly the load's files, only a balanced load, migration_done on approval -----------------------
+
+def migration_awaiting(env, phase: str = "migration", status: str = "awaiting_approval") -> Run:
+    run = Run("R20261123120000", phase, status, "L001", "2026-11-23T12:00:00Z", 8, etl_run=7)
+    env.state.runs[run.run_id] = run
+    env.state.active = run.run_id
+    awaiting(env, "L001", files={"demographicsmatch.csv": 4}, run_id=run.run_id)
+    env.objects.put(f"{CLIENT}/athena-loads/L001/demographicsmatch.csv", b"synthetic")
+    return run
+
+
+def test_approve_load_copies_exactly_the_files_recorded_on_the_load(env):
+    awaiting(env, "L001", files={"demographicsmatch.csv": 4})
+    for name in ("demographicsmatch.csv", "documents.csv"):           # documents.csv: stale, from an interrupted build
+        env.objects.put(f"{CLIENT}/athena-loads/L001/{name}", b"synthetic")
+    assert env.operator().approve_load("L001", "Ops Reviewer") == 1
+    assert env.objects.copies == [(f"{CLIENT}/athena-loads/L001/demographicsmatch.csv",
+                                   f"{CLIENT}/athena-loads/L001/approved/demographicsmatch.csv")]
+
+
+@pytest.mark.parametrize("balanced", [False, None])
+def test_approve_load_refuses_an_unbalanced_load_unless_allowed(env, balanced):
+    awaiting(env, "L001", files={"demographicsmatch.csv": 4}, balanced=balanced)
+    env.objects.put(f"{CLIENT}/athena-loads/L001/demographicsmatch.csv", b"synthetic")
+    with pytest.raises(ControllerError) as err:
+        env.operator().approve_load("L001", "Ops Reviewer")
+    assert err.value.code == "LOAD_UNBALANCED" and env.objects.copies == []
+    assert env.operator().approve_load("L001", "Ops Reviewer", allow_unbalanced=True) == 1
+    assert env.state.loads["L001"].status == "approved"
+
+
+def test_approving_a_migration_load_writes_the_migration_done_mark_before_the_load_status(env):
+    run = migration_awaiting(env)
+    env.state.crash_on.add("put_load")                                  # killed after the mark, before the load write
+    with pytest.raises(RuntimeError):
+        env.operator().approve_load("L001", "Ops Reviewer")
+    assert env.state.marks == {"migration_done": run.run_id} and env.state.loads["L001"].status == "awaiting_approval"
+    env.operator().approve_load("L001", "Ops Reviewer")                  # the retry is safe: the mark is already there
+    assert env.state.marks == {"migration_done": run.run_id} and env.state.loads["L001"].status == "approved"
+
+
+def test_approving_a_delta_load_writes_no_migration_done_mark(env):
+    migration_awaiting(env, phase="delta")
+    env.operator().approve_load("L001", "Ops Reviewer")
+    assert env.state.marks == {}
+
+
+def test_approve_load_refuses_the_load_of_a_failed_run(env):
+    migration_awaiting(env, status="failed")
+    with pytest.raises(ControllerError) as err:
+        env.operator().approve_load("L001", "Ops Reviewer")
+    assert err.value.code == "RUN_FAILED" and env.state.marks == {} and env.objects.copies == []
+
+
+# ---- fix round 1: reject-load ----------------------------------------------------------------------------------------------
+
+def test_reject_load_marks_it_rejected_and_fails_its_run_in_approval(env, caplog):
+    run = migration_awaiting(env)
+    with caplog.at_level("INFO", logger="oregon_sync.controller.operator"):
+        load = env.operator().reject_load("L001", "Ops Reviewer", "WRONG_ETL_RUN")
+    assert (load.status, load.rejected_by, load.rejected_at, load.rejected_reason) == (
+        "rejected", "Ops Reviewer", "2026-11-23T12:00:00Z", "WRONG_ETL_RUN")
+    stored = env.state.runs[run.run_id]
+    assert (stored.status, stored.failed_in, stored.version) == ("failed", "approval", run.version + 1)
+    assert "load_rejected load=L001 reason=WRONG_ETL_RUN" in caplog.text and "Ops Reviewer" not in caplog.text
+    with pytest.raises(ControllerError) as err:
+        env.operator().approve_load("L001", "Ops Reviewer")
+    assert err.value.code == "NOT_AWAITING_APPROVAL" and env.objects.copies == [] and env.state.marks == {}
+
+
+def test_reject_load_repairs_a_run_left_awaiting_after_a_crash(env):
+    run = migration_awaiting(env)
+    env.state.crash_on.add("put_run")
+    with pytest.raises(RuntimeError):
+        env.operator().reject_load("L001", "Ops Reviewer", "WRONG_ETL_RUN")
+    assert env.state.loads["L001"].status == "rejected" and env.state.runs[run.run_id].status == "awaiting_approval"
+    env.operator().reject_load("L001", "Ops Reviewer", "WRONG_ETL_RUN")
+    assert env.state.runs[run.run_id].status == "failed"
+
+
+@pytest.mark.parametrize("load_id,by,reason,status,code", [
+    ("../L001", "Ops Reviewer", "X", "awaiting_approval", "BAD_LOAD_ID"),
+    ("L001", "", "X", "awaiting_approval", "BAD_APPROVER"),
+    ("L001", "Ops Reviewer", "free text", "awaiting_approval", "BAD_REASON"),
+    ("L009", "Ops Reviewer", "X", "awaiting_approval", "NO_LOAD"),
+    ("L001", "Ops Reviewer", "X", "approved", "NOT_AWAITING_APPROVAL"),
+])
+def test_reject_load_refusals_change_nothing(env, load_id, by, reason, status, code):
+    awaiting(env, "L001", status=status)
+    before = dict(env.state.loads)
+    with pytest.raises(ControllerError) as err:
+        env.operator().reject_load(load_id, by, reason)
+    assert err.value.code == code and env.state.loads == before
+
+
+# ---- fix round 1: resume a run that failed in loading; fail-run records failed_in -----------------------------------------
+
+def test_resume_sends_a_run_failed_in_loading_back_with_its_failed_batch_reset(env):
+    bootstrap(env)
+    env.agent.answer()
+    env.controller().tick()                                             # loading
+    run = dataclasses.replace(run_of(env), status="failed", failed_in="loading")
+    env.state.runs[run.run_id] = run
+    batch = env.state.batches(run.run_id)[0]
+    env.state.batch_map[(run.run_id, batch.batch_id)] = dataclasses.replace(batch, load_attempts=3,
+                                                                            load_failed_at=env.clock.t)
+    stored = env.operator().resume(None)
+    assert (stored.status, stored.failed_in, stored.version) == ("loading", None, run.version + 1)
+    reset = env.state.batches(run.run_id)[0]
+    assert (reset.load_attempts, reset.load_failed_at, reset.steps) == (0, None, batch.steps)   # nothing re-extracted
+
+
+@pytest.mark.parametrize("failed_in", [None, "approval", "operator"])
+def test_resume_refuses_a_run_that_did_not_fail_in_loading(env, failed_in):
+    bootstrap(env)
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="failed", failed_in=failed_in)
+    with pytest.raises(ControllerError) as err:
+        env.operator().resume(None)
+    assert err.value.code == "NOT_RESUMABLE"
+
+
+def test_fail_run_records_that_the_operator_failed_it(env):
+    bootstrap(env)
+    assert env.operator().fail_run(None, "MANUAL").failed_in == "operator"
+
+
+def test_etl_done_with_the_same_etl_run_stores_a_new_run_version(env):
+    run = building_run(env, etl_run=7)
+    env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")
+    assert env.operator().etl_done(7, None).version == run.version + 1
+
+
+def test_status_shows_where_a_failed_run_failed(env):
+    bootstrap(env)
+    assert not any(line.startswith("failed_in=") for line in env.operator().status(None))
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="failed", failed_in="loading")
+    assert "failed_in=loading" in env.operator().status(None)

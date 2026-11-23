@@ -4,7 +4,8 @@
     python -m oregon_sync.controller.main run                                                  # the service loop
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
     python -m oregon_sync.controller.main etl-done --etl-run 7 [--run R]                      # the ETL export is in S3
-    python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer"               # copy to approved/, mark approved
+    python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer" [--allow-unbalanced]   # copy to approved/
+    python -m oregon_sync.controller.main reject-load L001 --by "Ops Reviewer" --reason WRONG_ETL_RUN  # refuse a load
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
     python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
 Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
@@ -193,7 +194,14 @@ def _etl_done(app: App, args: argparse.Namespace) -> int:
 
 
 def _approve_load(app: App, args: argparse.Namespace) -> int:
-    print(f"approved load={args.load_id} files={app.operator.approve_load(args.load_id, args.by)}")
+    files = app.operator.approve_load(args.load_id, args.by, args.allow_unbalanced)
+    print(f"approved load={args.load_id} files={files}")
+    return 0
+
+
+def _reject_load(app: App, args: argparse.Namespace) -> int:
+    load = app.operator.reject_load(args.load_id, args.by, args.reason)
+    print(f"rejected load={load.load_id} run={load.run_id} reason={load.rejected_reason}")
     return 0
 
 
@@ -211,7 +219,7 @@ def _fail_run(app: App, args: argparse.Namespace) -> int:
 
 COMMANDS: dict[str, Callable[[App, argparse.Namespace], int]] = {
     "run": _run, "start-run": _start_run, "status": _status, "etl-done": _etl_done, "approve-load": _approve_load,
-    "resume": _resume, "fail-run": _fail_run,
+    "reject-load": _reject_load, "resume": _resume, "fail-run": _fail_run,
 }
 
 
@@ -231,7 +239,13 @@ def _parser() -> argparse.ArgumentParser:
     approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
     approve.add_argument("load_id", help="e.g. L001")
     approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")
-    resume = commands.add_parser("resume", help="send an agent_unavailable run back to planning / extracting")
+    approve.add_argument("--allow-unbalanced", action="store_true",
+                         help="approve although reconciliation.json is not balanced (review it first)")
+    reject = commands.add_parser("reject-load", help="refuse a load: rejected, its run failed (a new run may start)")
+    reject.add_argument("load_id", help="e.g. L001")
+    reject.add_argument("--by", required=True, help="1-64 characters [A-Za-z0-9 ._@-]")
+    reject.add_argument("--reason", required=True, help="a code such as WRONG_ETL_RUN ([A-Za-z_][A-Za-z0-9_]{0,63})")
+    resume = commands.add_parser("resume", help="agent_unavailable run -> planning / extracting; failed in loading -> loading")
     resume.add_argument("--run", help="run id (default: the active run)")
     fail = commands.add_parser("fail-run", help="mark a run failed (e.g. a command the agent never finishes)")
     fail.add_argument("--run", help="run id (default: the active run)")

@@ -87,7 +87,8 @@ def test_help_lists_the_sub_commands(capsys):
         m.main(["--help"])
     assert exit_info.value.code == 0
     out = capsys.readouterr().out
-    assert all(name in out for name in ("start-run", "run", "status", "etl-done", "approve-load", "resume", "fail-run"))
+    assert all(name in out for name in ("start-run", "run", "status", "etl-done", "approve-load", "reject-load", "resume",
+                                        "fail-run"))
 
 
 def test_start_run_prints_run_id(fakes, capsys):
@@ -136,9 +137,11 @@ def test_status_of_unknown_run_exits_2(fakes, capsys):
 
 
 def test_approve_load_cli(fakes, capsys):
-    fakes.state.loads["L003"] = Load("L003", "awaiting_approval", {}, None, None, 0)
+    fakes.state.loads["L003"] = Load("L003", "awaiting_approval", {"patients.csv": 1}, None, None, 0, balanced=False)
     fakes.objects.put(f"{CLIENT}/athena-loads/L003/patients.csv", b"synthetic")
-    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 0
+    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 2
+    assert capsys.readouterr().err.strip() == "approve-load refused: LOAD_UNBALANCED"
+    assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer", "--allow-unbalanced") == 0
     assert capsys.readouterr().out.strip() == "approved load=L003 files=1"
     assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 2
     assert capsys.readouterr().err.strip() == "approve-load refused: NOT_AWAITING_APPROVAL"
@@ -155,6 +158,17 @@ def test_etl_done_cli(fakes, capsys):
     assert fakes.state.runs["R20261123120000"].etl_run == 7
     assert cli(fakes, "etl-done", "--etl-run", "0") == 2
     assert capsys.readouterr().err.strip() == "etl-done refused: BAD_ETL_RUN"
+
+
+def test_reject_load_cli(fakes, capsys):
+    fakes.state.runs["R20261123120000"] = Run("R20261123120000", "migration", "awaiting_approval", "L004",
+                                              "2026-11-23T12:00:00Z", 3)
+    fakes.state.loads["L004"] = Load("L004", "awaiting_approval", {"patients.csv": 1}, None, None, 0, "R20261123120000")
+    assert cli(fakes, "reject-load", "L004", "--by", "Ops Reviewer", "--reason", "WRONG_ETL_RUN") == 0
+    assert capsys.readouterr().out.strip() == "rejected load=L004 run=R20261123120000 reason=WRONG_ETL_RUN"
+    assert fakes.state.runs["R20261123120000"].failed_in == "approval"
+    assert cli(fakes, "reject-load", "L004", "--by", "Ops Reviewer", "--reason", "not a code") == 2
+    assert capsys.readouterr().err.strip() == "reject-load refused: BAD_REASON"
 
 
 def test_resume_and_fail_run_cli(fakes, capsys):

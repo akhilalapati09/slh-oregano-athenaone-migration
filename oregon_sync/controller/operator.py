@@ -1,11 +1,12 @@
 """Operator commands of the controller that need only the state store and the object store (no queue, no loop):
-status (counts and ids only), etl-done, approve-load, resume and fail-run. main.py wires them to the CLI.
+status (counts and ids only), etl-done, approve-load, reject-load, resume and fail-run. main.py wires them to the CLI.
 
     ops = Operator(state, objects, "acme", time.time)
     for line in ops.status(None): print(line)          # the active run; ControllerError(NO_RUN) for an unknown --run
     ops.etl_done(7, None)                              # the operator's ETL run 7 exported: stage building may build
     ops.approve_load("L001", "Ops Reviewer")           # copies to approved/, then marks the load approved
-    ops.resume(None)                                   # an agent_unavailable run back to planning / extracting
+    ops.reject_load("L001", "Ops Reviewer", "WRONG_ETL_RUN")   # the load is rejected, its run failed (failed_in=approval)
+    ops.resume(None)                                   # agent_unavailable -> planning / extracting; failed in loading -> loading
     ops.fail_run(None, "POISON_EHR_BATCH")             # give up on a run (e.g. a command the agent never finishes)
 A refused request raises ControllerError(code); every state write is conditional. Output carries ids, counts and codes only."""
 from __future__ import annotations
@@ -18,7 +19,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from oregon_sync.controller import loads, planner
-from oregon_sync.controller.items import STEP_STATUSES, STEPS, Run, bump, resumed, utc_iso
+from oregon_sync.controller.items import STEP_STATUSES, STEPS, Load, Run, bump, resumed, utc_iso
 
 if TYPE_CHECKING:
     from oregon_sync.controller.service import ObjectStore, StateStorePort
@@ -83,6 +84,8 @@ class Operator:
             lines.append("waiting_for=etl-done" if run.etl_run is None else f"etl_run={run.etl_run}")
         if run.load_id is not None:
             lines.append(f"load_id={run.load_id}")
+        if run.failed_in is not None:
+            lines.append(f"failed_in={run.failed_in}")   # loading: `resume` sends the run back to loading
         return lines
 
     def etl_done(self, etl_run: int, run_id: str | None) -> Run:
@@ -102,10 +105,7 @@ class Operator:
         log.info("etl_done run=%s etl_run=%d", run.run_id, etl_run)
         return stored
 
-    def approve_load(self, load_id: str, by: str) -> int:
-        """Server-side copies of the athena files of <client>/athena-loads/<load>/ (not approved/, nor the operator artefacts
-        _hashes/ and reconciliation.json) into its approved/ folder, then the load is marked approved (conditional put).
-        Copies are idempotent, so a retry after a partial failure is safe. Returns the file count."""
+    def _decidable_load(self, load_id: str, by: str) -> Load:
         if not _LOAD_ID.fullmatch(load_id):
             raise ControllerError("BAD_LOAD_ID")
         if not _APPROVER.fullmatch(by):
@@ -113,19 +113,52 @@ class Operator:
         load = self._state.get_load(load_id)
         if load is None:
             raise ControllerError("NO_LOAD")
+        return load
+
+    def approve_load(self, load_id: str, by: str, allow_unbalanced: bool = False) -> int:
+        """Server-side copies of exactly the athena files recorded on the load (load.files; never _hashes/, the
+        reconciliation or a stale key of an interrupted build) into its approved/ folder; then, for a migration run's load,
+        the migration_done mark; then the load is marked approved (conditional put). Refused: LOAD_UNBALANCED unless
+        allow_unbalanced, RUN_FAILED when its run was failed (e.g. fail-run). Copies and the mark are idempotent, so a retry
+        after a partial failure is safe. Returns the file count."""
+        load = self._decidable_load(load_id, by)
         if load.status != "awaiting_approval":
             raise ControllerError("NOT_AWAITING_APPROVAL")
-        prefix = loads.load_prefix(self._client, load_id)
-        skipped = (prefix + "approved/", prefix + loads.HASHES_DIR + "/")
-        files = [k for k in self._objects.keys(prefix) if not k.startswith(skipped) and k != prefix + loads.RECONCILIATION]
-        if not files:
+        if not load.balanced and not allow_unbalanced:
+            raise ControllerError("LOAD_UNBALANCED")
+        run = self._state.get_run(load.run_id) if load.run_id is not None else None
+        if run is not None and run.status == "failed":
+            raise ControllerError("RUN_FAILED")
+        if not load.files:
             raise ControllerError("EMPTY_LOAD")
-        for key in files:
-            self._objects.copy(key, prefix + "approved/" + key.removeprefix(prefix))
+        prefix = loads.load_prefix(self._client, load_id)
+        for name in sorted(load.files):
+            self._objects.copy(prefix + name, prefix + "approved/" + name)
+        if run is not None and run.phase == "migration" and self._state.get_mark("migration_done") is None:
+            self._state.set_mark("migration_done", run.run_id, None)
+            log.info("migration_done run=%s load=%s", run.run_id, load_id)
         approved = bump(replace(load, status="approved", approved_by=by, approved_at=utc_iso(self._now())))
         self._state.put_load(approved, load.version)
-        log.info("load_approved load=%s files=%d", load_id, len(files))  # the approver's name is not logged
-        return len(files)
+        log.info("load_approved load=%s files=%d balanced=%s", load_id, len(load.files), load.balanced)  # no approver name
+        return len(load.files)
+
+    def reject_load(self, load_id: str, by: str, reason: str) -> Load:
+        """The operator refuses a load: it becomes rejected (never approvable) and its run failed with failed_in="approval",
+        so a new migration run may start. Load first, then run; a repeat after a crash in between repairs the run."""
+        if not _REASON.fullmatch(reason):
+            raise ControllerError("BAD_REASON")
+        load = self._decidable_load(load_id, by)
+        if load.status not in ("awaiting_approval", "rejected"):
+            raise ControllerError("NOT_AWAITING_APPROVAL")
+        if load.status == "awaiting_approval":
+            load = bump(replace(load, status="rejected", rejected_by=by, rejected_at=utc_iso(self._now()),
+                                rejected_reason=reason))
+            self._state.put_load(load, load.version - 1)
+        run = self._state.get_run(load.run_id) if load.run_id is not None else None
+        if run is not None and run.status not in FINISHED:
+            self._state.put_run(bump(replace(run, status="failed", failed_in="approval")), run.version)
+        log.warning("load_rejected load=%s reason=%s run=%s", load_id, load.rejected_reason, load.run_id)
+        return load
 
     def _required_run(self, run_id: str | None) -> Run:
         run = self._run(run_id)
@@ -135,8 +168,20 @@ class Operator:
 
     def resume(self, run_id: str | None) -> Run:
         """An agent_unavailable run back to planning / extracting with a fresh silence clock (conditional put); the running
-        service picks it up on its next tick and re-sends the outstanding commands with their same ids."""
+        service picks it up on its next tick and re-sends the outstanding commands with their same ids. A run that failed
+        in loading goes back to loading with its unloaded batches' load attempts and backoff reset (every batch is still
+        verified: nothing is extracted again)."""
         run = self._required_run(run_id)
+        if run.status == "failed":
+            if run.failed_in != "loading":
+                raise ControllerError("NOT_RESUMABLE")
+            for batch in self._state.batches(run.run_id):
+                if batch.loaded_at is None and (batch.load_attempts or batch.load_failed_at is not None):
+                    self._state.put_batch(bump(replace(batch, load_attempts=0, load_failed_at=None)), batch.version)
+            stored = bump(replace(run, status="loading", failed_in=None))
+            self._state.put_run(stored, run.version)
+            log.info("run_resumed run=%s status=loading reason=operator", run.run_id)
+            return stored
         if run.status != "agent_unavailable":
             raise ControllerError("NOT_AGENT_UNAVAILABLE")
         stored = bump(resumed(run, self._now()))
@@ -152,7 +197,7 @@ class Operator:
         run = self._required_run(run_id)
         if run.status in FINISHED:
             raise ControllerError("RUN_FINISHED")
-        stored = bump(replace(run, status="failed"))
+        stored = bump(replace(run, status="failed", failed_in="operator"))
         self._state.put_run(stored, run.version)
         log.warning("run_failed_by_operator run=%s reason=%s previous=%s", run.run_id, reason, run.status)
         return stored
