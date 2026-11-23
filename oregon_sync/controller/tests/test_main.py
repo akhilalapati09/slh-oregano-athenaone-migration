@@ -348,3 +348,13 @@ def test_sync_now_full_snapshot_cli(fakes, capsys):
     fakes.state.marks["migration_done"] = "R20261101000000"
     assert cli(fakes, "sync-now", "--full-snapshot") == 0
     assert capsys.readouterr().out.strip() == "sync requested pending-full:2026-11-23T12:00:00Z"
+
+
+def test_pause_and_resume_schedule_cli(fakes, capsys):
+    assert cli(fakes, "pause-schedule", "--by", "Ops Reviewer") == 0
+    assert capsys.readouterr().out.strip() == "schedule=paused"
+    assert cli(fakes, "resume-schedule", "--by", "Ops Reviewer") == 0
+    assert capsys.readouterr().out.strip() == "schedule=active"
+    with pytest.raises(SystemExit):
+        m.main(["--help"])
+    assert "sync-now is still honoured" in capsys.readouterr().out

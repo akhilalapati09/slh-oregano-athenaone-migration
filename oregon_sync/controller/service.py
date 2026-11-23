@@ -214,7 +214,8 @@ class Controller:
         request = self._state.get_mark("sync_request")
         started = active.started_at if active is not None and active.phase == "delta" else None
         reason = scheduler.due(self._now(), self._state.get_mark("migration_done") is not None,
-                               active.status if active is not None else None, started, self._schedule_hours, request)
+                               active.status if active is not None else None, started, self._schedule_hours, request,
+                               scheduler.is_paused(self._state.get_mark("schedule")))
         if reason is None:
             return
         full = reason == "requested" and request.startswith(scheduler.PENDING_FULL)

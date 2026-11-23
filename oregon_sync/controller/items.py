@@ -26,7 +26,7 @@ LOAD_STATUSES = ("building", "awaiting_approval", "approved", "rejected", "empty
 FAILED_IN = ("planning", "loading", "approval", "operator")   # where a run failed: delta planning, a stage, a rejected
                                                               # load, or fail-run
 MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id", "migration_done": "run_id", "last_load": "load_id",
-                   "sync_request": "state"}
+                   "sync_request": "state", "schedule": "state"}
 RUN_MARKS = ("ehr", "pm")  # the marks a run carries as pending_marks; migration_done is set by the controller itself
 PHASE_BOOTSTRAP = {  # the bootstrap commands a run of each phase sends (changed_ehr returns the delta's watermark)
     "migration": ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark"),

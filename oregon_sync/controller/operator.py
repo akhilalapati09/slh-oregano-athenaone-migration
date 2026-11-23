@@ -63,8 +63,9 @@ class Operator:
         ETL run (or the wait for etl-done) and the load id."""
         run = self._run(run_id)
         marks = " ".join(f"mark_{name}={self._state.get_mark(name)}" for name in ("pm", "ehr", "migration_done", "last_load"))
+        schedule = f"schedule={scheduler.PAUSED if scheduler.is_paused(self._state.get_mark('schedule')) else scheduler.ACTIVE}"
         if run is None:
-            return ["run=none", marks]
+            return ["run=none", marks, schedule]
         batches = self._state.batches(run.run_id)
         lines = [f"run={run.run_id} phase={run.phase} status={run.status} started_at={run.started_at}", f"batches={len(batches)}"]
         for step in STEPS:
@@ -99,6 +100,7 @@ class Operator:
             lines.append(f"outcome={run.status}")
         if run.load_id is not None and self.appointments_pending(run.load_id):
             lines.append(PENDING_WARNING)
+        lines.append(schedule)
         return lines
 
     def etl_done(self, etl_run: int, run_id: str | None) -> Run:
@@ -240,6 +242,22 @@ class Operator:
         self._state.set_mark("sync_request", request, current)
         log.info("sync_requested")
         return request
+
+    def pause_schedule(self, by: str) -> str:
+        """No interval-triggered delta until resume_schedule (a sync-now request is still honoured: the final delta of a
+        cutover freeze). The schedule mark records the time and the operator (compare-and-set). Returns 'paused'."""
+        return self._set_schedule(scheduler.PAUSED, by)
+
+    def resume_schedule(self, by: str) -> str:
+        return self._set_schedule(scheduler.ACTIVE, by)
+
+    def _set_schedule(self, state: str, by: str) -> str:
+        if not _APPROVER.fullmatch(by):
+            raise ControllerError("BAD_APPROVER")
+        current = self._state.get_mark("schedule")
+        self._state.set_mark("schedule", f"{state}|{utc_iso(self._now())}|{by}", current)
+        log.info("schedule_%s", state)   # the operator's name is stored with the mark, not logged
+        return state
 
     def fail_run(self, run_id: str | None, reason: str) -> Run:
         """Marks a run failed (conditional put), e.g. for a command the agent can never finish; the reason code is logged with

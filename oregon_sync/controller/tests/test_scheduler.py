@@ -154,3 +154,42 @@ def test_the_interval_runs_from_the_active_delta_runs_start(env):
     env.clock.t += 12 * H
     ctl.tick()
     assert env.state.active != OLD_RUN
+
+
+# ---- follow-up F2: pausing the schedule -------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("sync_request,expected", [(None, None), ("pending:x", "requested"), ("pending-full:x", "requested")])
+def test_a_paused_schedule_starts_no_interval_delta_but_honours_sync_now(sync_request, expected):
+    assert scheduler.due(START, True, None, None, 24, sync_request, paused=True) == expected
+
+
+def test_pause_and_resume_schedule_with_a_fake_clock(env):
+    migration_delivered(env)
+    env.state.runs[OLD_RUN] = dataclasses.replace(env.state.runs[OLD_RUN], phase="delta", status="empty",
+                                                  started_at="2026-11-22T12:00:00Z")   # a delta 24 h ago: due
+    assert env.operator().pause_schedule("Ops Reviewer") == "paused"
+    assert "schedule=paused" in env.operator().status(None)
+    ctl = scheduled(env)
+    env.clock.t += 48 * H
+    ctl.tick()
+    assert env.state.active == OLD_RUN                                  # paused: the interval starts nothing
+    env.operator().sync_now()                                           # the final delta of a cutover freeze
+    ctl.tick()
+    requested = run_of(env)
+    assert requested.run_id != OLD_RUN
+    env.state.runs[requested.run_id] = dataclasses.replace(requested, status="empty")
+    env.clock.t += 48 * H
+    ctl.tick()
+    assert env.state.active == requested.run_id                         # still paused
+    assert env.operator().resume_schedule("Ops Reviewer") == "active"
+    assert "schedule=active" in env.operator().status(None)
+    ctl.tick()
+    assert env.state.active != requested.run_id                         # the interval runs again
+
+
+def test_pause_schedule_validates_the_operator_and_writes_conditionally(env):
+    with pytest.raises(ControllerError) as err:
+        env.operator().pause_schedule("name; rm -rf")
+    assert err.value.code == "BAD_APPROVER"
+    env.operator().pause_schedule("Ops Reviewer")
+    assert env.state.marks["schedule"].startswith("paused|") and "Ops Reviewer" in env.state.marks["schedule"]

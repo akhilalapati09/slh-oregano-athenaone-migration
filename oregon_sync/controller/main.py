@@ -5,6 +5,8 @@
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
     python -m oregon_sync.controller.main etl-done --etl-run 7 [--run R]                      # the ETL export is in S3
     python -m oregon_sync.controller.main sync-now [--full-snapshot]                           # a delta cycle now
+    python -m oregon_sync.controller.main pause-schedule --by "Ops Reviewer"                  # no interval delta;
+    python -m oregon_sync.controller.main resume-schedule --by "Ops Reviewer"                 # sync-now is still honoured
     python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer" [--allow-unbalanced]   # copy to approved/
     python -m oregon_sync.controller.main reject-load L001 --by "Ops Reviewer" --reason WRONG_ETL_RUN  # refuse a load
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
@@ -215,6 +217,16 @@ def _sync_now(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+def _pause_schedule(app: App, args: argparse.Namespace) -> int:
+    print(f"schedule={app.operator.pause_schedule(args.by)}")
+    return 0
+
+
+def _resume_schedule(app: App, args: argparse.Namespace) -> int:
+    print(f"schedule={app.operator.resume_schedule(args.by)}")
+    return 0
+
+
 def _approve_load(app: App, args: argparse.Namespace) -> int:
     files = app.operator.approve_load(args.load_id, args.by, args.allow_unbalanced)
     print(f"approved load={args.load_id} files={files}")
@@ -244,6 +256,7 @@ def _fail_run(app: App, args: argparse.Namespace) -> int:
 COMMANDS: dict[str, Callable[[App, argparse.Namespace], int]] = {
     "run": _run, "start-run": _start_run, "status": _status, "etl-done": _etl_done, "approve-load": _approve_load,
     "reject-load": _reject_load, "resume": _resume, "fail-run": _fail_run, "sync-now": _sync_now,
+    "pause-schedule": _pause_schedule, "resume-schedule": _resume_schedule,
 }
 
 
@@ -263,6 +276,11 @@ def _parser() -> argparse.ArgumentParser:
     sync = commands.add_parser("sync-now", help="ask the service loop for a delta cycle as soon as no run is in progress")
     sync.add_argument("--full-snapshot", action="store_true",
                       help="ignore the previous PM snapshot: every listed patient is re-extracted (re-baseline)")
+    pause = commands.add_parser("pause-schedule", help="no interval-triggered delta until resume-schedule; sync-now is still "
+                                "honoured (the final delta of a cutover freeze)")
+    pause.add_argument("--by", required=True, help="operator: 1-64 characters [A-Za-z0-9 ._@-]")
+    resume_schedule = commands.add_parser("resume-schedule", help="interval-triggered deltas again")
+    resume_schedule.add_argument("--by", required=True, help="operator: 1-64 characters [A-Za-z0-9 ._@-]")
     approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
     approve.add_argument("load_id", help="e.g. L001")
     approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")

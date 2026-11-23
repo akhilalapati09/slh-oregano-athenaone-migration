@@ -9,7 +9,9 @@ agent_unavailable run still owns the agent, an awaiting_approval run's load woul
 when the operator asked for one (`sync-now`: the sync_request mark is "pending:<time>", or "pending-full:<time>" for a
 full-snapshot delta, until the loop clears it as "done:<time>" once the delta started) or when `hours` have passed since
 the last delta run started (the active run's started_at when it is a delta - the active pointer always names the latest
-run, so no separate mark can disagree with it; no delta yet: due now)."""
+run, so no separate mark can disagree with it; no delta yet: due now). A paused schedule (`pause-schedule`: the schedule
+mark is "paused|<time>|<operator>" until `resume-schedule`) starts no interval delta; a sync-now request is still honoured
+- that is how the final delta of a cutover freeze is taken."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -18,6 +20,11 @@ DEFAULT_HOURS = 24
 MAX_HOURS = 168
 IN_PROGRESS = ("planning", "extracting", "agent_unavailable", "loading", "building", "awaiting_approval")
 PENDING, PENDING_FULL, DONE = "pending:", "pending-full:", "done:"
+PAUSED, ACTIVE = "paused", "active"
+
+
+def is_paused(schedule: str | None) -> bool:
+    return schedule is not None and schedule.startswith(PAUSED + "|")
 
 
 def _epoch(value: str) -> float:
@@ -34,11 +41,13 @@ def interval_hours(value: str | None) -> int:
 
 
 def due(now: float, migration_done: bool, active_status: str | None, started: str | None, hours: int,
-        request: str | None) -> str | None:
+        request: str | None, paused: bool = False) -> str | None:
     if not migration_done or active_status in IN_PROGRESS:
         return None
     if request is not None and request.startswith((PENDING, PENDING_FULL)):
         return "requested"
+    if paused:
+        return None
     if started is None or now - _epoch(started) >= hours * 3600:
         return "interval"
     return None
