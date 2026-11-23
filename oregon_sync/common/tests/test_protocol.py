@@ -103,3 +103,15 @@ def test_oversize_message_rejected():
     assert _code(p.encode, big) == "TOO_LARGE"
     body = json.dumps({**json.loads(p.encode(_command())), "params": {"ids": "x" * (240 * 1024)}})
     assert _code(p.decode_command, body) == "TOO_LARGE"
+
+
+def test_result_kind_accepts_unknown_but_command_does_not():
+    res = _result(kind="unknown", status="failed", error_code="UNKNOWN_KIND")
+    assert p.decode_result(p.encode(res)) == res
+    assert _code(p.encode, _command(kind="unknown")) == "UNKNOWN_KIND"
+    assert _code(p.encode, _result(kind="rm -rf")) == "UNKNOWN_KIND"
+
+
+def test_deeply_nested_body_is_bad_json_not_a_crash():
+    body = "[" * 100_000 + "]" * 100_000
+    assert _code(p.decode_command, body) == "BAD_JSON"

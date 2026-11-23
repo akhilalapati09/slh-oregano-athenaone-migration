@@ -16,6 +16,7 @@ KINDS = (
     "ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark", "changed_ehr", "extract_pm", "extract_ehr",
     "extract_attachments",
 )
+RESULT_KINDS = KINDS + ("unknown",)  # a rejected command may carry a kind we do not know
 REASONS = (
     "REQUIRED_BLANK", "ID_SCIENTIFIC_NOTATION", "DUPLICATE_DOCUMENT_ID", "PATH_OUTSIDE_ROOT", "NAME_PATH_MISMATCH",
     "FILE_MISSING", "FILE_EMPTY", "FILE_LOCKED", "FILE_TOO_LARGE", "UPLOAD_FAILED", "MANIFEST_CHANGED", "QUERY_FAILED",
@@ -78,10 +79,10 @@ def _typed(wire: dict, name: str, kind: type) -> object:
     return value
 
 
-def _check_header(wire: dict) -> None:
+def _check_header(wire: dict, kinds: tuple[str, ...]) -> None:
     if _typed(wire, "version", int) != PROTOCOL_VERSION:
         raise ProtocolError("BAD_VERSION", "version")
-    if _typed(wire, "kind", str) not in KINDS:
+    if _typed(wire, "kind", str) not in kinds:
         raise ProtocolError("UNKNOWN_KIND", "kind")
 
 
@@ -96,14 +97,14 @@ def _check_code(value: object, name: str, allow_none: bool, reasons_only: bool) 
 
 
 def _check_command(wire: dict) -> None:
-    _check_header(wire)
+    _check_header(wire, KINDS)
     for name in ("command_id", "run_id", "issued_at"):
         _typed(wire, name, str)
     _typed(wire, "params", dict)
 
 
 def _check_result(wire: dict) -> None:
-    _check_header(wire)
+    _check_header(wire, RESULT_KINDS)
     for name in ("command_id", "run_id", "finished_at"):
         _typed(wire, name, str)
     if _typed(wire, "status", str) not in STATUSES:
@@ -147,7 +148,7 @@ def _load(body: str) -> dict:
     _check_size(body)
     try:
         wire = json.loads(body)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:  # RecursionError: absurdly nested body
         raise ProtocolError("BAD_JSON", "body") from exc
     if not isinstance(wire, dict):
         raise ProtocolError("BAD_JSON", "body")

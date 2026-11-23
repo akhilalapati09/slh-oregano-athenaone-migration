@@ -1,0 +1,199 @@
+"""The agent runtime: long-poll the command queue, run the named handler, report a small result, and stay safe to restart.
+Order on success is journal -> send result -> delete message, so a crash anywhere leaves a redelivery that is answered
+from the journal ("replayed") instead of being run twice. Nothing here logs or sends message bodies, paths or exception
+text: outcomes are counts and codes, errors are class names.
+
+    queue = SqsQueue(sqs, command_queue_url, result_queue_url)
+    registry = {"ping": lambda command, ctx: Result(...)}             # kind -> handler(command, ctx) -> Result
+    run_forever(queue, Journal(Path("state/journal.jsonl")), ctx, registry, stop=lambda: False)
+run_once returns idle | done | replayed | transient | rejected; transient keeps the message for redelivery."""
+from __future__ import annotations
+
+import json
+import logging
+import random
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Protocol
+
+from oregon_sync.agent.journal import Journal
+from oregon_sync.agent.uploader import CONNECTION_ERRORS, UploadError
+from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, decode_command, encode
+
+log = logging.getLogger(__name__)
+
+WAIT_S = 20
+MAX_BACKOFF_S = 300
+
+Handler = Callable[[Command, Any], Result]
+
+
+class TransientFailure(RuntimeError):
+    """Raised by a handler for a temporary fault: the message is kept and redelivered later."""
+
+
+@dataclass(frozen=True)
+class Message:
+    body: str
+    receipt: str
+
+
+class Queue(Protocol):
+    def receive(self, wait_s: int) -> list[Message]: ...
+
+    def delete(self, receipt: str) -> None: ...
+
+    def extend(self, receipt: str, seconds: int) -> None: ...
+
+    def send_result(self, body: str) -> None: ...
+
+
+class SqsQueue:
+    """boto3 SQS adapter: commands are read from one queue, results are sent to another."""
+
+    def __init__(self, sqs: Any, command_queue_url: str, result_queue_url: str):
+        self._sqs = sqs
+        self._command_url = command_queue_url
+        self._result_url = result_queue_url
+
+    def receive(self, wait_s: int) -> list[Message]:
+        response = self._sqs.receive_message(QueueUrl=self._command_url, MaxNumberOfMessages=1, WaitTimeSeconds=wait_s)
+        return [Message(m["Body"], m["ReceiptHandle"]) for m in response.get("Messages", [])]
+
+    def delete(self, receipt: str) -> None:
+        self._sqs.delete_message(QueueUrl=self._command_url, ReceiptHandle=receipt)
+
+    def extend(self, receipt: str, seconds: int) -> None:
+        self._sqs.change_message_visibility(QueueUrl=self._command_url, ReceiptHandle=receipt, VisibilityTimeout=seconds)
+
+    def send_result(self, body: str) -> None:
+        self._sqs.send_message(QueueUrl=self._result_url, MessageBody=body)
+
+
+_TRANSIENT = (TransientFailure, *CONNECTION_ERRORS)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _failed(command_id: str, run_id: str, kind: str, error_code: str) -> str:
+    return encode(Result(command_id, run_id, kind, "failed", {}, error_code=error_code, finished_at=_now()))
+
+
+def _readable_ids(body: str) -> tuple[str, str, str] | None:
+    """Tolerant parse of a rejected body: (command_id, run_id, kind-or-"unknown"), or None when the ids are unreadable."""
+    try:
+        wire = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(wire, dict) or not isinstance(wire.get("command_id"), str) or not isinstance(wire.get("run_id"), str):
+        return None
+    kind = wire.get("kind")
+    return wire["command_id"], wire["run_id"], kind if isinstance(kind, str) and kind in KINDS else "unknown"
+
+
+@contextmanager
+def _heartbeat(queue: Queue, receipt: str, interval_s: float, visibility_s: int) -> Iterator[None]:
+    """Keep the message invisible while a handler runs; a failing extend is counted, never fatal. Always stopped and joined."""
+    stop = threading.Event()
+    failures = 0
+
+    def beat() -> None:
+        nonlocal failures
+        while not stop.wait(interval_s):
+            try:
+                queue.extend(receipt, visibility_s)
+            except Exception:  # noqa: BLE001 - the handler must outlive a failed heartbeat
+                failures += 1
+
+    thread = threading.Thread(target=beat, name="heartbeat", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
+        if failures:
+            log.warning("heartbeat_failures=%d", failures)
+
+
+def _execute(command: Command, ctx: Any, registry: Mapping[str, Handler], queue: Queue, receipt: str,
+             heartbeat_s: float, visibility_s: int) -> str:
+    """Run the handler and return the encoded result; a handler fault other than a transient one becomes a failed result."""
+    handler = registry.get(command.kind)
+    if handler is None:
+        return _failed(command.command_id, command.run_id, command.kind, "BAD_PARAMS")
+    try:
+        with _heartbeat(queue, receipt, heartbeat_s, visibility_s):
+            return encode(handler(command, ctx))
+    except _TRANSIENT:
+        raise
+    except UploadError as exc:
+        if exc.transient:
+            raise
+        code = type(exc).__name__
+    except Exception as exc:  # noqa: BLE001 - one bad command must not stop the agent; report the class name only
+        code = type(exc).__name__
+    log.warning("handler_failed kind=%s code=%s", command.kind, code)
+    return _failed(command.command_id, command.run_id, command.kind, code)
+
+
+def _reject(queue: Queue, message: Message, error: ProtocolError) -> str:
+    ids = _readable_ids(message.body)
+    if ids is not None:
+        queue.send_result(_failed(*ids, error.code))
+    queue.delete(message.receipt)
+    log.warning("rejected code=%s answered=%s", error.code, ids is not None)
+    return "rejected"
+
+
+def _handle(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], message: Message,
+            heartbeat_s: float, visibility_s: int) -> str:
+    try:
+        command = decode_command(message.body)
+    except ProtocolError as exc:
+        return _reject(queue, message, exc)
+    journaled = journal.get(command.command_id)
+    if journaled is not None:
+        queue.send_result(journaled)
+        queue.delete(message.receipt)
+        return "replayed"
+    body = _execute(command, ctx, registry, queue, message.receipt, heartbeat_s, visibility_s)
+    journal.put(command.command_id, body)
+    queue.send_result(body)
+    queue.delete(message.receipt)
+    return "done" if command.kind in registry else "rejected"
+
+
+def run_once(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], heartbeat_s: float = 60,
+             visibility_s: int = 900) -> str:
+    try:
+        messages = queue.receive(WAIT_S)
+        if not messages:
+            return "idle"
+        return _handle(queue, journal, ctx, registry, messages[0], heartbeat_s, visibility_s)
+    except _TRANSIENT as exc:
+        log.warning("transient code=%s", type(exc).__name__)
+        return "transient"
+    except UploadError as exc:
+        if not exc.transient:
+            raise
+        log.warning("transient code=%s", type(exc).__name__)
+        return "transient"
+
+
+def run_forever(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], stop: Callable[[], bool],
+                sleep: Callable[[float], None] = time.sleep,
+                jitter: Callable[[], float] = lambda: random.uniform(0, 1)) -> None:
+    consecutive = 0
+    while not stop():
+        if run_once(queue, journal, ctx, registry) == "transient":
+            consecutive += 1
+            sleep(min(MAX_BACKOFF_S, 2**consecutive) + jitter())
+        else:
+            consecutive = 0
