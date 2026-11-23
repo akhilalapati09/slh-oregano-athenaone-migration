@@ -3,6 +3,7 @@
     python -m oregon_sync.controller.main start-run --phase migration [--manifest-sha256 X]   # bootstrap a new run
     python -m oregon_sync.controller.main run                                                  # the service loop
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
+    python -m oregon_sync.controller.main etl-done --etl-run 7 [--run R]                      # the ETL export is in S3
     python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer"               # copy to approved/, mark approved
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
     python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
@@ -176,6 +177,12 @@ def _status(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+def _etl_done(app: App, args: argparse.Namespace) -> int:
+    run = app.operator.etl_done(args.etl_run, args.run)
+    print(f"etl-done run={run.run_id} etl_run={run.etl_run}")
+    return 0
+
+
 def _approve_load(app: App, args: argparse.Namespace) -> int:
     print(f"approved load={args.load_id} files={app.operator.approve_load(args.load_id, args.by)}")
     return 0
@@ -194,8 +201,8 @@ def _fail_run(app: App, args: argparse.Namespace) -> int:
 
 
 COMMANDS: dict[str, Callable[[App, argparse.Namespace], int]] = {
-    "run": _run, "start-run": _start_run, "status": _status, "approve-load": _approve_load, "resume": _resume,
-    "fail-run": _fail_run,
+    "run": _run, "start-run": _start_run, "status": _status, "etl-done": _etl_done, "approve-load": _approve_load,
+    "resume": _resume, "fail-run": _fail_run,
 }
 
 
@@ -209,6 +216,9 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("run", help="the service loop: results in, commands out, until SIGTERM")
     status = commands.add_parser("status", help="counts of the active (or the given) run")
     status.add_argument("--run", help="run id (default: the active run)")
+    etl = commands.add_parser("etl-done", help="the ETL run (etl/run_etl.py --src-db <staging>) is exported: build the load")
+    etl.add_argument("--etl-run", type=int, required=True, help="the ETL run id N (its files are in <client>/extracts/run_N/)")
+    etl.add_argument("--run", help="run id (default: the active run)")
     approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
     approve.add_argument("load_id", help="e.g. L001")
     approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")

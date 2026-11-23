@@ -246,17 +246,67 @@ def test_stage_seam_calls_registered_stages_and_persists_their_run(env):
     assert calls == ["loading", "building"] and run_of(env).status == "awaiting_approval"
 
 
-def test_migration_done_mark_written_before_the_run_reaches_building(env):
+def test_migration_done_mark_written_after_the_run_reached_building(env):
     ctl = bootstrap(env)
     env.agent.answer()
     ctl.tick()                                      # all verified, no stage yet: the run waits in loading
     staged = env.controller({"loading": lambda run: dataclasses.replace(run, status="building")})
-    env.state.stale_on.add("put_run")               # the stage's run write loses once; the flag is already written
+    env.state.stale_on.add("put_run")               # the stage's run write loses once: no flag for a run not in building
     staged.tick()
     run_id = env.state.active
-    assert run_of(env).status == "loading" and env.state.marks == {"migration_done": run_id}
-    staged.tick()                                   # the stage runs again and the run converges to building
+    assert run_of(env).status == "loading" and env.state.marks == {}
+    staged.tick()                                   # the stage runs again and the run converges to building, then the flag
     assert run_of(env).status == "building" and env.state.marks == {"migration_done": run_id}
+
+
+def test_a_crash_between_the_building_write_and_the_flag_still_refuses_a_new_migration(env):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()
+    staged = env.controller({"loading": lambda run: dataclasses.replace(run, status="building")})
+    env.state.set_mark = lambda name, value, expected: (_ for _ in ()).throw(RuntimeError("killed"))
+    with pytest.raises(RuntimeError):
+        staged.tick()                               # the task dies right after the run write
+    assert run_of(env).status == "building" and env.state.marks == {}
+    env.clock.t += 60
+    with pytest.raises(ControllerError) as err:     # start_run's active-run check covers the missing flag
+        env.controller().start_run(None)
+    assert err.value.code == "MIGRATION_DONE"
+
+
+def to_awaiting(run: Run) -> Run:
+    return dataclasses.replace(run, status="awaiting_approval", load_id="L001")
+
+
+def test_pending_marks_are_committed_with_the_move_to_awaiting_approval(env):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()
+    run_id = env.state.active
+    env.state.runs[run_id] = dataclasses.replace(run_of(env), status="building")
+    staged = env.controller({"building": to_awaiting})
+    env.state.stale_on.add("put_run")               # the run write loses: the marks are already committed (idempotent)
+    staged.tick()
+    assert run_of(env).status == "building" and env.state.marks == {"pm": run_id, "ehr": WATERMARK}
+    staged.tick()
+    assert run_of(env).status == "awaiting_approval"
+    assert env.state.marks == {"pm": run_id, "ehr": WATERMARK, "migration_done": run_id}
+
+
+def test_marks_are_not_committed_while_the_load_is_not_built(env):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="building")
+
+    def failing_build(run: Run) -> Run:
+        raise ConnectionError("s3 down")
+
+    with pytest.raises(ConnectionError):
+        env.controller({"building": failing_build}).tick()
+    waiting = env.controller({"building": lambda run: run})   # waits for etl-done
+    waiting.tick()
+    assert env.state.marks == {} and run_of(env).status == "building"
 
 
 def test_without_a_stage_the_run_waits_in_loading_and_logs_once(env, caplog):

@@ -114,8 +114,9 @@ class Controller:
 
     def start_run(self, manifest_sha256: str | None) -> Run:
         """A new migration run owning the agent. Refused with MIGRATION_DONE once a migration run reached building (the
-        migration_done mark, or the active run itself for the moment before that mark is written: a second migration would
-        reset every patient's load history), and with RUN_ACTIVE while the active run is not terminal."""
+        migration_done mark, or the active run itself for the moment after its move is stored and before that mark is
+        written: a second migration would reset every patient's load history), and with RUN_ACTIVE while the active run is
+        not terminal."""
         if manifest_sha256 is not None and not _SHA256.fullmatch(manifest_sha256):
             raise ControllerError("BAD_MANIFEST_SHA256")
         active_id = self._state.get_active_run_id()
@@ -169,8 +170,9 @@ class Controller:
         return 0
 
     def commit_marks(self, run: Run) -> None:
-        """Called by the stage that completes the run's load (M5/M6): writes each pending mark compare-and-set. No mark moves
-        backwards: the EHR watermark (fixed ISO format) and the PM snapshot run id (R + UTC timestamp) both order as strings."""
+        """Called by the stage seam when a run reaches awaiting_approval (its load is built): writes each pending mark
+        compare-and-set. No mark moves backwards: the EHR watermark (fixed ISO format) and the PM snapshot run id (R + UTC
+        timestamp) both order as strings, and a value already stored is skipped (idempotent)."""
         for name, value in sorted(run.pending_marks.items()):
             current = self._state.get_mark(name)
             if current is not None and current >= value:
@@ -286,7 +288,10 @@ class Controller:
                      planner.outstanding(_merge(batches, changed)))
 
     def _run_stage(self, run: Run) -> None:
-        """Stage seam (M5/M6): the stage registered for the run's status gets the run; a changed run it returns is stored."""
+        """Stage seam (M5/M6): the stage registered for the run's status gets the run; a changed run it returns is stored.
+        Order: pending marks (a run that reached awaiting_approval has built its load) -> run -> migration_done flag. A lost
+        run write re-runs the stage and commit_marks is idempotent; a crash before the flag is covered by start_run's
+        active-run check, and the flag is written with the next stored move."""
         stage = self._stages.get(run.status)
         if stage is None:
             if self._unstaged != (run.run_id, run.status):
@@ -296,10 +301,12 @@ class Controller:
         updated = stage(run)
         if updated == run:
             return
-        if updated.phase == "migration" and updated.status in MIGRATION_DONE:
-            self._mark_migration_done(run.run_id)  # flag first: a lost run write is repaired by the stage running again
+        if updated.status == "awaiting_approval":
+            self.commit_marks(updated)
         self._state.put_run(bump(replace(updated, version=run.version)), run.version)
         log.info("stage_done run=%s from=%s to=%s", run.run_id, run.status, updated.status)
+        if updated.phase == "migration" and updated.status in MIGRATION_DONE:
+            self._mark_migration_done(run.run_id)
 
     def _mark_migration_done(self, run_id: str) -> None:
         if self._state.get_mark("migration_done") is None:

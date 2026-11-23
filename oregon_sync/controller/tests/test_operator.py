@@ -7,7 +7,7 @@ import dataclasses
 
 import pytest
 
-from oregon_sync.controller.items import Load
+from oregon_sync.controller.items import Load, Run
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.tests.fakes import CLIENT, OLD_MARKS, bootstrap, run_of, silence
@@ -198,3 +198,84 @@ def test_fail_run_put_is_conditional(env):
     with pytest.raises(StaleState):
         env.operator().fail_run(None, "MANUAL")
     assert run_of(env).status == "extracting"
+
+
+# ---- etl-done -----------------------------------------------------------------------------------------------------------------
+
+EXPORT = f"{CLIENT}/extracts/run_7/"
+
+
+def building_run(env, status: str = "building", etl_run=None) -> Run:
+    run = Run("R20261123120000", "migration", status, None, "2026-11-23T12:00:00Z", 6, etl_run=etl_run)
+    env.state.runs[run.run_id] = run
+    env.state.active = run.run_id
+    return run
+
+
+def test_etl_done_stores_the_etl_run_after_checking_the_export(env, caplog):
+    run = building_run(env)
+    env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")
+    with caplog.at_level("INFO", logger="oregon_sync.controller.operator"):
+        stored = env.operator().etl_done(7, None)
+    assert stored == dataclasses.replace(run, etl_run=7, version=7) == run_of(env)
+    assert "etl_done run=R20261123120000 etl_run=7" in caplog.text
+
+
+def test_etl_done_may_point_a_building_run_at_a_newer_etl_run(env):
+    building_run(env, etl_run=7)
+    env.objects.put(f"{CLIENT}/extracts/run_8/demographicsmatch.csv", b"synthetic")
+    assert env.operator().etl_done(8, "R20261123120000").etl_run == 8
+
+
+@pytest.mark.parametrize("etl_run,status,files,code", [
+    (0, "building", ["demographicsmatch.csv"], "BAD_ETL_RUN"),
+    (-7, "building", ["demographicsmatch.csv"], "BAD_ETL_RUN"),
+    (True, "building", ["demographicsmatch.csv"], "BAD_ETL_RUN"),
+    (7, "loading", ["demographicsmatch.csv"], "NOT_BUILDING"),
+    (7, "awaiting_approval", ["demographicsmatch.csv"], "NOT_BUILDING"),
+    (7, "building", [], "ETL_EXPORT_MISSING"),
+    (7, "building", ["demographicsmatch.csv.u", "raw/patient.csv"], "ETL_EXPORT_MISSING"),
+])
+def test_etl_done_refusals_change_nothing(env, etl_run, status, files, code):
+    run = building_run(env, status)
+    for name in files:
+        env.objects.put(EXPORT + name, b"synthetic")
+    with pytest.raises(ControllerError) as err:
+        env.operator().etl_done(etl_run, None)
+    assert err.value.code == code and run_of(env) == run
+
+
+def test_etl_done_without_a_run_is_refused(env):
+    with pytest.raises(ControllerError) as err:
+        env.operator().etl_done(7, None)
+    assert err.value.code == "NO_RUN"
+
+
+# ---- status during loading / building -----------------------------------------------------------------------------------------
+
+def test_status_shows_staging_progress_the_etl_wait_and_the_load_id(env):
+    bootstrap(env)
+    env.agent.answer()
+    env.controller().tick()                                  # all verified: loading (no stage registered here)
+    text = "\n".join(env.operator().status(None))
+    assert "status=loading" in text and "batches_loaded=0/1" in text and "waiting_for" not in text
+    batch = env.state.batches(run_of(env).run_id)[0]
+    env.state.batch_map[(batch.run_id, batch.batch_id)] = dataclasses.replace(batch, loaded_at=env.clock.t)
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="building")
+    text = "\n".join(env.operator().status(None))
+    assert "batches_loaded=1/1" in text and "waiting_for=etl-done" in text and "load_id=" not in text
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), etl_run=7, load_id="L001")
+    lines = env.operator().status(None)
+    assert "etl_run=7" in lines and "load_id=L001" in lines and "waiting_for=etl-done" not in lines
+
+
+# ---- approve-load skips the operator artefacts --------------------------------------------------------------------------------
+
+def test_approve_load_skips_hash_manifests_and_the_reconciliation(env):
+    awaiting(env, "L001")
+    for name in ("demographicsmatch.csv", "clinical/EHR_S01_problems.csv", "_hashes/demographicsmatch.csv.gz",
+                 "reconciliation.json"):
+        env.objects.put(f"{CLIENT}/athena-loads/L001/{name}", b"synthetic")
+    assert env.operator().approve_load("L001", "Ops Reviewer") == 2
+    assert sorted(dest.removeprefix(f"{CLIENT}/athena-loads/L001/") for _, dest in env.objects.copies) == [
+        "approved/clinical/EHR_S01_problems.csv", "approved/demographicsmatch.csv"]

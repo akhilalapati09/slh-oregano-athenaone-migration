@@ -16,7 +16,7 @@ from botocore.stub import ANY, Stubber
 from oregon_sync.common.protocol import Command, encode
 from oregon_sync.controller import main as m
 from oregon_sync.controller import service as svc
-from oregon_sync.controller.items import Load
+from oregon_sync.controller.items import Load, Run
 from oregon_sync.controller.operator import Operator
 from oregon_sync.controller.tests.fakes import (
     BUCKET, CLIENT, Clock, FakeAgent, FakeObjects, FakeQueue, FakeState, Ids, patients_csv_gz,
@@ -85,7 +85,7 @@ def test_help_lists_the_sub_commands(capsys):
         m.main(["--help"])
     assert exit_info.value.code == 0
     out = capsys.readouterr().out
-    assert all(name in out for name in ("start-run", "run", "status", "approve-load", "resume", "fail-run"))
+    assert all(name in out for name in ("start-run", "run", "status", "etl-done", "approve-load", "resume", "fail-run"))
 
 
 def test_start_run_prints_run_id(fakes, capsys):
@@ -140,6 +140,19 @@ def test_approve_load_cli(fakes, capsys):
     assert capsys.readouterr().out.strip() == "approved load=L003 files=1"
     assert cli(fakes, "approve-load", "L003", "--by", "Ops Reviewer") == 2
     assert capsys.readouterr().err.strip() == "approve-load refused: NOT_AWAITING_APPROVAL"
+
+
+def test_etl_done_cli(fakes, capsys):
+    fakes.state.runs["R20261123120000"] = Run("R20261123120000", "migration", "building", None, "2026-11-23T12:00:00Z", 2)
+    fakes.state.active = "R20261123120000"
+    assert cli(fakes, "etl-done", "--etl-run", "7") == 2
+    assert capsys.readouterr().err.strip() == "etl-done refused: ETL_EXPORT_MISSING"
+    fakes.objects.put(f"{CLIENT}/extracts/run_7/demographicsmatch.csv", b"synthetic")
+    assert cli(fakes, "etl-done", "--etl-run", "7", "--run", "R20261123120000") == 0
+    assert capsys.readouterr().out.strip() == "etl-done run=R20261123120000 etl_run=7"
+    assert fakes.state.runs["R20261123120000"].etl_run == 7
+    assert cli(fakes, "etl-done", "--etl-run", "0") == 2
+    assert capsys.readouterr().err.strip() == "etl-done refused: BAD_ETL_RUN"
 
 
 def test_resume_and_fail_run_cli(fakes, capsys):
