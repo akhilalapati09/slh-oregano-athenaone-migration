@@ -1,0 +1,478 @@
+"""Unit tests for oregon_sync/controller/service.py: the controller loop driven through in-memory fakes of its ports (queue,
+object store, state store, clock, id generator) and a tiny fake agent. Synthetic data only; nothing touches the network.
+   py -m pytest oregon_sync/controller/tests/test_service.py -q"""
+from __future__ import annotations
+
+import csv
+import dataclasses
+import gzip
+import hashlib
+import io
+from datetime import UTC, datetime
+
+import pytest
+from botocore.exceptions import ClientError
+
+from oregon_sync.common import keys
+from oregon_sync.common.protocol import Artifact, Command, Result, encode
+from oregon_sync.controller import planner
+from oregon_sync.controller import service as svc
+from oregon_sync.controller.items import Load, Run, StateError, bump, validate_batch, validate_run
+from oregon_sync.controller.state import StaleState
+
+CLIENT = "acme"
+BUCKET = "acme-bucket"
+START = datetime(2026, 11, 23, 12, 0, 0, tzinfo=UTC).timestamp()
+WATERMARK = "2026-11-23T11:59:30"
+# synthetic patients: (patient_profile_id, PM PatientId, included)
+PATIENTS = ((900001, "PMX900001", 1), (900002, "PMX900002", 1), (900003, "", 0), (900004, "PMX900004", 0))
+
+
+# ---- fakes --------------------------------------------------------------------------------------------------------------------
+
+class FakeQueue:
+    """Commands land in `sent`; results are pushed into the inbox. A received message stays in flight (invisible) until
+    deleted; requeue() makes the undeleted ones visible again, like an SQS visibility timeout."""
+
+    def __init__(self):
+        self.sent: list[Command] = []
+        self.inbox: list[svc.Message] = []
+        self.in_flight: list[svc.Message] = []
+        self.deleted: list[str] = []
+        self.fail_send = False
+        self.receives = 0
+        self._n = 0
+
+    def push(self, body: str) -> str:
+        self._n += 1
+        receipt = f"rh-{self._n}"
+        self.inbox.append(svc.Message(body, receipt))
+        return receipt
+
+    def send(self, command: Command) -> None:
+        if self.fail_send:
+            raise ConnectionError("queue down")
+        self.sent.append(command)
+
+    def receive(self, max_messages: int, wait_s: int) -> list[svc.Message]:
+        assert (max_messages, wait_s) == (10, 20)
+        self.receives += 1
+        batch, self.inbox = self.inbox[:max_messages], self.inbox[max_messages:]
+        self.in_flight += batch
+        return batch
+
+    def delete(self, receipt: str) -> None:
+        self.deleted.append(receipt)
+        self.in_flight = [m for m in self.in_flight if m.receipt != receipt]
+
+    def requeue(self) -> None:
+        self.inbox, self.in_flight = self.in_flight + self.inbox, []
+
+
+class FakeObjects:
+    def __init__(self):
+        self.data: dict[str, bytes] = {}
+        self.copies: list[tuple[str, str]] = []
+
+    def put(self, key: str, data: bytes) -> Artifact:
+        self.data[key] = data
+        return Artifact(key, hashlib.sha256(data).hexdigest(), len(data), 1)
+
+    def read(self, key: str) -> bytes:
+        return self.data[key]
+
+    def keys(self, prefix: str) -> list[str]:
+        return sorted(k for k in self.data if k.startswith(prefix))
+
+    def copy(self, source_key: str, dest_key: str) -> None:
+        self.copies.append((source_key, dest_key))
+        self.data[dest_key] = self.data[source_key]
+
+    def head_object(self, Bucket: str, Key: str, ChecksumMode: str) -> dict:  # the S3 call verify_artifact makes
+        assert Bucket == BUCKET
+        if Key not in self.data:
+            raise ClientError({"Error": {"Code": "404"}}, "HeadObject")
+        body = self.data[Key]
+        return {"ContentLength": len(body), "Metadata": {"sha256": hashlib.sha256(body).hexdigest()}}
+
+
+class FakeState:
+    """Enforces the StateStore rules: version == expected + 1 (0 for a first write), StaleState on a conflict.
+    stale_on / crash_on make the next write of that operation raise StaleState / RuntimeError (a killed task)."""
+
+    def __init__(self):
+        self.runs: dict[str, Run] = {}
+        self.batch_map: dict[tuple[str, str], object] = {}
+        self.patients: dict[int, object] = {}
+        self.marks: dict[str, str] = {}
+        self.loads: dict[str, Load] = {}
+        self.active: str | None = None
+        self.stale_on: set[str] = set()
+        self.crash_on: set[str] = set()
+        self.batch_puts = 0
+
+    def _guard(self, op: str, key: tuple[str, str], stored: int | None, version: int, expected: int | None) -> None:
+        if op in self.crash_on:
+            self.crash_on.discard(op)
+            raise RuntimeError("killed")
+        if version != (0 if expected is None else expected + 1):
+            raise StateError("BAD_VERSION")
+        if op in self.stale_on:
+            self.stale_on.discard(op)
+            raise StaleState(key)
+        if stored != expected:
+            raise StaleState(key)
+
+    def get_run(self, run_id):
+        return self.runs.get(run_id)
+
+    def put_run(self, run, expected_version):
+        validate_run(run)
+        old = self.runs.get(run.run_id)
+        self._guard("put_run", ("RUN#" + run.run_id, "META"), old and old.version, run.version, expected_version)
+        self.runs[run.run_id] = run
+
+    def batches(self, run_id):
+        return sorted((b for (r, _), b in self.batch_map.items() if r == run_id), key=lambda b: b.batch_id)
+
+    def put_batch(self, batch, expected_version):
+        validate_batch(batch)
+        old = self.batch_map.get((batch.run_id, batch.batch_id))
+        self._guard("put_batch", ("RUN#" + batch.run_id, "BATCH#" + batch.batch_id), old and old.version, batch.version,
+                    expected_version)
+        self.batch_map[(batch.run_id, batch.batch_id)] = batch
+        self.batch_puts += 1
+
+    def set_patients(self, items):
+        for p in items:
+            self.patients[p.patient_profile_id] = p
+
+    def get_mark(self, name):
+        return self.marks.get(name)
+
+    def set_mark(self, name, value, expected):
+        if self.marks.get(name) != expected:
+            raise StaleState(("MARK#" + name, "STATE"))
+        self.marks[name] = value
+
+    def get_load(self, load_id):
+        return self.loads.get(load_id)
+
+    def put_load(self, load, expected_version):
+        old = self.loads.get(load.load_id)
+        self._guard("put_load", ("LOAD#" + load.load_id, "META"), old and old.version, load.version, expected_version)
+        self.loads[load.load_id] = load
+
+    def get_active_run_id(self):
+        return self.active
+
+    def set_active_run_id(self, run_id, expected):
+        if self.active != expected:
+            raise StaleState(("ACTIVE#run", "STATE"))
+        self.active = run_id
+
+
+class Clock:
+    def __init__(self, t: float = START):
+        self.t = t
+
+    def __call__(self) -> float:
+        return self.t
+
+
+class Ids:
+    def __init__(self):
+        self.n = 0
+
+    def __call__(self) -> str:
+        self.n += 1
+        return f"c{self.n:04d}"
+
+
+def patients_csv_gz(rows=PATIENTS, header=("patient_profile_id", "patient_id", "included")) -> bytes:
+    text = io.StringIO()
+    writer = csv.writer(text, lineterminator="\n")
+    writer.writerow(header)
+    writer.writerows(rows)
+    return gzip.compress(text.getvalue().encode("utf-8"), mtime=0)
+
+
+class FakeAgent:
+    """Answers every command it has not answered yet: writes its files into the fake store (true size and sha256) and pushes
+    the encoded result. `fail` maps a kind to the error code to answer with instead."""
+
+    def __init__(self, queue: FakeQueue, objects: FakeObjects, patients=PATIENTS, fail=None):
+        self.queue, self.objects, self.patients, self.fail = queue, objects, patients, dict(fail or {})
+        self.answered: set[str] = set()
+
+    def result(self, cmd: Command) -> Result:
+        if cmd.kind in self.fail:
+            return Result(cmd.command_id, cmd.run_id, cmd.kind, "failed", {}, error_code=self.fail[cmd.kind],
+                          finished_at="2026-11-23T12:00:05Z")
+        artifacts: list[Artifact] = []
+        data: dict = {}
+        if cmd.kind == "list_patients":
+            key = keys.part_key(CLIENT, cmd.run_id, "run", "control", "patients.csv.gz")
+            artifacts.append(self.objects.put(key, patients_csv_gz(self.patients)))
+        elif cmd.kind == "snapshot_pm":
+            artifacts.append(self.objects.put(keys.snapshot_key(CLIENT, cmd.run_id, "patient"), b"synthetic snapshot"))
+        elif cmd.kind == "snapshot_ehr_mark":
+            data = {"ehr_watermark": WATERMARK}
+        elif cmd.kind.startswith("extract_"):
+            step = cmd.kind.removeprefix("extract_")
+            key = keys.part_key(CLIENT, cmd.run_id, cmd.params["batch_id"], step, f"{step}.csv.gz")
+            artifacts.append(self.objects.put(key, f"synthetic {cmd.command_id}".encode()))
+        return Result(cmd.command_id, cmd.run_id, cmd.kind, "ok", {"rows": 1}, tuple(artifacts), data=data,
+                      finished_at="2026-11-23T12:00:05Z")
+
+    def answer(self) -> int:
+        fresh = [c for c in self.queue.sent if c.command_id not in self.answered]
+        for cmd in fresh:
+            self.answered.add(cmd.command_id)
+            self.queue.push(encode(self.result(cmd)))
+        return len(fresh)
+
+
+@pytest.fixture
+def env():
+    state, queue, objects, clock, ids = FakeState(), FakeQueue(), FakeObjects(), Clock(), Ids()
+
+    def controller(stages=None) -> svc.Controller:
+        return svc.Controller(state, queue, objects, CLIENT, BUCKET, clock, ids, stages or {})
+
+    agent = FakeAgent(queue, objects)
+    return dataclasses.make_dataclass("Env", ["state", "queue", "objects", "clock", "ids", "controller", "agent"])(
+        state, queue, objects, clock, ids, controller, agent)
+
+
+def run_of(env) -> Run:
+    return env.state.runs[env.state.active]
+
+
+def bootstrap(env, ctl=None) -> svc.Controller:
+    """start-run and let the fake agent answer the four bootstrap commands."""
+    ctl = ctl or env.controller()
+    ctl.start_run(None)
+    env.agent.answer()
+    ctl.tick()
+    return ctl
+
+
+# ---- start-run ----------------------------------------------------------------------------------------------------------------
+
+def test_start_run_sends_bootstrap_commands(env):
+    seen_in_state: list[bool] = []
+    send = env.queue.send
+
+    def checked_send(command):  # persist before send: the command id is already in the stored run
+        seen_in_state.append(command.command_id in env.state.runs[command.run_id].bootstrap)
+        send(command)
+
+    env.queue.send = checked_send
+    run = env.controller().start_run(None)
+    assert run.run_id == "R20261123120000"
+    assert env.state.active == run.run_id
+    stored = env.state.runs[run.run_id]
+    assert (stored.status, stored.phase, stored.version, stored.manifest_sha256) == ("planning", "migration", 0, None)
+    assert stored.last_result_at == START and stored.bootstrap_sent_at == START
+    assert [c.kind for c in env.queue.sent] == ["ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark"]
+    assert {c.command_id: c.kind for c in env.queue.sent} == stored.bootstrap
+    assert stored.bootstrap_attempts == {k: 1 for k in ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark")}
+    assert all(c.params == {} and c.run_id == run.run_id for c in env.queue.sent)
+    assert seen_in_state == [True] * 4
+
+
+def test_start_run_records_manifest_and_rejects_bad_one(env):
+    run = env.controller().start_run("ab" * 32)
+    assert env.state.runs[run.run_id].manifest_sha256 == "ab" * 32
+    env.state.active = None
+    with pytest.raises(svc.ControllerError) as err:
+        env.controller().start_run("not-a-sha")
+    assert err.value.code == "BAD_MANIFEST_SHA256"
+
+
+def test_start_run_refuses_while_active_run_owns_agent(env):
+    env.controller().start_run(None)
+    env.clock.t += 5
+    with pytest.raises(svc.ControllerError) as err:
+        env.controller().start_run(None)
+    assert err.value.code == "RUN_ACTIVE"
+    assert len(env.state.runs) == 1 and len(env.queue.sent) == 4
+
+
+@pytest.mark.parametrize("status", ["delivered", "empty", "failed", "awaiting_approval"])
+def test_start_run_allowed_after_terminal_run(env, status):
+    first = env.controller().start_run(None)
+    env.state.runs[first.run_id] = dataclasses.replace(env.state.runs[first.run_id], status=status)
+    env.clock.t += 60
+    second = env.controller().start_run(None)
+    assert env.state.active == second.run_id != first.run_id
+
+
+def test_start_run_send_failure_is_repaired_by_same_id_resend(env):
+    env.queue.fail_send = True
+    with pytest.raises(ConnectionError):
+        env.controller().start_run(None)
+    stored = run_of(env)
+    assert len(stored.bootstrap) == 4 and env.queue.sent == []
+    env.queue.fail_send = False
+    ctl = env.controller()                       # restarted service
+    ctl.tick()
+    assert env.queue.sent == []                  # not yet due
+    env.clock.t += planner.RESEND_AFTER_S + 1
+    ctl.tick()
+    assert {c.command_id: c.kind for c in env.queue.sent} == stored.bootstrap   # same ids: the agent journal dedupes
+    assert run_of(env).bootstrap_sent_at == env.clock.t
+
+
+# ---- bootstrap results --------------------------------------------------------------------------------------------------------
+
+def test_bootstrap_results_move_run_to_extracting_with_pending_marks(env):
+    bootstrap(env)
+    run = run_of(env)
+    assert run.status == "extracting"
+    assert run.bootstrap == {} and set(run.bootstrap_done) == {"ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark"}
+    assert run.pending_marks == {"pm": run.run_id, "ehr": WATERMARK}
+    assert env.state.marks == {}                 # marks move only when the run's load completes
+    assert env.queue.in_flight == [] and len(env.queue.deleted) == 4
+
+
+def test_list_patients_sets_patient_states_and_plans_all_listed_patients(env):
+    bootstrap(env)
+    statuses = {pid: p.status for pid, p in env.state.patients.items()}
+    assert statuses == {900001: "pending", 900002: "pending", 900003: "excluded", 900004: "excluded"}
+    second = env.state.patients[900002]
+    assert second.pm_patient_id == "PMX900002" and second.last_run_id == run_of(env).run_id
+    batches = env.state.batches(run_of(env).run_id)
+    assert [b.patient_profile_ids for b in batches] == [(900001, 900002, 900003, 900004)]
+    assert set(batches[0].steps) == {"pm", "ehr"}
+
+
+def test_batches_get_attachments_step_when_manifest_given(env):
+    ctl = env.controller()
+    ctl.start_run("cd" * 32)
+    env.agent.answer()
+    ctl.tick()
+    assert set(env.state.batches(run_of(env).run_id)[0].steps) == {"pm", "ehr", "attachments"}
+
+
+def test_list_patients_plans_batches_exactly_once_across_crash(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    cmd = next(c for c in env.queue.sent if c.kind == "list_patients")
+    env.agent.answered.add(cmd.command_id)
+    env.queue.push(encode(env.agent.result(cmd)))
+    env.state.crash_on.add("put_run")            # killed after the batches were written, before the run was
+    with pytest.raises(RuntimeError):
+        ctl.tick()
+    run_id = env.state.active
+    assert env.state.batch_puts == 1 and len(env.queue.in_flight) == 1
+    env.queue.requeue()
+    ctl = env.controller()                       # restarted service sees the same result again
+    ctl.tick()
+    assert env.state.batch_puts == 1 and len(env.state.batches(run_id)) == 1
+    assert run_of(env).bootstrap_done == ("list_patients",) and env.queue.in_flight == []
+    env.agent.answer()
+    ctl.tick()
+    assert run_of(env).status == "extracting"
+
+
+def test_bootstrap_failure_retried_with_new_id_then_fails_run(env):
+    env.agent.fail = {"ping": "QUERY_FAILED"}
+    ctl = env.controller()
+    ctl.start_run(None)
+    for _ in range(planner.MAX_ATTEMPTS):
+        env.agent.answer()
+        ctl.tick()
+    pings = [c.command_id for c in env.queue.sent if c.kind == "ping"]
+    assert len(pings) == planner.MAX_ATTEMPTS and len(set(pings)) == planner.MAX_ATTEMPTS
+    assert run_of(env).status == "failed"
+    assert env.queue.in_flight == [] and env.queue.inbox == []
+
+
+def test_bootstrap_retry_persisted_before_send(env):
+    env.agent.fail = {"snapshot_pm": "QUERY_FAILED"}
+    ctl = env.controller()
+    ctl.start_run(None)
+    env.agent.answer()
+    env.queue.fail_send = True
+    with pytest.raises(ConnectionError):
+        ctl.tick()
+    retried = [cid for cid, kind in run_of(env).bootstrap.items() if kind == "snapshot_pm"]
+    assert len(retried) == 1 and run_of(env).bootstrap_attempts["snapshot_pm"] == 2
+    assert retried[0] not in {c.command_id for c in env.queue.sent}
+
+
+def test_bad_ehr_watermark_is_a_bootstrap_failure(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    cmd = next(c for c in env.queue.sent if c.kind == "snapshot_ehr_mark")
+    env.queue.push(encode(Result(cmd.command_id, cmd.run_id, cmd.kind, "ok", {}, data={"ehr_watermark": "yesterday"},
+                                 finished_at="2026-11-23T12:00:05Z")))
+    ctl.tick()
+    run = run_of(env)
+    assert "ehr" not in run.pending_marks and run.bootstrap_attempts["snapshot_ehr_mark"] == 2
+    assert [c.kind for c in env.queue.sent].count("snapshot_ehr_mark") == 2
+
+
+def test_unverified_bootstrap_artifact_is_retried(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    cmd = next(c for c in env.queue.sent if c.kind == "snapshot_pm")
+    missing = Artifact(keys.snapshot_key(CLIENT, cmd.run_id, "patient"), "0" * 64, 10, 1)
+    env.queue.push(encode(Result(cmd.command_id, cmd.run_id, cmd.kind, "ok", {}, (missing,), finished_at="x")))
+    ctl.tick()
+    assert "pm" not in run_of(env).pending_marks and run_of(env).bootstrap_attempts["snapshot_pm"] == 2
+
+
+def test_bad_or_foreign_result_message_deleted_without_state_change(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    before = run_of(env)
+    bad = env.queue.push("{not json")
+    foreign = env.queue.push(encode(Result("c0001", "R20200101000000", "ping", "ok", {}, finished_at="x")))
+    ctl.tick()
+    assert run_of(env) == before
+    assert env.queue.deleted == [bad, foreign]
+
+
+def test_stale_state_on_persist_keeps_message_for_redelivery(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    env.agent.answer()
+    before = run_of(env)
+    env.state.stale_on.add("put_run")            # another writer got in on the first result
+    ctl.tick()
+    assert len(env.queue.in_flight) == 1         # that message was not deleted
+    assert len(env.queue.deleted) == 3
+    env.queue.requeue()
+    ctl.tick()
+    assert run_of(env).status == "extracting" and run_of(env).version > before.version
+    assert env.queue.in_flight == []
+
+
+# ---- parse_patients -----------------------------------------------------------------------------------------------------------
+
+def test_parse_patients():
+    rows = svc.parse_patients(patients_csv_gz())
+    assert rows[0] == svc.PatientRow(900001, "PMX900001", True)
+    assert rows[2] == svc.PatientRow(900003, "", False)
+    assert svc.parse_patients(patients_csv_gz(rows=())) == []
+
+
+@pytest.mark.parametrize("data,code", [
+    (b"plain text", "BAD_GZIP"),
+    (patients_csv_gz(header=("patient_profile_id", "patient_id")), "BAD_HEADER"),
+    (gzip.compress(b""), "BAD_HEADER"),
+    (patients_csv_gz(rows=[("x1", "PMX1", 1)]), "BAD_ROW"),
+    (patients_csv_gz(rows=[("-1", "PMX1", 1)]), "BAD_ROW"),
+    (patients_csv_gz(rows=[("1", "PMX1", "yes")]), "BAD_ROW"),
+    (patients_csv_gz(rows=[("1", "PMX1")]), "BAD_ROW"),
+    (patients_csv_gz(rows=[("1", "PMX1", 1), ("1", "PMX2", 1)]), "DUPLICATE_ID"),
+    (gzip.compress(b"\xff\xfe"), "BAD_GZIP"),
+])
+def test_parse_patients_rejects(data, code):
+    with pytest.raises(svc.PatientListError) as err:
+        svc.parse_patients(data)
+    assert err.value.code == code
+    assert "PMX" not in str(err.value)

@@ -43,8 +43,8 @@ def test_round_trip(obj, to_item, from_item):
 
 FULL_RUN = dataclasses.replace(
     RUN, manifest_sha256="a" * 64, bootstrap={"c-2": "ping", "c-3": "snapshot_pm"},
-    bootstrap_attempts={"ping": 2, "snapshot_pm": 1}, bootstrap_done=("list_patients", "snapshot_ehr_mark"), bootstrap_sent_at=1700000000.25,
-    pending_marks={"ehr": "2026-01-01T00:00:00", "pm": "r1"}, last_result_at=1700000100.5,
+    bootstrap_attempts={"ping": 2, "snapshot_pm": 1}, bootstrap_done=("list_patients", "snapshot_ehr_mark"),
+    bootstrap_sent_at=1700000000.25, pending_marks={"ehr": "2026-01-01T00:00:00", "pm": "r1"}, last_result_at=1700000100.5,
 )
 
 
