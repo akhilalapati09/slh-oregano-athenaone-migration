@@ -134,7 +134,10 @@ matters.
 
 Driver: `python-tds==1.17.1` (pure Python, `py3-none-any` wheel, no dependencies), pinned in `ehr_bridge/requirements.txt`.
 
-### PM login encryption - PENDING user decision (required before any live `--pm` run)
+### PM login encryption - user decision 2026-11-23: unencrypted accepted for now (`--pm-allow-unencrypted`)
+
+The user declined TLS for now. The PM password and query traffic cross the client network unencrypted. To revisit before the
+Phase 1 production run (runbook go-live checklist). Background the decision was made on:
 
 Read from the python-tds 1.17.1 source (wheel unpacked, not installed): `pytds/__init__.py` lines 235-248,
 `pytds/tls.py` lines 7-12 and 144-153, `pytds/tds_session.py` lines 1286-1318.
