@@ -181,6 +181,8 @@ class Controller:
             log.warning("result_rejected code=%s", exc.code)
             self._queue.delete(message.receipt)
             return ctx
+        if (ctx is None or result.run_id != ctx[0].run_id) and self._state.get_active_run_id() == result.run_id:
+            ctx = self._load()  # start-run (a separate task) moved the active pointer while this one sat in the long poll
         if ctx is None or result.run_id != ctx[0].run_id or ctx[0].status not in WORKING:
             log.info("result_ignored run=%s kind=%s reason=not_working", result.run_id, result.kind)
             self._queue.delete(message.receipt)

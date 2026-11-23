@@ -7,6 +7,7 @@ import dataclasses
 
 import pytest
 
+from oregon_sync.common.protocol import Result, encode
 from oregon_sync.controller import planner
 from oregon_sync.controller import service as svc
 from oregon_sync.controller.items import Run
@@ -78,6 +79,42 @@ def test_start_run_send_failure_is_repaired_by_same_id_resend(env):
     ctl.tick()
     assert {c.command_id: c.kind for c in env.queue.sent} == stored.bootstrap   # same ids: the agent journal dedupes
     assert run_of(env).bootstrap_sent_at == env.clock.t
+
+
+def start_run_during_long_poll(env, other) -> None:
+    """The fake queue's receive first lets a separate start-run task move the active pointer and the agent answer, the way the
+    always-up service sees it while it sits in its 20 s long poll."""
+    receive = env.queue.receive
+
+    def receive_after_start(max_messages, wait_s):
+        if env.queue.receives == 0:
+            other.start_run(None)
+            env.agent.answer()
+        return receive(max_messages, wait_s)
+
+    env.queue.receive = receive_after_start
+
+
+@pytest.mark.parametrize("previous", [None, "failed", "awaiting_approval"])
+def test_results_of_a_run_started_during_the_long_poll_are_applied(env, previous):
+    if previous is not None:
+        env.state.runs["R20261101000000"] = Run("R20261101000000", "migration", previous, None, "2026-11-01T00:00:00Z", 3)
+        env.state.active = "R20261101000000"
+    service = env.controller()                   # the always-up `run` task
+    start_run_during_long_poll(env, env.controller())
+    service.tick()
+    run = run_of(env)
+    assert run.run_id == "R20261123120000" and run.status == "extracting"
+    assert set(run.bootstrap_done) == {"ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark"}
+    assert env.queue.in_flight == [] and len(env.queue.deleted) == 4
+
+
+def test_result_of_an_unknown_run_is_still_deleted_untouched(env):
+    service = bootstrap(env)
+    before = run_of(env)
+    receipt = env.queue.push(encode(Result("c9999", "R20200101000000", "ping", "ok", {}, finished_at="x")))
+    service.tick()
+    assert receipt in env.queue.deleted and run_of(env) == before
 
 
 # ---- extract commands and batch results ---------------------------------------------------------------------------------------
