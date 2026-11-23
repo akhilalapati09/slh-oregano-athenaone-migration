@@ -303,3 +303,8 @@ def test_predicates():
     assert outstanding([done, mixed]) == 2
     assert planner.BATCH_SIZE == 500 and MAX_IN_FLIGHT == 3 and RESEND_AFTER_S == 3600 and MAX_ATTEMPTS == 3
     assert WINDOW_RETRY_S == 900
+
+
+def test_batch_order_is_public_and_puts_shorter_ids_first():
+    assert sorted(["B10000", "B9999", "B0002"], key=planner.batch_order) == ["B0002", "B9999", "B10000"]
+    assert not hasattr(planner, "_order")

@@ -81,7 +81,7 @@ _PARAMS: dict[str, Callable[[Batch, _Context], dict | None]] = {
 
 # ---- scheduling ---------------------------------------------------------------------------------------------------------------
 
-def _order(batch_id: str) -> tuple[int, str]:
+def batch_order(batch_id: str) -> tuple[int, str]:
     """B0001 < B9999 < B10000 (ids are zero-padded, so shorter means lower)."""
     return len(batch_id), batch_id
 
@@ -138,7 +138,7 @@ def next_commands(run: Run, batches: Sequence[Batch], now: float, new_id: Callab
     batch holding a slot or partly done is never held back. Idempotent for a fixed `now`."""
     if not batches:
         return [], []
-    ordered = sorted(batches, key=lambda b: _order(b.batch_id))
+    ordered = sorted(batches, key=lambda b: batch_order(b.batch_id))
     ctx = _Context(ordered[0].batch_id, pm_ids, manifest_sha256)
     in_flight = sum(1 for b in ordered if _holds_slot(b))
     commands: list[Command] = []
@@ -166,7 +166,7 @@ def all_verified(batches: Iterable[Batch]) -> bool:
 
 def any_failed(batches: Iterable[Batch]) -> list[tuple[str, str]]:
     """(batch_id, step) of every failed step, in batch then step order."""
-    return [(b.batch_id, s) for b in sorted(batches, key=lambda b: _order(b.batch_id)) for s in STEPS
+    return [(b.batch_id, s) for b in sorted(batches, key=lambda b: batch_order(b.batch_id)) for s in STEPS
             if b.steps.get(s) == "failed"]
 
 

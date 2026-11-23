@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from oregon_sync.controller import loads
-from oregon_sync.controller.planner import _order as batch_order  # the planner's order: its reference batch is the lowest
+from oregon_sync.controller.planner import batch_order
 from oregon_sync.controller.box import BoxError, LoadCount
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Run, bump
 
