@@ -273,7 +273,7 @@ def test_load_script_takes_the_lock_then_removes_every_stale_batch_folder():
     the lock proves no other load is running. Run-level _columns.csv files (depth 2, files) are kept."""
     lines = script().splitlines()
     lock = lines.index(f"flock -w {box.LOCK_WAIT_S} 9 || fail BOX_BUSY")
-    stale = lines.index('find "$S" -mindepth 2 -maxdepth 2 -type d -exec rm -rf -- {} +')
+    stale = lines.index('find "$S" -mindepth 2 -maxdepth 2 -type d -exec rm -rf -- {} + || fail STALE_CLEANUP_FAILED')
     assert lines[lock - 1] == 'exec 9> "$S/.load.lock"'
     assert lock < stale < lines.index("trap 'rm -rf -- \"$D\"' EXIT") < lines.index(
         'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"')
@@ -463,6 +463,30 @@ def test_box_program_prepare_refuses_a_batch_it_cannot_load_exactly(tmp_path, ch
     assert not (folder / "manifest.json").exists() and SECRET not in done.stdout
 
 
+def test_box_program_drops_nul_characters_while_rewriting_and_counts_them(tmp_path):
+    """Python 3.10's csv module refuses NUL ('line contains NUL'); the driver filters NULs out before the parser sees
+    them. Asserted on the rewritten bytes, so it does not depend on this interpreter's own NUL tolerance (3.13 here)."""
+    folder = _box_folder(tmp_path)
+    raw = b'EmployerId,Name\n1,"TEST\x00 EMPLOYER, A"\n2,PLAIN\x00\x00\n3,clean\n'
+    (folder / "pm" / "Employer.csv").write_bytes(raw)
+    done = _run_program(script(), folder, "prepare")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "", "")
+    assert (folder / "pm" / "Employer.csv").read_bytes() == b'EmployerId,Name\n1,"TEST EMPLOYER, A"\n2,PLAIN\n3,clean\n'
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    assert (manifest["pm"]["Employer"]["nuls"], manifest["pm"]["Employer"]["records"]) == (3, 3)
+    assert sum(f["nuls"] for files in manifest.values() for f in files.values()) == 3
+    assert _run_program(script(), folder, "load").returncode == 0
+    sql = (folder / "load.sql").read_text(encoding="utf-8")
+    assert sql.index("COMMIT TRANSACTION;") < sql.index("SELECT N'@@NULS=3';") < sql.index("SELECT N'@@DONE';")
+
+
+def test_box_program_maps_a_malformed_csv_file_to_load_file_shape_naming_it(tmp_path):
+    folder = _box_folder(tmp_path)
+    (folder / "pm" / "Employer.csv").write_bytes(b'EmployerId,Name\n1,"bad"quote\n')
+    done = _run_program(script(), folder, "prepare")
+    assert (done.returncode, done.stdout.strip(), done.stderr) == (2, "@@ERROR=LOAD_FILE_SHAPE TABLE=Employer", "")
+
+
 def test_box_program_accepts_an_empty_ehr_prefix_when_none_was_expected(tmp_path):
     folder = _prepared(tmp_path, script(expect_ehr=False), ehr=False)
     assert "ehr." not in (folder / "load.sql").read_text(encoding="utf-8")
@@ -511,7 +535,27 @@ def markers(include_reference=True, **override) -> str:
     tables = [s.table for s in stage_schema.TABLES if include_reference or s.kind != stage_schema.REFERENCE]
     lines = [f"@@TABLE={t} LANDED={override.get(t, (3, 3, 0))[0]} LOADED={override.get(t, (3, 3, 0))[1]} "
              f"NULLED={override.get(t, (3, 3, 0))[2]}" for t in tables]
-    return "\n".join(["", *lines, "@@TABLE=ehr_s01_problems LANDED=2 LOADED=2 NULLED=0", "@@DONE", ""])
+    return "\n".join(["", *lines, "@@TABLE=ehr_s01_problems LANDED=2 LOADED=2 NULLED=0", "@@NULS=0", "@@DONE", ""])
+
+
+def test_parse_nuls_reads_the_dropped_nul_count_and_requires_the_marker():
+    assert box.parse_nuls(markers().replace("@@NULS=0", "@@NULS=7")) == 7
+    assert box.parse_nuls(markers()) == 0
+    with pytest.raises(BoxError, match="LOAD_INCOMPLETE"):
+        box.parse_nuls(markers().replace("@@NULS=0\n", ""))
+
+
+def test_load_batch_without_the_nul_marker_is_incomplete():
+    b, _ = _box(FakeSsm([_status("Success", markers().replace("@@NULS=0\n", ""))]))
+    with pytest.raises(BoxError, match="LOAD_INCOMPLETE"):
+        b.load_batch("acme", "r1", "b0001", [1001], True)
+
+
+def test_load_batch_logs_the_dropped_nul_count(caplog):
+    b, _ = _box(FakeSsm([_status("Success", markers().replace("@@NULS=0", "@@NULS=4"))]))
+    with caplog.at_level("INFO", logger="oregon_sync.controller.box"):
+        b.load_batch("acme", "r1", "b0001", [1001], True)
+    assert "nuls_dropped=4" in caplog.text
 
 
 def test_parse_load_output_returns_counts_per_table():

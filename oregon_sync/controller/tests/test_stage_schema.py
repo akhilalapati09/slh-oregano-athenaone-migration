@@ -663,6 +663,15 @@ def test_reference_tables_only_with_include_reference():
     assert "MedLists" not in sql and "INSERT dbo.[Employer] (" in sql
 
 
+def test_load_sql_reports_the_nul_characters_the_box_dropped_after_commit():
+    pm_files = {**files(pm_headers()), "Employer": ss.CsvFile(("EmployerId", "Name"), 3, 2)}
+    sql = load(pm=pm_files, ehr={"EHR_S05_vitals_B": ss.CsvFile(tuple(EHR_HEADERS["EHR_S05_vitals_B"]), 2, 5)})
+    assert sql.index("COMMIT TRANSACTION;") < sql.index("SELECT N'@@NULS=7';") < sql.index("SELECT N'@@DONE';")
+    assert "SELECT N'@@NULS=0';" in load()
+    with pytest.raises(StageSchemaError):
+        load(pm={**files(pm_headers()), "Employer": ss.CsvFile(("EmployerId", "Name"), 3, -1)})
+
+
 def test_load_sql_is_deterministic_and_carries_no_sqlcmd_variable():
     assert load() == load() and "$(" not in load()
 

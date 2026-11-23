@@ -370,9 +370,11 @@ def parse_schema(lines: Iterable[str]) -> tuple[dict[str, list[Column]], dict[st
 
 @dataclass(frozen=True)
 class CsvFile:
-    """A downloaded file as the box driver rewrote it: its header and its number of data records."""
+    """A downloaded file as the box driver rewrote it: its header, its number of data records, and the NUL characters
+    removed from it (they cannot pass the box's csv parser and carry no meaning downstream)."""
     header: tuple[str, ...]
     records: int
+    nuls: int = 0
 
 
 @dataclass(frozen=True)
@@ -526,7 +528,8 @@ def load_sql(batch: BatchFiles, source: Mapping[str, Sequence[Column]], existing
     patients' rows from the patient-owned PM tables through their ownership paths (children first), then per table fail on
     any value that does not convert (LOAD_CONVERSION), delete the shipped keys and insert the decoded, converted rows
     (shared and reference tables: by key only); EHR tables by PM PatientId (lookup outputs whole); stage.batch_log and
-    stage.patient_batch; COMMIT. Then one '@@TABLE=<name> LANDED=n LOADED=n NULLED=n' line per table and '@@DONE'.
+    stage.patient_batch; COMMIT. Then one '@@TABLE=<name> LANDED=n LOADED=n NULLED=n' line per table, '@@NULS=n' (NUL
+    characters the box removed from the files) and '@@DONE'.
     Re-running the same batch deletes and re-inserts the same rows."""
     run, bid = _literal(batch.run_id), _literal(batch.batch_id)
     _path(batch.folder)
@@ -534,6 +537,7 @@ def load_sql(batch: BatchFiles, source: Mapping[str, Sequence[Column]], existing
         raise StageSchemaError("STAGE_BAD_PATIENT_IDS")
     ids = sorted(set(batch.patient_ids))
     pm_loads, ehr_loads = _plan(batch, source, existing)
+    nuls = sum(_records(f.nuls) for f in [*batch.pm.values(), *batch.ehr.values()])
     by_ehr_patient = any(EHR_PATIENT_COLUMN in [c.name for c in x.cols] for x in ehr_loads)
     out = [f"-- load of run {batch.run_id} batch {batch.batch_id}: {len(ids)} patients, {len(pm_loads)} PM and "
            f"{len(ehr_loads)} EHR files", ":on error exit", "SET NOCOUNT ON;", "SET XACT_ABORT ON;", "BEGIN TRANSACTION;",
@@ -573,5 +577,5 @@ def load_sql(batch: BatchFiles, source: Mapping[str, Sequence[Column]], existing
             "COMMIT TRANSACTION;", "GO",
             "SELECT CONCAT(N'@@TABLE=', table_name, N' LANDED=', landed, N' LOADED=', loaded, N' NULLED=', nulled)\n"
             "  FROM #counts ORDER BY seq;",
-            "SELECT N'@@DONE';", "GO"]
+            f"SELECT N'@@NULS={nuls}';", "SELECT N'@@DONE';", "GO"]
     return "\n".join(out) + "\n"

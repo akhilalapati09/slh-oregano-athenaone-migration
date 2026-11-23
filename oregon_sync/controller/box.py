@@ -51,6 +51,7 @@ PENDING = ("Pending", "InProgress", "Delayed", "Cancelling")
 MARKER = re.compile(r"@@[A-Z_]+(=[A-Za-z0-9_.-]*)?( [A-Z_]+=[A-Za-z0-9_.-]*)*")
 ERROR_MARKER = re.compile(r"@@ERROR=([A-Z0-9_]+)(?: TABLE=([A-Za-z0-9_.-]+))?(?: ((?:MSG|TYPE)=[A-Za-z0-9_]+))?")
 TABLE_MARKER = re.compile(r"@@TABLE=([A-Za-z0-9_]+) LANDED=(\d+) LOADED=(\d+) NULLED=(\d+)")
+NULS_MARKER = re.compile(r"@@NULS=(\d+)")
 COMMENT = re.compile(r"[A-Za-z0-9 ._:=/-]{1,100}")
 INSTANCE = re.compile(r"i-[0-9a-f]{8,17}")
 BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
@@ -59,8 +60,9 @@ MAX_ID_CHARS = 64           # stage.batch_log run_id / batch_id
 
 # Appended to stage_schema.py to make the program run on the box (python3 -I build.py <mode> <params>, in the batch
 # folder). prepare: checks the file set, rewrites every downloaded file in place as LF-terminated, minimally quoted CSV
-# (the runner's EHR files end lines with CRLF; BULK INSERT splits on LF) while counting its data records - streamed, one
-# record at a time - and writes manifest.json (headers and counts), columns.sql and schema.sql. load: manifest.json +
+# (the runner's EHR files end lines with CRLF; BULK INSERT splits on LF) with NUL characters removed, while counting its
+# data records and the NULs dropped - streamed, one line at a time - and writes manifest.json (headers and counts),
+# columns.sql and schema.sql. load: manifest.json +
 # schema.tsv -> load.sql. A failure prints one '@@ERROR=<code> [TABLE=<name>]' line (or the exception class name), never
 # a traceback, and exits 2. Reads only headers and schema text into memory; values only pass through.
 DRIVER = r'''
@@ -85,23 +87,45 @@ def _stems(folder):
     return [n[:-len(".csv")] for n in names]
 
 
+class _NulFilter:
+    # The file's text lines with every NUL character removed, one line at a time; `dropped` counts them. Python 3.10's
+    # csv module refuses NUL ('line contains NUL', lifted only in 3.11), so the parser never sees one on any version.
+    def __init__(self, lines):
+        self._lines, self.dropped = lines, 0
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        line = next(self._lines)
+        if "\x00" in line:
+            self.dropped += line.count("\x00")
+            line = line.replace("\x00", "")
+        return line
+
+
 def _rewrite(folder, stem):
-    # The file again as LF-terminated, minimally quoted CSV, same values; (header, data records).
+    # The file again as LF-terminated, minimally quoted CSV, same values minus NULs; header, data records, NULs dropped.
+    # Malformed CSV (strict parsing) fails as LOAD_FILE_SHAPE naming the file, never as a traceback.
     path = _os.path.join(folder, stem + ".csv")
     with open(path, encoding="utf-8", newline="") as src, open(path + ".tmp", "w", encoding="utf-8", newline="") as dst:
-        rows, out = _csv.reader(src), _csv.writer(dst, lineterminator="\n", quoting=_csv.QUOTE_MINIMAL)
-        header = next(rows, None)
-        if not header:
-            raise StageSchemaError("LOAD_FILE_SHAPE", stem)
-        out.writerow(header)
-        records = 0
-        for row in rows:
-            if len(row) != len(header):
+        text = _NulFilter(iter(src))
+        rows, out = _csv.reader(text, strict=True), _csv.writer(dst, lineterminator="\n", quoting=_csv.QUOTE_MINIMAL)
+        try:
+            header = next(rows, None)
+            if not header:
                 raise StageSchemaError("LOAD_FILE_SHAPE", stem)
-            out.writerow(row)
-            records += 1
+            out.writerow(header)
+            records = 0
+            for row in rows:
+                if len(row) != len(header):
+                    raise StageSchemaError("LOAD_FILE_SHAPE", stem)
+                out.writerow(row)
+                records += 1
+        except _csv.Error:
+            raise StageSchemaError("LOAD_FILE_SHAPE", stem) from None
     _os.replace(path + ".tmp", path)
-    return {"header": header, "records": records}
+    return {"header": header, "records": records, "nuls": text.dropped}
 
 
 def _write(path, text):
@@ -124,7 +148,8 @@ def _prepare(p):
 def _load(p):
     with open("manifest.json", encoding="utf-8") as fh:
         manifest = _json.load(fh)
-    files = {k: {s: CsvFile(tuple(f["header"]), f["records"]) for s, f in v.items()} for k, v in manifest.items()}
+    files = {k: {s: CsvFile(tuple(f["header"]), f["records"], f["nuls"]) for s, f in v.items()}
+             for k, v in manifest.items()}
     with open("schema.tsv", encoding="utf-8") as fh:
         source, existing = parse_schema(fh)
     batch = BatchFiles(p["run_id"], p["batch_id"], tuple(p["patient_ids"]), p["folder"], files["pm"], files["ehr"],
@@ -250,7 +275,8 @@ def load_script(bucket: str, client: str, run_id: str, batch_id: str, patient_pr
         'install -d -m 0750 -o root -g mssql "$S" "$R"',
         'exec 9> "$S/.load.lock"',  # one load at a time, also across a controller restart mid-load
         f"flock -w {LOCK_WAIT_S} 9 || fail BOX_BUSY",
-        'find "$S" -mindepth 2 -maxdepth 2 -type d -exec rm -rf -- {} +',  # every batch folder: PHI of killed loads too
+        # every batch folder: PHI of killed loads too
+        'find "$S" -mindepth 2 -maxdepth 2 -type d -exec rm -rf -- {} + || fail STALE_CLEANUP_FAILED',
         "trap 'rm -rf -- \"$D\"' EXIT",
         'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"',
         f'aws s3 cp --recursive --only-show-errors{exclude} "{prefix}pm/" "$D/pm/" || fail S3_COPY_FAILED',
@@ -271,6 +297,15 @@ def load_script(bucket: str, client: str, run_id: str, batch_id: str, patient_pr
         "unset SQLCMDPASSWORD",
         "grep '^@@' load.out",
     ]) + "\n"
+
+
+def parse_nuls(out: str) -> int:
+    """The '@@NULS=<n>' line of a load: NUL characters the box removed from the batch's files (not an error). Every
+    complete load prints it, so a missing line is LOAD_INCOMPLETE, never silently 0."""
+    found = [int(m[1]) for m in map(NULS_MARKER.fullmatch, (line.strip() for line in out.splitlines())) if m]
+    if len(found) != 1:
+        raise BoxError("LOAD_INCOMPLETE", detail="NULS")
+    return found[0]
 
 
 def parse_load_output(out: str, include_reference: bool) -> dict[str, LoadCount]:
@@ -380,8 +415,7 @@ class Box:
                 raise
             log.warning("stage_load_failed run=%s batch=%s code=%s table=%s", run_id, batch_id, m[1], m[2] or "")
             raise BoxError(m[1], m[2] or "", m[3] or "") from exc
-        counts = parse_load_output(out, include_reference)
-        nulled = {t: c.nulled for t, c in counts.items() if c.nulled}
-        log.info("stage_load run=%s batch=%s tables=%d rows=%d nulled=%s", run_id, batch_id, len(counts),
-                 sum(c.loaded for c in counts.values()), nulled or 0)
+        counts, nuls = parse_load_output(out, include_reference), parse_nuls(out)
+        log.info("stage_load run=%s batch=%s tables=%d rows=%d nuls_dropped=%d", run_id, batch_id, len(counts),
+                 sum(c.loaded for c in counts.values()), nuls)
         return counts
