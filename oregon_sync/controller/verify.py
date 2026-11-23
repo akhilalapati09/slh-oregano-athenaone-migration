@@ -6,6 +6,7 @@ Returns verified | missing | mismatch; any S3 error other than not-found propaga
 from __future__ import annotations
 
 import base64
+import binascii
 from typing import Any
 
 from botocore.exceptions import ClientError
@@ -16,11 +17,15 @@ _NOT_FOUND = frozenset({"404", "NoSuchKey", "NotFound"})
 
 
 def _server_sha256(head: dict[str, Any]) -> str | None:
-    """Hex of S3's own full-object SHA-256, or None when it has none (a multipart upload's checksum is composite: "<b64>-<n>")."""
+    """Hex of S3's own full-object SHA-256, or None when it has no usable one (a multipart upload's checksum is composite:
+    "<b64>-<n>"; a malformed value is treated the same, so it can never raise and be retried forever)."""
     checksum = head.get("ChecksumSHA256")
     if not checksum or "-" in checksum or head.get("ChecksumType") == "COMPOSITE":
         return None
-    return base64.b64decode(checksum).hex()
+    try:
+        return base64.b64decode(checksum, validate=True).hex()
+    except binascii.Error:
+        return None
 
 
 def verify_artifact(s3: Any, bucket: str, a: Artifact) -> str:
@@ -36,4 +41,4 @@ def verify_artifact(s3: Any, bucket: str, a: Artifact) -> str:
     if head.get("ContentLength") != a.size:
         return "mismatch"
     sha = _server_sha256(head) or head.get("Metadata", {}).get("sha256")
-    return "verified" if sha == a.sha256 else "mismatch"
+    return "verified" if sha is not None and sha.lower() == a.sha256.lower() else "mismatch"

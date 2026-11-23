@@ -5,7 +5,8 @@
 Only a result for a step that is currently sent, matched by command id, changes anything; everything else (bootstrap
 commands, stale ids, duplicate or late deliveries, kind "unknown") is ignored, so re-delivered results are harmless.
 A step becomes verified only when every artifact verifies; a retryable failure returns it to planned WITHOUT its command
-id (the agent would replay the same bad result for the old id); OUTSIDE_WINDOW also gives the attempt back."""
+id (the agent would replay the same bad result for the old id); OUTSIDE_WINDOW also gives the attempt back.
+An ok/partial extract_pm or extract_ehr result with no artifacts is a retryable failure (they always write files)."""
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
@@ -14,7 +15,7 @@ from datetime import UTC, datetime
 
 from oregon_sync.common.protocol import Artifact, Result
 from oregon_sync.controller.items import Batch, Run, bump
-from oregon_sync.controller.planner import KIND
+from oregon_sync.controller.planner import KIND, RESEND_AFTER_S
 
 PERMANENT_CODES = frozenset({"BAD_PARAMS", "MANIFEST_CHANGED"})  # retrying the same request cannot succeed
 WINDOW_CODE = "OUTSIDE_WINDOW"
@@ -65,6 +66,6 @@ def apply_result(run: Run, batches: Sequence[Batch], result: Result,
         previous = sent_at.pop(step)
         if result.status == "failed" and result.error_code == WINDOW_CODE:
             attempts[step] = max(0, attempts.get(step, 0) - 1)
-            finished = _epoch(result.finished_at)
-            sent_at[step] = previous if finished is None else finished
+            finished = _epoch(result.finished_at)  # agent clock: clamped so skew can neither skip nor stretch the back-off
+            sent_at[step] = previous if finished is None else min(max(finished, previous), previous + RESEND_AFTER_S)
     return run, [bump(replace(batch, steps=steps, attempts=attempts, command_ids=command_ids, sent_at=sent_at))]

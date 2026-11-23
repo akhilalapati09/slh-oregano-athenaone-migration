@@ -8,13 +8,21 @@ from itertools import count
 import pytest
 
 from oregon_sync.agent.handlers import MAX_BATCH_IDS
-from oregon_sync.common.protocol import PROTOCOL_VERSION, decode_command, encode
+from oregon_sync.common.protocol import PROTOCOL_VERSION, Result, decode_command, encode
 from oregon_sync.controller import planner
 from oregon_sync.controller.items import Batch, Run, batch_to_item, item_to_batch, validate_batch
 from oregon_sync.controller.planner import (
-    MAX_ATTEMPTS, MAX_IN_FLIGHT, RESEND_AFTER_S, WINDOW_RETRY_S, all_verified, any_failed, next_commands, outstanding,
+    MAX_ATTEMPTS,
+    MAX_IN_FLIGHT,
+    RESEND_AFTER_S,
+    WINDOW_RETRY_S,
+    all_verified,
+    any_failed,
+    next_commands,
+    outstanding,
     plan_batches,
 )
+from oregon_sync.controller.results import apply_result
 
 NOW = 1_800_000_000.0
 RUN = Run("r1", "migration", "extracting", None, "2026-11-23T00:00:00Z", 1)
@@ -119,7 +127,7 @@ def test_next_commands_caps_in_flight_and_resends_same_id():
     resent, changed2 = next_commands(RUN, list(state.values()), later, ids_from("x"), pm_map(range(1, 11)))
     assert {(c.params["batch_id"], c.kind): c.command_id for c in resent} == first  # same ids, no new batch started
     for new in changed2:
-        assert new.attempts == {"pm": 2, "ehr": 2} and new.sent_at == {"pm": later, "ehr": later}
+        assert new.attempts == {"pm": 1, "ehr": 1} and new.sent_at == {"pm": later, "ehr": later}  # same id: free
         assert_writable(new, state[new.batch_id])
 
 
@@ -140,14 +148,37 @@ def test_partially_done_batch_is_not_capped():
 
 
 def test_step_failed_after_max_attempts():
-    stale = batch(steps={"pm": "sent", "ehr": "verified"}, attempts={"pm": MAX_ATTEMPTS, "ehr": 1},
-                  command_ids={"pm": "c1", "ehr": "c2"}, sent_at={"pm": NOW - RESEND_AFTER_S - 1, "ehr": NOW}, version=4)
-    commands, (new,) = next_commands(RUN, [stale], NOW, ids_from(), pm_map([1, 2]))
+    """Every new-id send counts; after MAX_ATTEMPTS failed results the next send fails the step instead."""
+    state = batch(steps={"pm": "planned", "ehr": "verified"}, attempts={"pm": 0, "ehr": 1}, version=4)
+    new_id, now, sent_ids = ids_from(), NOW, []
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        (command,), (state,) = next_commands(RUN, [state], now, new_id, pm_map([1, 2]))
+        sent_ids.append(command.command_id)
+        assert state.attempts["pm"] == attempt
+        failed = Result(command.command_id, "r1", "extract_pm", "failed", {}, error_code="QUERY_FAILED", finished_at="")
+        _, (state,) = apply_result(RUN, [state], failed, lambda _a: "verified")
+        now += 1
+    assert len(set(sent_ids)) == MAX_ATTEMPTS
+    before = state
+    commands, (new,) = next_commands(RUN, [state], now, new_id, pm_map([1, 2]))
     assert commands == []
     assert new.steps == {"pm": "failed", "ehr": "verified"} and new.attempts["pm"] == MAX_ATTEMPTS
-    assert_writable(new, stale)
+    assert_writable(new, before)
     assert any_failed([new]) == [("B0001", "pm")]
-    assert next_commands(RUN, [new], NOW + 10 * RESEND_AFTER_S, ids_from(), pm_map([1, 2])) == ([], [])
+    assert next_commands(RUN, [new], now + 10 * RESEND_AFTER_S, ids_from(), pm_map([1, 2])) == ([], [])
+
+
+def test_timed_out_step_is_resent_with_same_id_forever_without_burning_attempts():
+    state = batch(steps={"pm": "sent", "ehr": "verified"}, attempts={"pm": MAX_ATTEMPTS, "ehr": 1},
+                  command_ids={"pm": "c1", "ehr": "c2"}, sent_at={"pm": NOW, "ehr": NOW}, version=4)
+    now = NOW
+    for _ in range(10):
+        now += RESEND_AFTER_S + 1
+        before = state
+        (command,), (state,) = next_commands(RUN, [state], now, ids_from("x"), pm_map([1, 2]))
+        assert command.command_id == "c1" and command.kind == "extract_pm"
+        assert state.steps["pm"] == "sent" and state.attempts["pm"] == MAX_ATTEMPTS and state.sent_at["pm"] == now
+        assert_writable(state, before)
 
 
 def test_planned_step_with_exhausted_attempts_fails_without_command():
@@ -249,11 +280,16 @@ def test_window_back_off_waits_then_sends_once():
     assert_writable(new, waiting)
 
 
-def test_fully_reverted_batch_still_respects_cap():
+def test_batch_in_window_back_off_holds_its_slot():
     in_flight = [batch(f"B000{i}", steps={"pm": "sent", "ehr": "sent"}, attempts={"pm": 1, "ehr": 1},
-                       command_ids={"pm": f"p{i}", "ehr": f"e{i}"}, sent_at={"pm": NOW, "ehr": NOW}) for i in (2, 3, 4)]
-    reverted = batch("B0001", sent_at={"pm": NOW - WINDOW_RETRY_S, "ehr": NOW - WINDOW_RETRY_S})
-    assert next_commands(RUN, [reverted] + in_flight, NOW, ids_from(), pm_map([1, 2])) == ([], [])
+                       command_ids={"pm": f"p{i}", "ehr": f"e{i}"}, sent_at={"pm": NOW, "ehr": NOW}) for i in (2, 3)]
+    backing_off = batch("B0001", sent_at={"pm": NOW - 10, "ehr": NOW - 10})
+    fresh = batch("B0004")
+    assert next_commands(RUN, [backing_off, *in_flight, fresh], NOW, ids_from(), pm_map([1, 2])) == ([], [])
+    # back-off over: the batch re-uses its own slot (no deadlock), the fresh batch still waits
+    commands, changed = next_commands(RUN, [backing_off, *in_flight, fresh], NOW - 10 + WINDOW_RETRY_S, ids_from(),
+                                      pm_map([1, 2]))
+    assert {c.params["batch_id"] for c in commands} == {"B0001"} and [b.batch_id for b in changed] == ["B0001"]
 
 
 # ---- predicates ---------------------------------------------------------------------------------------------------------------

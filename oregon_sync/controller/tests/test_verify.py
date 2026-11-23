@@ -80,3 +80,19 @@ def test_other_error_propagates(s3, stub):
     stub.add_client_error("head_object", "403", http_status_code=403, expected_params=EXPECTED)
     with pytest.raises(ClientError):
         verify_artifact(s3, BUCKET, ART)
+
+
+def test_malformed_server_checksum_falls_back_to_metadata(s3, stub):
+    stub.add_response("head_object", {"ContentLength": 120, "ChecksumSHA256": "not*base64", "Metadata": {"sha256": SHA}},
+                      EXPECTED)
+    assert verify_artifact(s3, BUCKET, ART) == "verified"
+
+
+def test_malformed_server_checksum_without_metadata_is_mismatch(s3, stub):
+    stub.add_response("head_object", {"ContentLength": 120, "ChecksumSHA256": "abc"}, EXPECTED)
+    assert verify_artifact(s3, BUCKET, ART) == "mismatch"
+
+
+def test_sha256_hex_compared_case_insensitively(s3, stub):
+    stub.add_response("head_object", {"ContentLength": 120, "Metadata": {"sha256": SHA.upper()}}, EXPECTED)
+    assert verify_artifact(s3, BUCKET, ART) == "verified"

@@ -5,8 +5,9 @@ returns the updated batches to persist (each bumped once), so a restart from the
     batches = plan_batches("r1", patient_ids, with_attachments=True)                       # B0001, B0002, ... all planned
     commands, changed = next_commands(run, batches, time.time(), new_id, pm_ids, manifest_sha)
     # persist `changed` (store.put_batch(b, b.version - 1)) BEFORE sending `commands`
-Step life cycle here: planned -> sent (new command id); sent past RESEND_AFTER_S -> re-sent with the SAME id (the agent's
-journal replays a finished command); a step reaching MAX_ATTEMPTS -> failed. results.apply_result owns the other moves."""
+Step life cycle here: planned -> sent (new command id, one attempt); sent past RESEND_AFTER_S -> re-sent with the SAME id,
+indefinitely and free of attempts (the agent's journal replays a finished command; agent liveness is not judged here); a
+planned step that already used MAX_ATTEMPTS new-id sends -> failed. results.apply_result owns the other moves."""
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -17,9 +18,9 @@ from oregon_sync.common.protocol import PROTOCOL_VERSION, Command
 from oregon_sync.controller.items import STEPS, Batch, Run, bump
 
 BATCH_SIZE = 500          # the agent's MAX_BATCH_IDS
-MAX_IN_FLIGHT = 3         # batches with any step sent
-RESEND_AFTER_S = 3600     # a sent step older than this is re-sent with the same command id
-MAX_ATTEMPTS = 3          # sends per step (re-sends included; an OUTSIDE_WINDOW answer gives its attempt back)
+MAX_IN_FLIGHT = 3         # batches holding a slot: any step sent or in OUTSIDE_WINDOW back-off
+RESEND_AFTER_S = 3600     # a sent step older than this is re-sent with the same command id (no attempt counted)
+MAX_ATTEMPTS = 3          # new-command-id sends per step (an OUTSIDE_WINDOW answer gives its attempt back)
 WINDOW_RETRY_S = 900      # back-off of a step the agent refused with OUTSIDE_WINDOW
 
 KIND = {"pm": "extract_pm", "ehr": "extract_ehr", "attachments": "extract_attachments"}
@@ -85,8 +86,9 @@ def _order(batch_id: str) -> tuple[int, str]:
     return len(batch_id), batch_id
 
 
-def _in_flight(batch: Batch) -> bool:
-    return "sent" in batch.steps.values()
+def _holds_slot(batch: Batch) -> bool:
+    """In flight: a step is sent, or planned with a sent_at (refused OUTSIDE_WINDOW, waiting out its back-off)."""
+    return any(status == "sent" or (status == "planned" and step in batch.sent_at) for step, status in batch.steps.items())
 
 
 def _iso(now: float) -> str:
@@ -109,14 +111,16 @@ def _schedule(run: Run, batch: Batch, now: float, new_id: Callable[[], str], ctx
         if params is None:
             steps[step] = "verified"  # nothing to extract
             continue
-        if attempts.get(step, 0) >= MAX_ATTEMPTS:
-            steps[step] = "failed"
-            continue
         if status == "planned":
-            command_ids[step] = new_id()  # a timed-out sent step keeps its id: the agent journal replays a finished one
+            if attempts.get(step, 0) >= MAX_ATTEMPTS:
+                steps[step] = "failed"
+                continue
+            command_ids[step] = new_id()
+            attempts[step] = attempts.get(step, 0) + 1
+        # a timed-out sent step keeps its id and its attempt count: the agent journal replays a finished command for free
         if run.phase == "delta":
             params["phase"] = "delta"
-        steps[step], sent_at[step], attempts[step] = "sent", now, attempts.get(step, 0) + 1
+        steps[step], sent_at[step] = "sent", now
         commands.append(Command(command_ids[step], run.run_id, KIND[step], params, _iso(now), PROTOCOL_VERSION))
     changed = (steps, attempts, command_ids, sent_at) != (batch.steps, batch.attempts, batch.command_ids, batch.sent_at)
     if not changed:
@@ -129,17 +133,18 @@ def next_commands(run: Run, batches: Sequence[Batch], now: float, new_id: Callab
     """Commands to send now and the changed batches to persist first (each version bumped once). `batches` must be ALL of the
     run's batches: the in-flight count and the reference-table batch (the lowest batch id) are taken from them.
 
-    A batch whose steps are all planned starts (in batch-id order) only while fewer than MAX_IN_FLIGHT batches have a sent
-    step; a batch already in flight or partly done is never held back. Idempotent for a fixed `now`."""
+    A batch holds an in-flight slot while any step is sent or waiting out an OUTSIDE_WINDOW back-off. A batch whose steps are
+    all planned and that holds no slot starts (in batch-id order) only while fewer than MAX_IN_FLIGHT batches hold one; a
+    batch holding a slot or partly done is never held back. Idempotent for a fixed `now`."""
     if not batches:
         return [], []
     ordered = sorted(batches, key=lambda b: _order(b.batch_id))
     ctx = _Context(ordered[0].batch_id, pm_ids, manifest_sha256)
-    in_flight = sum(1 for b in ordered if _in_flight(b))
+    in_flight = sum(1 for b in ordered if _holds_slot(b))
     commands: list[Command] = []
     changed: list[Batch] = []
     for batch in ordered:
-        fresh = all(status == "planned" for status in batch.steps.values())
+        fresh = all(status == "planned" for status in batch.steps.values()) and not _holds_slot(batch)
         if fresh and in_flight >= MAX_IN_FLIGHT:
             continue
         sent, updated = _schedule(run, batch, now, new_id, ctx)
@@ -147,7 +152,7 @@ def next_commands(run: Run, batches: Sequence[Batch], now: float, new_id: Callab
             continue
         commands += sent
         changed.append(updated)
-        if fresh and _in_flight(updated):
+        if fresh and _holds_slot(updated):
             in_flight += 1
     return commands, changed
 

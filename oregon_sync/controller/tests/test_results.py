@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 from collections import Counter
+from datetime import UTC, datetime
 from itertools import count
 
 import pytest
 
 from oregon_sync.common.protocol import Artifact, Item, Result
 from oregon_sync.controller.items import Batch, Run, batch_to_item, item_to_batch, validate_batch
-from oregon_sync.controller.planner import MAX_ATTEMPTS, WINDOW_RETRY_S, all_verified, next_commands, plan_batches
+from oregon_sync.controller.planner import (
+    MAX_ATTEMPTS,
+    MAX_IN_FLIGHT,
+    RESEND_AFTER_S,
+    WINDOW_RETRY_S,
+    all_verified,
+    any_failed,
+    next_commands,
+    plan_batches,
+)
 from oregon_sync.controller.results import apply_result
 
 NOW = 1_800_000_000.0
@@ -125,6 +135,16 @@ def test_outside_window_with_unparsable_finished_at_keeps_previous_sent_at():
     assert new.sent_at["pm"] == NOW and new.attempts["pm"] == 0
 
 
+@pytest.mark.parametrize("finished_at,expected", [
+    ("2027-01-15T13:00:00Z", NOW + RESEND_AFTER_S),  # agent clock 5 h fast: back-off capped
+    ("2027-01-15T07:00:00Z", NOW),                   # agent clock 1 h slow: never before the send
+])
+def test_outside_window_clamps_agent_clock_skew(finished_at, expected):
+    res = result(status="failed", artifacts=(), error_code="OUTSIDE_WINDOW", finished_at=finished_at)
+    _, (new,) = apply_result(RUN, [sent_batch()], res, verify_ok)
+    assert new.sent_at["pm"] == expected
+
+
 def test_outside_window_never_repeats_forever_at_max_attempts():
     old = sent_batch(attempts=MAX_ATTEMPTS)
     _, (new,) = apply_result(RUN, [old], result(status="failed", artifacts=(), error_code="OUTSIDE_WINDOW"), verify_ok)
@@ -178,3 +198,103 @@ def test_end_to_end_each_step_sent_exactly_once():
     assert all_verified(list(state.values()))
     assert len(sends) == 6 and set(sends.values()) == {1}
     assert all(b.attempts == {"pm": 1, "ehr": 1} for b in state.values())
+
+
+# ---- serial-agent timelines (the agent processes one command at a time, FIFO, and replays journaled command ids) -------------
+
+SHA = "ab" * 32
+HOUR = 3600.0
+
+
+def _iso(at):
+    return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class SerialAgent:
+    """Model of oregon_sync/agent/loop.py: FIFO queue, one command at a time taking `extract_s`, a journal answering a
+    duplicate command id instantly with the stored result, nothing processed before `online_at`, and every extract refused
+    with OUTSIDE_WINDOW (journaled too) while it starts before `window_opens_at`."""
+
+    def __init__(self, extract_s, online_at=0.0, window_opens_at=0.0):
+        self.extract_s, self.online_at, self.window_opens_at = extract_s, online_at, window_opens_at
+        self.queue, self.journal, self.running, self.free_at = [], {}, None, online_at
+
+    def send(self, commands, at):
+        self.queue += [(c, at) for c in commands]
+
+    def _finish(self, command, at, out):
+        res = (result(command.command_id, command.kind, artifacts=(GOOD,), finished_at=_iso(at)) if at >= self.window_opens_at
+               else result(command.command_id, command.kind, "failed", (), "OUTSIDE_WINDOW", _iso(at)))
+        self.journal[command.command_id] = res
+        out.append(res)
+        self.free_at = at
+
+    def advance(self, now):
+        out = []
+        while now >= self.online_at:
+            if self.running:
+                command, finish = self.running
+                if finish > now:
+                    break
+                self.running = None
+                self._finish(command, finish, out)
+            if not self.queue:
+                break
+            command, queued_at = self.queue.pop(0)
+            start = max(self.free_at, queued_at)
+            if command.command_id in self.journal:
+                out.append(self.journal[command.command_id])
+                self.free_at = start
+            elif start < self.window_opens_at:
+                self._finish(command, start, out)
+            else:
+                self.running = (command, start + self.extract_s)
+        return out
+
+
+def simulate(agent, n_batches, tick_s, horizon_s, start=NOW):
+    """Controller ticks: apply the agent's results, then plan and send. Returns the final state and what was observed."""
+    patient_ids = list(range(1, n_batches + 1))
+    pm_ids = {p: f"{p:06d}" for p in patient_ids}
+    state = {b.batch_id: b for b in plan_batches("r1", patient_ids, size=1, with_attachments=True)}
+    counter = count(1)
+    seen = {"max_attempts": 0, "ignored_healthy": 0, "batches_sent": []}
+    now = start
+    while now <= start + horizon_s and not all_verified(state.values()):
+        for res in agent.advance(now):
+            _, changed = apply_result(RUN, list(state.values()), res, verify_ok)
+            if res.status == "ok" and not changed:  # only a replay for an already verified step may be ignored
+                owner = [b for b in state.values() for s, c in b.command_ids.items()
+                         if c == res.command_id and b.steps[s] == "verified"]
+                seen["ignored_healthy"] += not owner
+            state |= {b.batch_id: b for b in changed}
+        commands, changed = next_commands(RUN, list(state.values()), now, lambda: f"c{next(counter)}", pm_ids, SHA)
+        state |= {b.batch_id: b for b in changed}
+        agent.send(commands, now)
+        seen["batches_sent"] += [(now, c.params["batch_id"]) for c in commands]
+        seen["max_attempts"] = max([seen["max_attempts"], *(n for b in state.values() for n in b.attempts.values())])
+        now += tick_s
+    return list(state.values()), seen
+
+
+@pytest.mark.parametrize("n_batches", [3, 6])
+def test_serial_agent_slow_extracts_all_verified(n_batches):
+    batches, seen = simulate(SerialAgent(extract_s=0.5 * HOUR), n_batches, tick_s=300, horizon_s=24 * HOUR)
+    assert all_verified(batches) and any_failed(batches) == []
+    assert seen["ignored_healthy"] == 0 and seen["max_attempts"] == 1
+
+
+def test_agent_offline_four_hours_then_back_all_verified():
+    batches, seen = simulate(SerialAgent(extract_s=0.5 * HOUR, online_at=NOW + 4 * HOUR), 3, tick_s=300,
+                             horizon_s=24 * HOUR)
+    assert all_verified(batches) and any_failed(batches) == []
+    assert seen["ignored_healthy"] == 0 and seen["max_attempts"] <= 1
+
+
+def test_closed_window_never_exceeds_cap_or_burns_attempts_then_run_completes():
+    opens = NOW + 6 * HOUR
+    batches, seen = simulate(SerialAgent(extract_s=0, window_opens_at=opens), 10, tick_s=60, horizon_s=12 * HOUR)
+    sent_while_closed = {b for at, b in seen["batches_sent"] if at < opens}
+    assert len(sent_while_closed) == MAX_IN_FLIGHT
+    assert seen["max_attempts"] == 1
+    assert all_verified(batches) and any_failed(batches) == []
