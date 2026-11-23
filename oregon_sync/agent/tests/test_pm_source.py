@@ -213,7 +213,8 @@ def test_list_patients_returns_every_patient_with_inclusion_flag():
 def test_snapshot_writes_pk_owner_and_hash_of_table_columns_only(tmp_path):
     def respond(sql, params):
         table = _table(sql)
-        return ("OwnerPatientProfileId", pm.PRIMARY_KEY[table], "Note"), [(5, 1, "x"), (6, 1, "x"), (5, 2, None)]
+        return (("OwnedRowId", "OwnerPatientProfileId", pm.PRIMARY_KEY[table], "Note"),
+                [(1, 5, 1, "x"), (1, 6, 1, "x"), (2, 5, 2, None)])
 
     src, conn = _source(respond)
     counts = src.snapshot(tmp_path)
@@ -226,8 +227,40 @@ def test_snapshot_writes_pk_owner_and_hash_of_table_columns_only(tmp_path):
         assert "HASHBYTES" not in sql and "CONCAT_WS" not in sql
 
 
+def test_snapshot_selects_key_and_owner_explicitly_first():
+    for table in pm.PM_TABLES:
+        assert pm.snapshot_sql(table).startswith("SELECT o.[OwnedRowId], o.[OwnerPatientProfileId], t.*\n"), table
+
+
+def test_snapshot_and_extract_do_not_depend_on_reported_pk_casing(tmp_path, monkeypatch):
+    """Case-insensitive PM collation: [PatientVisitProcsId] in SQL matches a column the server reports as ...ID."""
+    def snap(sql, params):
+        return ("OwnedRowId", "OwnerPatientProfileId", pm.PRIMARY_KEY[_table(sql)].upper(), "Note"), [(1, 5, 1, "x")]
+
+    src, _ = _source(snap)
+    assert src.snapshot(tmp_path / "s") == {t: 1 for t in pm.PM_TABLES}
+    assert _read_gz(tmp_path / "s" / "PatientVisitProcs.snapshot.csv.gz")[1] == ["1", "5", row_fingerprint((1, "x"))]
+
+    monkeypatch.setattr(pm, "IDS_PER_STATEMENT", 1)
+
+    def ext(sql, params):
+        return (pm.PRIMARY_KEY[_table(sql)].lower(), "Note"), [(7, "shared")]
+
+    src, _ = _source(ext)
+    counts = src.extract([1, 2], tmp_path / "e")
+    assert all(counts[t] == 1 for t in pm.SHARED_TABLES)
+    assert _read_gz(tmp_path / "e" / "Guarantor.csv.gz") == [["guarantorid", "Note"], ["7", "shared"]]
+
+
+def test_extract_and_reference_statements_order_by_primary_key():
+    for table in pm.PM_TABLES:
+        assert pm.extract_template(table).endswith(f"\n ORDER BY t.[{pm.PRIMARY_KEY[table]}]"), table
+    for table in pm.PM_REFERENCE:
+        assert pm.reference_sql(table) == f"SELECT t.* FROM [dbo].[{table}] t ORDER BY t.[{pm.REFERENCE_KEY[table]}]"
+
+
 def test_snapshot_refuses_rows_out_of_pk_order(tmp_path):
-    src, _ = _source(lambda sql, params: (("OwnerPatientProfileId", pm.PRIMARY_KEY[_table(sql)]), [(1, 2), (1, 1)]))
+    src, _ = _source(lambda sql, params: (("OwnedRowId", "OwnerPatientProfileId"), [(2, 1), (1, 1)]))
     with pytest.raises(PmSourceError, match="PM_SNAPSHOT_UNSORTED"):
         src.snapshot(tmp_path)
     assert not list(tmp_path.iterdir())
@@ -342,7 +375,7 @@ def test_generated_statements_are_plain_selects_with_bracketed_identifiers():
             assert f"FROM [dbo].[{table}] t" in sql
         assert pm.extract_template(table).count("{ids}") == 1
     for table in pm.PM_REFERENCE:
-        assert pm.reference_sql(table) == f"SELECT t.* FROM [dbo].[{table}] t"
+        assert pm.reference_sql(table).startswith(f"SELECT t.* FROM [dbo].[{table}] t ORDER BY ")
 
 
 def test_identifiers_must_be_plain():

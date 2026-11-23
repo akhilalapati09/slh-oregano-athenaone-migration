@@ -25,7 +25,7 @@ def render(table: str) -> str:
     banner = BANNER.format(table=table, pk=pm.PRIMARY_KEY[table], session="; ".join(pm.SESSION_SQL),
                            per=f"{pm.IDS_PER_STATEMENT:,}")
     return (f"{banner}\n-- extract: all columns of the rows owned by the given patients\n{pm.extract_template(table)};\n\n"
-            f"-- snapshot: owning patient + all columns of every patient-owned row, ordered by primary key\n"
+            f"-- snapshot: row key + owning patient + all columns of every patient-owned row, ordered by primary key\n"
             f"{pm.snapshot_sql(table)};\n")
 
 

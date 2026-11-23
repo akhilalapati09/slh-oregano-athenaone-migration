@@ -13,10 +13,11 @@ SELECT t.*
        SELECT o.[OwnedRowId]
          FROM (SELECT [GuarantorId], [PatientProfileId] FROM [dbo].[PatientProfile] WHERE [GuarantorId] IS NOT NULL
               ) AS o ([OwnedRowId], [OwnerPatientProfileId])
-        WHERE o.[OwnerPatientProfileId] IN ({ids}));
+        WHERE o.[OwnerPatientProfileId] IN ({ids}))
+ ORDER BY t.[GuarantorId];
 
--- snapshot: owning patient + all columns of every patient-owned row, ordered by primary key
-SELECT o.[OwnerPatientProfileId], t.*
+-- snapshot: row key + owning patient + all columns of every patient-owned row, ordered by primary key
+SELECT o.[OwnedRowId], o.[OwnerPatientProfileId], t.*
   FROM [dbo].[Guarantor] t
   JOIN (SELECT [GuarantorId], [PatientProfileId] FROM [dbo].[PatientProfile] WHERE [GuarantorId] IS NOT NULL
        ) AS o ([OwnedRowId], [OwnerPatientProfileId])

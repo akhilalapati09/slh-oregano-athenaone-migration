@@ -17,7 +17,8 @@ One connection per public call, closed when the call returns. The generated stat
 oregon_sync/agent/sql/pm/<Table>.sql by oregon_sync/agent/sql/build_pm_sql.py (a test keeps them in sync).
 Errors carry a code, the table and the exception class name only (PmSourceError, original chained): never row values or a
 driver message, which can quote data. Files are written to <name>.part and renamed when complete, so a failed call leaves
-no partial file and a re-run simply overwrites."""
+no partial file and a re-run simply overwrites. Every statement has an ORDER BY on the primary key (extract chunks follow
+the sorted ids), so unchanged data gives byte-identical files."""
 from __future__ import annotations
 
 import csv
@@ -44,6 +45,10 @@ PRIMARY_KEY = {
     "Employer": "EmployerId", "PatientContacts": "PatientContactsId", "PatientRelationship": "PatientRelationshipId",
     "PatientInsurance": "PatientInsuranceId", "Appointments": "AppointmentsId", "PatientVisit": "PatientVisitId",
     "PatientVisitDiags": "PatientVisitDiagsId", "PatientVisitProcs": "PatientVisitProcsId",
+}
+REFERENCE_KEY = {  # athenaPractice 25.0 data dictionary; used only to give reference files a stable row order
+    "DoctorFacility": "DoctorFacilityId", "MedLists": "MedListsId", "InsuranceCarriers": "InsuranceCarriersId",
+    "ApptType": "ApptTypeId", "Language": "LanguageId",
 }
 # How each table reaches PatientProfileId: a SELECT of (primary key of the table's row, owning PatientProfileId) pairs,
 # unique per pair. Guarantor, Employer and PatientContacts rows can belong to several patients (SHARED_TABLES).
@@ -126,7 +131,8 @@ def extract_template(table: str) -> str:
     return (f"SELECT t.*\n  FROM [dbo].{quote(table)} t\n WHERE t.{pk} IN (\n"
             f"       SELECT o.[OwnedRowId]\n         FROM ({_indent(PATIENT_KEY[table], ' ' * 15)}\n"
             f"              ) AS {OWNER_COLUMNS}\n"
-            "        WHERE o.[OwnerPatientProfileId] IN ({ids}))")
+            "        WHERE o.[OwnerPatientProfileId] IN ({ids}))\n"
+            f" ORDER BY t.{pk}")
 
 
 def extract_sql(table: str, n_ids: int) -> str:
@@ -134,15 +140,16 @@ def extract_sql(table: str, n_ids: int) -> str:
 
 
 def snapshot_sql(table: str) -> str:
-    """Owning patient first, then every column of the table, one row per (row, owner), ordered by (pk, owner)."""
+    """Row key and owning patient first (by position, so the server's reported column casing never matters), then every
+    column of the table; one row per (row, owner), ordered by (pk, owner)."""
     pk = quote(PRIMARY_KEY[table])
-    return (f"SELECT o.[OwnerPatientProfileId], t.*\n  FROM [dbo].{quote(table)} t\n"
+    return (f"SELECT o.[OwnedRowId], o.[OwnerPatientProfileId], t.*\n  FROM [dbo].{quote(table)} t\n"
             f"  JOIN ({_indent(PATIENT_KEY[table], ' ' * 8)}\n       ) AS {OWNER_COLUMNS}\n    ON o.[OwnedRowId] = t.{pk}\n"
             f" WHERE o.[OwnerPatientProfileId] IS NOT NULL\n ORDER BY t.{pk}, o.[OwnerPatientProfileId]")
 
 
 def reference_sql(table: str) -> str:
-    return f"SELECT t.* FROM [dbo].{quote(table)} t"
+    return f"SELECT t.* FROM [dbo].{quote(table)} t ORDER BY t.{quote(REFERENCE_KEY[table])}"
 
 
 # Ordered: bool before int and datetime before date (subclasses). The tag keeps 1, '1', True, 1.0 and Decimal 1 apart.
@@ -229,6 +236,11 @@ def _names(cur: Any) -> list[str]:
     return [d[0] for d in cur.description]
 
 
+def _position(names: list[str], column: str) -> int:
+    """Index of a column ignoring case: PM collations are case-insensitive, so the reported casing may differ."""
+    return [n.casefold() for n in names].index(column.casefold())
+
+
 def _first_per_key(rows: Iterable[Sequence[Any]], key: int, seen: set[Any]) -> Iterator[Sequence[Any]]:
     for row in rows:
         if row[key] not in seen:
@@ -313,22 +325,21 @@ class PmSource:
                     out.writerow(names)
                 rows = _rows(cur)
                 if table in SHARED_TABLES:
-                    rows = _first_per_key(rows, names.index(PRIMARY_KEY[table]), seen)
+                    rows = _first_per_key(rows, _position(names, PRIMARY_KEY[table]), seen)
                 written += _write_rows(out, rows)
         return written
 
     @staticmethod
     def _snapshot_table(cur: Any, table: str, path: Path) -> int:
-        cur.execute(snapshot_sql(table))
-        key = _names(cur).index(PRIMARY_KEY[table], 1)
+        cur.execute(snapshot_sql(table))  # columns: row key, owner, then the table's columns
         written, last = 0, None
         with _csv_out(path) as out:
             out.writerow(SNAPSHOT_HEADER)
             for row in _rows(cur):
-                order = (row[key], row[0])
+                order = (row[0], row[1])
                 if last is not None and order <= last:  # a later step merge-joins snapshots on this order
                     raise PmSourceError("PM_SNAPSHOT_UNSORTED", table)
                 last = order
-                out.writerow((csv_value(row[key]), csv_value(row[0]), row_fingerprint(row[1:])))
+                out.writerow((csv_value(row[0]), csv_value(row[1]), row_fingerprint(row[2:])))
                 written += 1
         return written
