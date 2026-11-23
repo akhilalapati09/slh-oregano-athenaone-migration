@@ -302,16 +302,18 @@ def test_marks_are_not_committed_while_the_load_is_not_built(env):
     ctl = bootstrap(env)
     env.agent.answer()
     ctl.tick()
-    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="building")
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="building", etl_run=7, load_id="L001")
+    put_export(env, pids=["PMX900001", "PMX900002"])
 
-    def failing_build(run: Run) -> Run:
+    def network_down(key, path):
         raise ConnectionError("s3 down")
 
-    with pytest.raises(ConnectionError):
-        env.controller({"building": failing_build}).tick()
-    waiting = env.controller({"building": lambda run: run})   # waits for etl-done
-    waiting.tick()
-    assert env.state.marks == {} and run_of(env).status == "building"
+    env.objects.download = network_down
+    box = FakeBox()
+    ctx = stages.StageContext(env.state, env.objects, box, env.clock, CLIENT, BUCKET, logging.getLogger("test.marks"))
+    staged = env.controller(stages.registry(ctx))
+    assert staged.tick() is None                            # a transient build error does not escape the stage
+    assert env.state.marks == {} and run_of(env).status == "building" and env.state.loads == {}
 
 
 def test_without_a_stage_the_run_waits_in_loading_and_logs_once(env, caplog):

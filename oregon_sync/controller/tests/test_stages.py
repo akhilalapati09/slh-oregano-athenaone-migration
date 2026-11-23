@@ -7,6 +7,7 @@ import dataclasses
 import logging
 
 import pytest
+from botocore.exceptions import ClientError, EndpointConnectionError, NoCredentialsError, ReadTimeoutError
 
 from oregon_sync.controller import stages
 from oregon_sync.controller.box import BoxError
@@ -76,14 +77,17 @@ def test_loading_moves_to_building_once_the_last_batch_is_loaded(env, ctx, box):
     assert stage(run).status == "building" and len(box.loads) == 2   # nothing left to load: no box call
 
 
-def test_loading_box_error_is_retried_next_tick_then_the_run_fails_after_max_attempts(env, ctx, box, caplog):
+def test_loading_box_error_is_retried_after_backoff_then_the_run_fails_after_max_attempts(env, ctx, box, caplog):
     run = loading_run(env)
     box.fail = [BoxError("SSM_FAILED"), BoxError("BOX_NOT_READY"), BoxError("SQL_FAILED", "PatientProfile")]
     stage = stages.LoadingStage(ctx)
     with caplog.at_level("INFO", logger="test.stages"):
         assert stage(run) == run and env.state.batches(RUN_ID)[0].load_attempts == 1
+        assert env.state.batches(RUN_ID)[0].load_failed_at == env.clock.t
+        env.clock.t += stages.LOAD_BACKOFF_S[0]
         assert stage(run) == run and env.state.batches(RUN_ID)[0].load_attempts == 2
-        assert stage(run) == dataclasses.replace(run, status="failed")
+        env.clock.t += stages.LOAD_BACKOFF_S[1]
+        assert stage(run) == dataclasses.replace(run, status="failed", failed_in="loading")
     assert stages.MAX_LOAD_ATTEMPTS == 3 and [b[0] for b in box.loads] == ["B0001"] * 3
     assert env.state.batches(RUN_ID)[0].loaded_at is None
     assert "code=SSM_FAILED" in caplog.text and "stage_load_failed run=R20261123120000 batch=B0001 code=SQL_FAILED" in caplog.text
@@ -95,9 +99,45 @@ def test_loading_success_resets_the_consecutive_failure_counter(env, ctx, box):
     box.fail = [BoxError("SSM_FAILED"), BoxError("SSM_FAILED")]
     stage = stages.LoadingStage(ctx)
     stage(run)
+    env.clock.t += 3600
     stage(run)
+    env.clock.t += 3600
     assert stage(run) == run                                 # third try succeeds
-    assert env.state.batches(RUN_ID)[0].load_attempts == 0 and env.state.batches(RUN_ID)[0].loaded_at is not None
+    batch = env.state.batches(RUN_ID)[0]
+    assert (batch.load_attempts, batch.load_failed_at) == (0, None) and batch.loaded_at is not None
+
+
+def test_loading_waits_out_the_backoff_before_the_next_attempt(env, ctx, box):
+    run = loading_run(env)
+    box.fail = [BoxError("SSM_FAILED"), BoxError("SSM_FAILED")]
+    stage = stages.LoadingStage(ctx)
+    stage(run)
+    assert stages.LOAD_BACKOFF_S == (300, 900)               # 5 min after the first failure, 15 min after the second
+    env.clock.t += 299
+    assert stage(run) == run and len(box.loads) == 1 and box.ensured == 1   # still waiting: no box call at all
+    env.clock.t += 1
+    stage(run)
+    assert len(box.loads) == 2
+    env.clock.t += 899
+    stage(run)
+    assert len(box.loads) == 2
+    env.clock.t += 1
+    stage(run)
+    assert len(box.loads) == 3 and env.state.batches(RUN_ID)[0].loaded_at == env.clock.t
+
+
+@pytest.mark.parametrize("error,code", [
+    (ClientError({"Error": {"Code": "InvalidInstanceId"}}, "SendCommand"), "InvalidInstanceId"),
+    (ClientError({"Error": {"Code": "ThrottlingException"}}, "DescribeInstances"), "ThrottlingException"),
+    (EndpointConnectionError(endpoint_url="https://ssm.example"), "EndpointConnectionError"),
+    (NoCredentialsError(), "NoCredentialsError"),
+])
+def test_loading_counts_an_aws_error_as_a_failed_attempt_with_its_code(env, ctx, box, caplog, error, code):
+    run = loading_run(env)
+    box.fail = [error]
+    with caplog.at_level("INFO", logger="test.stages"):
+        assert stages.LoadingStage(ctx)(run) == run
+    assert env.state.batches(RUN_ID)[0].load_attempts == 1 and f"code={code} attempt=1" in caplog.text
 
 
 def test_loading_killed_after_the_box_load_reloads_the_same_batch(env, ctx, box):
@@ -147,6 +187,68 @@ def test_building_takes_the_load_id_once_before_any_file_is_written(env, ctx):
     built = stage(with_id)
     assert built == dataclasses.replace(with_id, status="awaiting_approval") and env.state.load_counter == 1
     assert env.state.loads["L001"].status == "awaiting_approval"
+
+
+def test_building_retries_a_refused_build_after_etl_done_repeats_the_same_etl_run(env, ctx):
+    test_loads.put_export(env, skip=("clientrecordnumber",))
+    test_loads.put_batches(env)
+    run = building_run(env, etl_run=7, load_id="L001")
+    stage = stages.BuildingStage(ctx)
+    assert stage(run) == run and env.state.loads == {}       # refused: EXPORT_FILE_MISSING
+    test_loads.put_export(env)                               # the operator re-copies the file and repeats etl-done 7
+    assert stage(dataclasses.replace(run, version=run.version + 1)).status == "awaiting_approval"
+
+
+def transient_errors():
+    return [ClientError({"Error": {"Code": "SlowDown"}}, "GetObject"), ReadTimeoutError(endpoint_url="https://s3.example"),
+            ConnectionResetError("reset")]
+
+
+@pytest.mark.parametrize("error", transient_errors(), ids=["SlowDown", "ReadTimeoutError", "ConnectionResetError"])
+def test_building_retries_a_transient_error_later_with_backoff(env, ctx, caplog, error):
+    test_loads.put_export(env)
+    test_loads.put_batches(env)
+    run = building_run(env, etl_run=7, load_id="L001")
+    real, calls = env.objects.download, []
+
+    def flaky(key, path):
+        calls.append(key)
+        if len(calls) <= 2:
+            raise error
+        real(key, path)
+
+    env.objects.download = flaky
+    stage = stages.BuildingStage(ctx)
+    with caplog.at_level("INFO", logger="test.stages"):
+        assert stage(run) == run                             # transient: nothing escapes the stage
+        assert stage(run) == run and len(calls) == 1         # not before the backoff
+        env.clock.t += stages.BUILD_RETRY_S[0]
+        assert stage(run) == run and len(calls) == 2         # second transient failure: a longer wait
+        env.clock.t += stages.BUILD_RETRY_S[0]
+        assert stage(run) == run and len(calls) == 2
+        env.clock.t += stages.BUILD_RETRY_S[1]
+        assert stage(run).status == "awaiting_approval"
+    assert "load_build_retry run=R20261123120000 load=L001" in caplog.text and "load_refused" not in caplog.text
+
+
+@pytest.mark.parametrize("error,code", [
+    (ClientError({"Error": {"Code": "AccessDenied"}}, "GetObject"), "AccessDenied"),
+    (NoCredentialsError(), "NoCredentialsError"),
+    (OSError(28, "No space left on device"), "OSError"),
+])
+def test_building_refuses_a_permanent_error_once(env, ctx, caplog, error, code):
+    test_loads.put_export(env)
+    test_loads.put_batches(env)
+    run = building_run(env, etl_run=7, load_id="L001")
+
+    def broken(key, path):
+        raise error
+
+    env.objects.download = broken
+    stage = stages.BuildingStage(ctx)
+    with caplog.at_level("INFO", logger="test.stages"):
+        assert stage(run) == run and stage(run) == run
+    assert caplog.text.count(f"load_refused run=R20261123120000 load=L001 etl_run=7 code={code}") == 1
 
 
 def test_building_refuses_a_missing_export_and_waits_for_a_newer_etl_run(env, ctx, caplog):
