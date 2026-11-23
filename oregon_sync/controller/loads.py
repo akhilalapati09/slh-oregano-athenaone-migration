@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, Protocol
 from botocore.exceptions import ClientError
 
 from oregon_sync.common import keys
-from oregon_sync.controller.controlfiles import RUN_BATCH, PatientListError, PatientRow, parse_patients
+from oregon_sync.controller.controlfiles import RUN_BATCH, PatientListError, PatientRow, normal_pm_id, parse_patients
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Batch, Load, Run
 from oregon_sync.controller.planner import batch_order
 from oregon_sync.controller.row_hash import (
@@ -166,9 +166,7 @@ def csv_writer(fh):
     return csv.writer(fh, lineterminator="\r\n")   # the ETL export's dialect (etl/run_etl.py TO_CSV)
 
 
-def patient_id(value: str) -> str:
-    """The one normalisation of a PM PatientId compared across files (export, clinical, documents): surrounding blanks."""
-    return value.strip()
+patient_id = normal_pm_id   # the one normalisation of a PM PatientId compared across files (export, clinical, documents)
 
 
 @dataclass
@@ -182,7 +180,7 @@ def _kept(rows: Iterable[list[str]], column: int | None, keep: set[str] | None, 
     for row in rows:
         if keep is not None and column is not None and len(row) > column and patient_id(row[column]) not in keep:
             excluded.rows += 1
-            excluded.patients.add(row[column])
+            excluded.patients.add(patient_id(row[column]))
         else:
             yield row
 
@@ -247,7 +245,7 @@ def _uploaded(rows: Iterable[list[str]], header: list[str], counts: _DocumentCou
             raise LoadError("CSV_ROW_WIDTH", DOCUMENTS)
         if patients is not None and patient is not None and patient_id(row[patient]) not in patients:
             counts.excluded.rows += 1
-            counts.excluded.patients.add(row[patient])
+            counts.excluded.patients.add(patient_id(row[patient]))
         elif row[status] == UPLOADED:
             counts.uploaded += 1
             yield [row[i] for i in keep]

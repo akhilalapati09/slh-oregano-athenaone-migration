@@ -15,6 +15,7 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from oregon_sync.common.protocol import PROTOCOL_VERSION, Command
+from oregon_sync.controller.controlfiles import sendable_pm_id
 from oregon_sync.controller.items import STEPS, Batch, Run, bump
 
 BATCH_SIZE = 500          # the agent's MAX_BATCH_IDS
@@ -51,8 +52,9 @@ class _Context:
 
 
 def _pm_patient_ids(batch: Batch, ctx: _Context) -> list[str]:
-    """PM PatientIds of the batch in profile-id order; patients without one are left out."""
-    return list(dict.fromkeys(pm for p in batch.patient_profile_ids if (pm := ctx.pm_ids.get(p))))
+    """Normalised PM PatientIds of the batch in profile-id order; patients without a sendable one are left out (one bad id
+    must not make the agent refuse the whole batch; the run counts them as invalid_pm_ids)."""
+    return list(dict.fromkeys(pm for p in batch.patient_profile_ids if (pm := sendable_pm_id(ctx.pm_ids.get(p)))))
 
 
 def _pm_params(batch: Batch, ctx: _Context) -> dict | None:

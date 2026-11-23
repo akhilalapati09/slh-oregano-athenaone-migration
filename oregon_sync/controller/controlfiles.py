@@ -20,6 +20,7 @@ PATIENTS = "patients.csv.gz"
 CHANGED_IDS = "changed_ehr_ids.csv.gz"  # the changed EHR PM PatientIds of a delta run (the agent's, or written from inline)
 PATIENT_HEADER = ["patient_profile_id", "patient_id", "included"]
 _PROFILE_ID = re.compile(r"[0-9]{1,18}")
+PM_PATIENT_ID = re.compile(r"[A-Za-z0-9-]{1,20}")  # the agent's rule for a PM PatientId parameter (extract_ehr, attachments)
 
 
 class PatientListError(ValueError):
@@ -41,6 +42,22 @@ class PatientRow:
     patient_profile_id: int
     patient_id: str  # PM PatientId; blank when the patient has none
     included: bool
+
+
+def normal_pm_id(value: str) -> str:
+    """The one normalisation of a PM PatientId compared or sent anywhere (export, clinical, documents, EHR ids, commands)."""
+    return value.strip()
+
+
+def sendable_pm_id(value: str | None) -> str | None:
+    """The normalised PM PatientId when the agent accepts it as a parameter; None when blank or unusable."""
+    pm = normal_pm_id(value or "")
+    return pm if PM_PATIENT_ID.fullmatch(pm) else None
+
+
+def invalid_pm_ids(rows: list[PatientRow]) -> int:
+    """Listed patients whose (non-blank) PM PatientId cannot be sent: their EHR data and attachments are not extracted."""
+    return sum(1 for r in rows if normal_pm_id(r.patient_id) and sendable_pm_id(r.patient_id) is None)
 
 
 def patients_key(client: str, run_id: str) -> str:

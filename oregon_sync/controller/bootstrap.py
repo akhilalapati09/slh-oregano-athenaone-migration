@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING
 from oregon_sync.common.protocol import PROTOCOL_VERSION, Command, Result
 from oregon_sync.controller import deltas, planner
 from oregon_sync.controller.controlfiles import (
-    RUN_BATCH, PatientListError, PatientRow, ResultRefused, parse_patients, patients_key,
+    RUN_BATCH, PatientListError, PatientRow, ResultRefused, invalid_pm_ids, parse_patients, patients_key,
 )
 from oregon_sync.controller.delta_runs import DeltaRuns
 from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, PatientState, Run, utc_iso
@@ -147,8 +147,10 @@ class Bootstrap:
         existing = {b.batch_id for b in batches}
         planned = planner.plan_batches(run.run_id, [r.patient_profile_id for r in rows],
                                        with_attachments=run.manifest_sha256 is not None)
-        log.info("patients_listed run=%s patients=%d included=%d", run.run_id, len(rows), sum(r.included for r in rows))
-        return run, [b for b in planned if b.batch_id not in existing]
+        invalid = invalid_pm_ids(rows)
+        log.info("patients_listed run=%s patients=%d included=%d invalid_pm_ids=%d", run.run_id, len(rows),
+                 sum(r.included for r in rows), invalid)
+        return replace(run, invalid_pm_ids=invalid), [b for b in planned if b.batch_id not in existing]
 
     def _snapshot_pm(self, run: Run, batches: list[Batch], result: Result) -> tuple[Run, list[Batch]]:
         if not result.artifacts:

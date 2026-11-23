@@ -286,3 +286,17 @@ def test_a_delta_without_an_ehr_mark_is_refused_as_no_migration(env):
     with pytest.raises(ControllerError) as err:
         env.controller().start_run(None, phase="delta")
     assert err.value.code == "NO_MIGRATION"
+
+
+def test_a_padded_pm_id_matches_its_ehr_id(env):
+    migration_delivered(env)
+    env.agent.patients = ((900001, "PMX900001 ", 1),) + PATIENTS[1:]
+    env.objects.put(keys.part_key(CLIENT, OLD_RUN, "run", "control", "patients.csv.gz"), patients_csv_gz(env.agent.patients))
+    env.agent.snapshot = {"PatientProfile": [(p, p, row_digest(f"{p}{pm}")) for p, pm, _ in PATIENTS]}
+    for table, rows in env.agent.snapshot.items():
+        env.objects.put(keys.snapshot_key(CLIENT, OLD_RUN, table), snapshot_gz(rows))
+    env.agent.changed_ehr = ["PMX900001"]
+    delta(env)
+    run = run_of(env)
+    assert run.touched["from_ehr"] == 1 and run.touched["unknown_ehr_ids"] == 0
+    assert [b.patient_profile_ids for b in env.state.batches(DELTA)] == [(900001,)]

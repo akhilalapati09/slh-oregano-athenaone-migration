@@ -32,7 +32,7 @@ from oregon_sync.common.protocol import Result
 from oregon_sync.controller import deltas, planner
 from oregon_sync.controller.faults import fault_code, is_missing, is_transient
 from oregon_sync.controller.controlfiles import (
-    CHANGED_IDS, PatientListError, ResultRefused, changed_key, parse_patients, patients_key,
+    CHANGED_IDS, PatientListError, ResultRefused, changed_key, invalid_pm_ids, normal_pm_id, parse_patients, patients_key,
 )
 from oregon_sync.controller.items import Batch, Run
 
@@ -162,11 +162,13 @@ class DeltaRuns:
                 raise
             return self._failed(run, fault_code(exc), table_seen[0])
         log.info("delta_planned run=%s %s", run.run_id, " ".join(f"{k}={v}" for k, v in counts.items()))
+        invalid = invalid_pm_ids(self._patients(run.run_id))
         if not touched:
-            return replace(run, status="empty", touched=counts), []
+            return replace(run, status="empty", touched=counts, invalid_pm_ids=invalid), []
         existing = {b.batch_id for b in batches}
         planned = planner.plan_batches(run.run_id, touched, with_attachments=run.manifest_sha256 is not None)
-        return replace(run, status="extracting", touched=counts), [b for b in planned if b.batch_id not in existing]
+        return (replace(run, status="extracting", touched=counts, invalid_pm_ids=invalid),
+                [b for b in planned if b.batch_id not in existing])
 
     def _failed(self, run: Run, code: str, table: str) -> tuple[Run, list[Batch]]:
         log.error("delta_planning_failed run=%s code=%s table=%s", run.run_id, code, table)
@@ -190,8 +192,8 @@ class DeltaRuns:
         before = self._patients(previous)
         # an EHR change of a patient flagged not included does not touch them (a PM-side change still re-extracts them,
         # so the ETL can explain the exclusion)
-        index = {r.patient_id: r.patient_profile_id for r in current if r.patient_id and r.included}
-        not_included = {r.patient_id for r in current if r.patient_id and not r.included}
+        index = {pm: r.patient_profile_id for r in current if r.included and (pm := normal_pm_id(r.patient_id))}
+        not_included = {pm for r in current if not r.included and (pm := normal_pm_id(r.patient_id))}
         excluded_ids = {i for i in ids.ids if i in not_included}
         touched = deltas.touched_patients(pm_diff, [i for i in ids.ids if i not in not_included], index)
         new = deltas.new_patients([r.patient_profile_id for r in before], [r.patient_profile_id for r in current])

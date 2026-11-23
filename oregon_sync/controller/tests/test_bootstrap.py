@@ -164,3 +164,13 @@ def test_parse_patients_rejects(data, code):
         boot.parse_patients(data)
     assert err.value.code == code
     assert "PMX" not in str(err.value)
+
+
+def test_unusable_pm_ids_are_counted_on_the_run_and_shown_by_status(env):
+    env.agent.patients = ((900001, "PMX900001 ", 1), (900002, "PMX/900002", 1), (900003, "", 0))
+    bootstrap(env)
+    run = run_of(env)
+    assert run.invalid_pm_ids == 1 and run.status == "extracting"
+    assert "invalid_pm_ids=1" in env.operator().status(None)
+    ehr = next(c for c in env.queue.sent if c.kind == "extract_ehr")
+    assert ehr.params["pm_patient_ids"] == ["PMX900001"]

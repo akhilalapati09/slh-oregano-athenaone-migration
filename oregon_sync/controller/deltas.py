@@ -26,6 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import BinaryIO
 
+from oregon_sync.controller.controlfiles import PM_PATIENT_ID
+
 SnapshotRow = tuple[int, int, str]  # (pk, patient_profile_id, row_hash) of one table
 SNAPSHOT_HEADER = ["pk", "patient_profile_id", "row_hash"]  # the agent's pm.SNAPSHOT_HEADER
 CHANGED_IDS_HEADER = ["pm_patient_id"]  # the agent's changed_ehr_ids.csv.gz
@@ -34,7 +36,7 @@ OVERLAP_S = 3600
 _KEY = re.compile(r"[0-9]{1,18}")
 _ROW_HASH = re.compile(r"[0-9a-f]{64}")
 _WATERMARK = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}")
-_EHR_ID = re.compile(r"[A-Za-z0-9-]{1,20}")
+_EHR_ID = PM_PATIENT_ID
 _GZIP_ERRORS = (OSError, EOFError, zlib.error, UnicodeDecodeError)
 
 

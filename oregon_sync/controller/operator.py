@@ -98,6 +98,8 @@ class Operator:
             lines.append(f"build_refused={run.build_refused}")   # fix the cause, then etl-done again
         if run.full_snapshot:
             lines.append("full_snapshot=true")
+        if run.invalid_pm_ids:
+            lines.append(f"invalid_pm_ids={run.invalid_pm_ids}")   # their EHR data is not extracted: fix the id at the source
         if run.phase == "delta" and run.touched:
             lines.append("touched " + " ".join(f"{k}={v}" for k, v in run.touched.items()))
         if run.phase == "delta" and run.status not in scheduler.IN_PROGRESS:

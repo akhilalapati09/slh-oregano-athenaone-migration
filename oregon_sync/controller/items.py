@@ -74,6 +74,7 @@ class Run:
     touched: dict[str, int] = field(default_factory=dict)   # delta: TOUCHED_COUNTS (counts only)
     full_snapshot: bool = False                             # delta: every listed patient touched (re-baseline)
     request: str | None = None                              # the sync-now request this run served (cleared once only)
+    invalid_pm_ids: int = 0                                 # listed PM PatientIds the agent cannot take (not extracted)
 
 
 @dataclass(frozen=True)
@@ -264,7 +265,7 @@ def run_to_item(run: Run) -> dict[str, Any]:
         "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
         "etl_run": run.etl_run, "failed_in": run.failed_in, "build_refused": run.build_refused,
         "snapshot_tables": list(run.snapshot_tables), "touched": run.touched, "full_snapshot": run.full_snapshot,
-        "request": run.request,
+        "request": run.request, "invalid_pm_ids": run.invalid_pm_ids,
     })
 
 
@@ -276,7 +277,7 @@ def item_to_run(item: dict[str, Any]) -> Run:
         a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
         float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
         a.get("etl_run"), a.get("failed_in"), a.get("build_refused"), tuple(a.get("snapshot_tables", ())),
-        a.get("touched", {}), a.get("full_snapshot", False), a.get("request"),
+        a.get("touched", {}), a.get("full_snapshot", False), a.get("request"), int(a.get("invalid_pm_ids", 0)),
     )
 
 

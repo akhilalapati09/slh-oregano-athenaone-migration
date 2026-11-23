@@ -308,3 +308,16 @@ def test_predicates():
 def test_batch_order_is_public_and_puts_shorter_ids_first():
     assert sorted(["B10000", "B9999", "B0002"], key=planner.batch_order) == ["B0002", "B9999", "B10000"]
     assert not hasattr(planner, "_order")
+
+
+def test_pm_patient_ids_are_stripped_and_screened_before_they_are_sent():
+    pm_ids = {1: "A1 ", 2: "B/2", 3: "C3"}                                      # a trailing blank, a slash
+    commands, _ = next_commands(RUN, [batch(ids=(1, 2, 3))], NOW, ids_from(), pm_ids)
+    ehr = next(c for c in commands if c.kind == "extract_ehr")
+    assert ehr.params["pm_patient_ids"] == ["A1", "C3"]
+    assert_agent_accepts(ehr)
+
+
+def test_a_batch_without_a_usable_pm_id_verifies_its_ehr_step_as_nothing_to_extract():
+    commands, (changed,) = next_commands(RUN, [batch(ids=(1,))], NOW, ids_from(), {1: "B/2"})
+    assert [c.kind for c in commands] == ["extract_pm"] and changed.steps["ehr"] == "verified"
