@@ -13,7 +13,8 @@ from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, Clock, FakeAgent,
 
 @pytest.fixture
 def env():
-    state, queue, objects, clock, ids = FakeState(), FakeQueue(), FakeObjects(), Clock(), Ids()
+    clock = Clock()
+    state, queue, objects, ids = FakeState(), FakeQueue(), FakeObjects(clock), Ids()
 
     def controller(stages=None) -> svc.Controller:
         return svc.Controller(state, queue, objects, CLIENT, BUCKET, clock, ids, stages or {})

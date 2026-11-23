@@ -112,8 +112,10 @@ class Operator:
 
     def etl_done(self, etl_run: int, run_id: str | None) -> Run:
         """The operator ran the ETL (etl/run_etl.py --src-db <staging>) as run `etl_run` after the batches were staged: checks
-        that its export reached S3 and stores it on the building run (conditional put); stage building then builds the load.
-        A building run may be pointed at a newer ETL run (e.g. after a refused build)."""
+        that its export reached S3, was written after the run's last batch was staged (ETL_EXPORT_STALE) and, for a delta,
+        that it is newer than the ETL run of the baseline load's run (ETL_RUN_NOT_NEWER), then stores it on the building
+        run (conditional put); stage building then builds the load. A building run may be pointed at a newer ETL run (e.g.
+        after a refused build)."""
         if type(etl_run) is not int or etl_run <= 0:
             raise ControllerError("BAD_ETL_RUN")
         run = self._required_run(run_id)
@@ -122,10 +124,24 @@ class Operator:
         marker = loads.export_prefix(self._client, etl_run) + loads.EXPORT_CHECK_FILE
         if marker not in self._objects.keys(marker):
             raise ControllerError("ETL_EXPORT_MISSING")
+        staged = [b.loaded_at for b in self._state.batches(run.run_id) if b.loaded_at is not None]
+        if staged and self._objects.modified_at(marker) < max(staged):
+            raise ControllerError("ETL_EXPORT_STALE", f"etl_run={etl_run}")
+        baseline = self._baseline_etl_run() if run.phase == "delta" else None
+        if baseline is not None and etl_run <= baseline:
+            raise ControllerError("ETL_RUN_NOT_NEWER", f"baseline etl_run={baseline}")
         stored = bump(replace(run, etl_run=etl_run, build_refused=None))
         self._state.put_run(stored, run.version)
         log.info("etl_done run=%s etl_run=%d", run.run_id, etl_run)
         return stored
+
+    def _baseline_etl_run(self) -> int | None:
+        """The ETL run the last approved load (the delta's baseline) was built from; None when it cannot be told (the delta
+        build then refuses on its own)."""
+        load_id = self._state.get_mark("last_load")
+        load = self._state.get_load(load_id) if load_id is not None else None
+        run = self._state.get_run(load.run_id) if load is not None and load.run_id is not None else None
+        return run.etl_run if run is not None else None
 
     def _decidable_load(self, load_id: str, by: str) -> Load:
         if not _LOAD_ID.fullmatch(load_id):

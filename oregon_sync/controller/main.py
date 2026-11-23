@@ -156,6 +156,9 @@ class S3Objects:
     def head_object(self, **kwargs: Any) -> dict:
         return self._s3.head_object(**kwargs)
 
+    def modified_at(self, key: str) -> float:
+        return self._s3.head_object(Bucket=self._bucket, Key=key)["LastModified"].timestamp()
+
 
 @dataclass(frozen=True)
 class App:

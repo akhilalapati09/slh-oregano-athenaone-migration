@@ -285,7 +285,9 @@ def test_task_role_sqs_dynamodb_s3_scoped(resources):
         assert by_action[action] == [("Allow", ["${StateTable.Arn}"], None)]
     objects = ["arn:aws:s3:::${Bucket}/${Client}/sync/*", "arn:aws:s3:::${Bucket}/${Client}/athena-loads/*"]
     extracts = ["arn:aws:s3:::${Bucket}/${Client}/extracts/*"]   # the ETL export the load builder reads: read only
+    # s3:GetObject also authorises HeadObject: etl-done reads the export marker's LastModified (no s3:HeadObject action exists)
     assert by_action["s3:GetObject"] == [("Allow", objects, None), ("Allow", extracts, None)]
+    assert "s3:HeadObject" not in by_action
     assert by_action["s3:PutObject"] == [("Allow", objects, None)]
     ((effect, bucket, condition),) = by_action["s3:ListBucket"]
     assert (effect, bucket) == ("Allow", ["arn:aws:s3:::${Bucket}"])

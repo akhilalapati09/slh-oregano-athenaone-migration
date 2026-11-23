@@ -65,6 +65,8 @@ class ObjectStore(Protocol):
 
     def head_object(self, **kwargs: Any) -> dict: ...  # the S3 call verify_artifact makes
 
+    def modified_at(self, key: str) -> float: ...   # the object's LastModified, epoch seconds (etl-done's staleness check)
+
     def download(self, key: str, path: Path) -> None: ...   # streamed to a local file (the load builder)
 
     def upload(self, path: Path, key: str) -> None: ...

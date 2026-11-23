@@ -7,7 +7,7 @@ import dataclasses
 
 import pytest
 
-from oregon_sync.controller.items import Load, Run
+from oregon_sync.controller.items import Batch, Load, Run
 from oregon_sync.controller import operator as operator_module
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
@@ -613,3 +613,61 @@ def test_resume_refuses_a_run_failed_in_extracting_that_is_no_longer_active(env)
     with pytest.raises(ControllerError) as err:
         env.operator().resume(run.run_id)
     assert err.value.code == "NOT_ACTIVE" and env.state.runs[run.run_id] == run
+
+
+# ---- final review fix 4: the ETL run is tied to the run -------------------------------------------------------------------
+
+def loaded_batch(env, run: Run, loaded_at: float) -> None:
+    env.state.batch_map[(run.run_id, "B0001")] = Batch(run.run_id, "B0001", (900001,), {"pm": "verified"}, {"pm": 1},
+                                                       {"pm": "c1"}, {"pm": 0.0}, 3, loaded_at=loaded_at)
+
+
+def test_etl_done_refuses_an_export_written_before_the_last_batch_was_staged(env):
+    run = building_run(env)
+    env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")      # the ETL ran ...
+    env.clock.t += 600
+    loaded_batch(env, run, env.clock.t)                                  # ... before this batch reached staging
+    with pytest.raises(ControllerError) as err:
+        env.operator().etl_done(7, None)
+    assert err.value.code == "ETL_EXPORT_STALE" and run_of(env) == run
+
+
+def test_etl_done_accepts_an_export_written_after_every_batch_was_staged(env):
+    run = building_run(env)
+    loaded_batch(env, run, env.clock.t)
+    env.clock.t += 600
+    env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")
+    assert env.operator().etl_done(7, None).etl_run == 7
+
+
+def delta_building(env) -> Run:
+    env.state.runs["R20261123120000"] = Run("R20261123120000", "migration", "delivered", "L001", "2026-11-23T12:00:00Z", 9,
+                                            etl_run=7)
+    awaiting(env, "L001", status="approved", run_id="R20261123120000")
+    env.state.marks["last_load"] = "L001"
+    run = Run("R20261124120000", "delta", "building", None, "2026-11-24T12:00:00Z", 6)
+    env.state.runs[run.run_id] = run
+    env.state.active = run.run_id
+    return run
+
+
+def test_etl_done_refuses_a_delta_etl_run_not_newer_than_the_baseline_loads(env):
+    run = delta_building(env)
+    env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")      # run_7: the one L001 was built from
+    with pytest.raises(ControllerError) as err:
+        env.operator().etl_done(7, None)
+    assert err.value.code == "ETL_RUN_NOT_NEWER" and run_of(env) == run
+    env.objects.put(f"{CLIENT}/extracts/run_8/demographicsmatch.csv", b"synthetic")
+    assert env.operator().etl_done(8, None).etl_run == 8
+
+
+def test_s3_objects_modified_at_reads_last_modified_from_head_object():
+    from datetime import UTC, datetime
+    from oregon_sync.controller.main import S3Objects
+
+    class S3:
+        def head_object(self, **kwargs):
+            assert kwargs == {"Bucket": "b", "Key": "k"}
+            return {"LastModified": datetime(2026, 11, 23, 12, 0, tzinfo=UTC)}
+
+    assert S3Objects(S3(), "b").modified_at("k") == datetime(2026, 11, 23, 12, 0, tzinfo=UTC).timestamp()

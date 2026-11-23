@@ -7,6 +7,7 @@ import csv
 import gzip
 import hashlib
 import io
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 from botocore.exceptions import ClientError
@@ -69,12 +70,18 @@ class FakeQueue:
 
 
 class FakeObjects:
-    def __init__(self):
+    """clock: the time a put records as the object's LastModified; without one an object counts as written just now
+    (modified_at returns +inf, so no staleness check refuses it)."""
+
+    def __init__(self, clock: Callable[[], float] | None = None):
         self.data: dict[str, bytes] = {}
         self.copies: list[tuple[str, str]] = []
+        self.modified: dict[str, float] = {}
+        self._clock = clock
 
     def put(self, key: str, data: bytes) -> Artifact:
         self.data[key] = data
+        self.modified[key] = self._clock() if self._clock is not None else float("inf")
         return Artifact(key, hashlib.sha256(data).hexdigest(), len(data), 1)
 
     def _get(self, key: str, operation: str) -> bytes:
@@ -101,6 +108,10 @@ class FakeObjects:
     @contextlib.contextmanager
     def open(self, key: str):
         yield io.BytesIO(self._get(key, "GetObject"))
+
+    def modified_at(self, key: str) -> float:
+        self._get(key, "HeadObject")
+        return self.modified.get(key, float("inf"))
 
     def head_object(self, Bucket: str, Key: str, ChecksumMode: str) -> dict:  # the S3 call verify_artifact makes
         assert Bucket == BUCKET
