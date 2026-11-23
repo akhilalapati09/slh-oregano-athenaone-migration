@@ -10,6 +10,9 @@ __pycache__/
 *.rdp
 *.log
 config.json
+.env
+.env.*
+*.env.config
 agent_config.json
 dist/
 Exports/

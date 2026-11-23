@@ -11,6 +11,7 @@ client machine; each row says who runs what, where, and what to paste back (coun
 | (b) PM and EHR passwords in Windows Credential Manager on ONA0067 for unattended runs | CONFIRMED 2026-11-23 | Approved by the user. |
 | (c) AWS permissions (deployer-policy additions in Task 3.1 + IAM user `slh-migration-oregano-sync-agent`) | CONFIRMED 2026-11-23 | The user applies them as AWS admin. Not done by this project. |
 | PM server name, port, database name, read-only login name, as seen from ONA0067 | PENDING | User reads them from the PM connection on ONA0067 and tells us. Never the password. Port default 1433. Run `preflight.py --pm` (section 4) to prove they work. |
+| Where the agent's credentials live | CHANGED by the user 2026-11-23 | A `.env.config` file read by the Python application (replaces Windows Credential Manager / `keyring` from the plan, item (b)). Guardrails for Task 2.4: file is git-ignored, never in the install bundle or S3, readable by the agent's Windows user only, values never logged or printed. |
 | Extraction window | DEFAULT, PENDING CONFIRMATION | `19:00-06:00` local (plan default `EXTRACT_WINDOW`). User confirms or gives the window the client allows. |
 
 ## 2. PM change-detection columns (Step 2) - DONE 2026-11-23 (database name to confirm)
