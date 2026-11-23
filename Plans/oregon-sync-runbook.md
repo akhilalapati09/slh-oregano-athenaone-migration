@@ -841,3 +841,20 @@ Deferred minors from the build ledger that an operator can hit (de-duplicated):
 - Loads: EHR date time zone vs PM `ApptStart` unknown; PM facility vs EHR location names may never match (check D-11); a
   re-extract of extracts older than `13fbdc1` is required (check D-13); deleted clinical entries not detected (D-6).
 - ETL tests: 3 tests of `etl/tests` fail only under `-W error` (pre-existing, `PytestUnraisableExceptionWarning`).
+- Found by the last review and NOT fixed (no further fix wave was run):
+  - **Start the ETL only when `status` shows `status=building ... waiting_for=etl-done`.** `etl-done` compares the export's
+    upload time with the last staged batch; an ETL started while the run was still `loading` and uploaded afterwards
+    passes that check although patients of the late batches are missing from the export.
+  - **Check `status --run R` for `invalid_pm_ids=` before every `approve-load`.** Patients whose PM PatientId (after
+    trimming) is longer than 20 characters or contains anything outside `A-Za-z0-9-` get no EHR rows and no documents; the
+    count is shown only in `status` and the log, not in `reconciliation.json` or the `approve-load` output. Fix the ids at
+    the source, then `sync-now --full-snapshot`.
+  - `deploy.ps1 -Action sync-run` with a blank `-Command " "` is not refused and could start a second controller loop
+    beside the service. Always pass a sub-command; stop a stray task with `aws ecs stop-task`.
+  - A transient S3 error on one read during delta planning exits the controller with code 1; ECS restarts it and the
+    planning repeats cleanly (nothing was persisted).
+  - A failed delta run is replaced by the next scheduled cycle or `sync-now`; `resume` on the old run then answers
+    `NOT_ACTIVE`. Resuming a failed delta is optional (marks only move on approval).
+- `Plans/2026-11-23-oregon-migration-sync-app.md` is the historical plan: where it differs from this runbook (per-patient
+  `PATIENT#` items, the `uploaded` step status, HASHBYTES fingerprints, the `#ids` temp table, keyring secrets, the ETL
+  run by the controller, row hashes in a SQL table), this runbook and the code are current.
