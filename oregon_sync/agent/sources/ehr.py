@@ -7,18 +7,19 @@ EHR rows changed since a watermark (oregon_sync/agent/sql/ehr/changed_patients.s
     source = EhrSource(db)
     watermark = source.server_time()               # '2026-11-23T14:05:09', server clock: the next run's `since`
     ids = source.changed_patients(previous)        # sorted distinct PM PatientIds changed at or after `previous`
-    source.extract(ids, Path("out/ehr_batch1"), segments=RUNNER_SEGMENTS)   # EHR_Sxx_*.csv.gz -> {query key: rows}
+    source.extract(ids, Path("out/ehr_batch1"))    # S00..S09: EHR_Sxx_*.csv.gz -> {query key: rows}
     db.close()
 
 Read-only: every statement goes through clinical_extract.Db.fetch - read-only login, SET TRANSACTION READ ONLY, the
 transaction ended after each query, call_timeout CALL_TIMEOUT_MS, transient faults retried with bounded backoff. Nothing is
 created or written in the source.
-Segments: the runner runs S00..S09 by person (RUNNER_SEGMENTS). S10 (document text and audit trail) is one query per
-document (:sdid) and the runner does not run it, so extract raises EhrSourceError("UNSUPPORTED_SEGMENT") for it - the
-default SEGMENTS names S10 and therefore raises until that is decided.
-PHI: extract files are written only in out_dir, which must be empty or not exist (one fresh folder per command, so a retry
-never mixes two runs); only EHR_Sxx_*.csv.gz files are left there. Errors (EhrSourceError) carry a code, a segment / query
-name and an exception class name only, original chained; logs hold counts only; PM PatientIds are never echoed.
+Segments: extract runs S00..S09 by person (RUNNER_SEGMENTS, the default). S10 (document text and audit trail, per-document
+:sdid queries) is not extracted by the sync agent - an open follow-up; requesting it raises UNSUPPORTED_SEGMENT.
+PHI: extract files are written only in out_dir, a local folder (no UNC share / \\\\tsclient) that must be empty or not exist
+(one fresh folder per command, so a retry never mixes two runs); only EHR_Sxx_*.csv.gz files are left there.
+changed_patients drops ids that fail the PM PatientId rule (count logged, never the value).
+Errors (EhrSourceError) carry a code, a segment / query name and an exception class name only, original chained; logs hold
+counts only; PM PatientIds are never echoed.
 Import layout: ehr_bridge/ and oregon_sync/ side by side in one folder that is on sys.path (ehr_bridge is used as a namespace
 package and puts its own folder on sys.path for segment_test), with the query pack at <folder>/queries or
 <folder>/sql/oregon_migration_queries (segment_test.PACK)."""
@@ -113,9 +114,14 @@ class EhrSource:
     def __init__(self, db: clinical_extract.Db):
         self._db = db
 
-    def extract(self, pm_patient_ids: Sequence[str], out_dir: Path, segments: Sequence[str] = SEGMENTS) -> dict[str, int]:
+    def extract(self, pm_patient_ids: Sequence[str], out_dir: Path,
+                segments: Sequence[str] = RUNNER_SEGMENTS) -> dict[str, int]:
+        """Rows per query key; EHR_Sxx_*.csv.gz in out_dir. After any EhrSourceError the caller must treat out_dir as
+        garbage (delete it) and use a fresh directory for the retry."""
         check_segments(segments)
         ids = validated_ids(pm_patient_ids)
+        if clinical_extract.network_path(str(out_dir)):
+            raise EhrSourceError("OUT_DIR_NOT_LOCAL")
         if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
             raise EhrSourceError("OUT_DIR_NOT_EMPTY")
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -151,6 +157,7 @@ class EhrSource:
             _, rows = self._db.fetch(sql, None, {"since": since})
         except clinical_extract.ExtractError as exc:
             raise EhrSourceError("EHR_CHANGED_PATIENTS_FAILED", "changed_patients", type(exc).__name__) from exc
-        ids = sorted({str(r[0]) for r in rows if r[0] is not None})
-        _log.info("EHR changed patients: %d", len(ids))
+        found = {str(r[0]) for r in rows if r[0] is not None}
+        ids = sorted(i for i in found if clinical_extract.st.valid_pm_id(i))
+        _log.info("EHR changed patients: %d (%d invalid ids skipped)", len(ids), len(found) - len(ids))
         return ids

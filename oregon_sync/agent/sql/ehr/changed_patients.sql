@@ -7,6 +7,9 @@
    Link     : as EHR_S00 - ML.EXTID e JOIN ML.PERSON p ON p.PID = e.INTERNALID, e.EXTERNALSPACE = 1488220451000640 (PM
               interface ID space), PM PatientId = TRIM(e.EXTERNALID). The S00 chart rules (ISPATIENT, obsolete duplicate
               charts) are not applied here: a superset is safe, the extract applies them.
+   Shape    : the ten branches are combined with UNION (not UNION ALL), so the changed PIDs are de-duplicated before the
+              EXTID / PERSON joins (one row per changed chart, not one per changed OBS / DOCUMENT row); the outer DISTINCT
+              then folds several charts linked to the same PM PatientId.
    Columns  : checked in the athenaFlow data dictionary (etl/meta/emr_dictionary/columns.csv). All ten tables have all three:
                 table                PID (patient link)          DB_CREATE_DATE      DB_UPDATED_DATE
                 PERSON               NUMBER(38,0) (the key)      DATE                DATE
@@ -25,31 +28,31 @@
 SELECT DISTINCT TRIM(e.EXTERNALID) AS pm_patient_id
   FROM (SELECT PID FROM ML.PERSON WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                      OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.APPT WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                    OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.DOCUMENT WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                        OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.PROBLEM WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                       OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.MEDICATE WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                        OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.ALLERGY WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                       OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.OBS WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                   OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.ORDERS WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                      OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.IMMUNIZATION WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                            OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
-        UNION ALL
+        UNION
         SELECT PID FROM ML.FAMILYHEALTHHISTORY WHERE DB_CREATE_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
                                                   OR DB_UPDATED_DATE >= TO_DATE(:since, 'YYYY-MM-DD"T"HH24:MI:SS')
        ) chg

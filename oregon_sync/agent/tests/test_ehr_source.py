@@ -8,6 +8,7 @@ import csv
 import gzip
 import logging
 import re
+from pathlib import Path
 
 import pytest
 
@@ -139,13 +140,29 @@ def test_extract_needs_at_least_one_id(tmp_path):
     assert err.value.code == "NO_PATIENT_IDS"
 
 
-@pytest.mark.parametrize("segments", [ehr.SEGMENTS, ("S10",), ("S99",), ("s01",), ()])
+def test_extract_by_default_runs_s00_to_s09(tmp_path):
+    out = tmp_path / "o"
+    rows = EhrSource(ce.Db("pw", FakeDb().connect)).extract(IDS, out)
+    keys = [j["key"] for j in ce.query_jobs(ce.segment_files(ce.SEGMENT_DIR, list(ehr.RUNNER_SEGMENTS)))]
+    assert list(rows) == keys and {k[:7] for k in keys} == {f"EHR_{s}" for s in ehr.RUNNER_SEGMENTS}
+    assert sorted(p.name for p in out.iterdir()) == sorted(f"{k}.csv.gz" for k in keys)
+
+
+@pytest.mark.parametrize("segments", [ehr.SEGMENTS, ["S10"], ("S99",), ("s01",), ()])
 def test_extract_refuses_a_segment_the_runner_does_not_run(tmp_path, segments):
     db = FakeDb()
     with pytest.raises(EhrSourceError) as err:
         EhrSource(ce.Db("pw", db.connect)).extract(IDS, tmp_path / "o", segments=segments)
     assert err.value.code == ("NO_SEGMENTS" if not segments else "UNSUPPORTED_SEGMENT")
     assert db.calls == 0 and not (tmp_path / "o").exists()
+
+
+@pytest.mark.parametrize("path", [r"\\tsclient\C\Users\x\Exports\o", "//server/share/o", r"\\fileserver\phi\o"])
+def test_extract_refuses_a_network_out_dir(path):
+    db = FakeDb()
+    with pytest.raises(EhrSourceError) as err:
+        EhrSource(ce.Db("pw", db.connect)).extract(IDS, Path(path), segments=("S01",))
+    assert err.value.code == "OUT_DIR_NOT_LOCAL" and db.calls == 0 and "tsclient" not in str(err.value)
 
 
 def test_extract_reports_a_missing_query_file(tmp_path, monkeypatch):
@@ -221,7 +238,14 @@ def test_changed_patients_links_pm_ids_like_segment_00():
     assert re.match(r"SELECT DISTINCT TRIM\(e\.EXTERNALID\) AS pm_patient_id\b", stmt)
     assert "JOIN ML.EXTID e  ON e.INTERNALID = chg.PID AND e.EXTERNALSPACE = 1488220451000640" in stmt
     assert "JOIN ML.PERSON p ON p.PID = e.INTERNALID" in stmt
-    assert len(re.findall(r"\bUNION ALL\b", stmt)) == len(CHANGE_TABLES) - 1
+
+
+def test_changed_patients_joins_one_row_per_changed_chart():
+    """UNION (not UNION ALL) de-duplicates the changed PIDs before the EXTID / PERSON joins."""
+    stmt = changed_sql()
+    assert not re.search(r"\bUNION\s+ALL\b", stmt, re.I)
+    assert len(re.findall(r"\bUNION\b", stmt)) == len(CHANGE_TABLES) - 1
+    assert re.search(r"\)\s+chg\s+JOIN ML\.EXTID e ", stmt)
 
 
 def test_changed_patients_binds_since_and_returns_sorted_distinct_ids():
@@ -229,6 +253,16 @@ def test_changed_patients_binds_since_and_returns_sorted_distinct_ids():
     assert EhrSource(db).changed_patients("2026-11-23T14:05:09") == ["TP-1001", "TP-1003"]
     assert con.log == [(changed_sql(), {"since": "2026-11-23T14:05:09"}), ("COMMIT", None),
                        ("SET TRANSACTION READ ONLY", None)]
+
+
+def test_changed_patients_drops_invalid_ids_and_logs_the_count_only(caplog):
+    bad = ["TP 1001", f"{SECRET}'X"]
+    db, _ = recording_db(lambda sql, p: (["PM_PATIENT_ID"], [("TP-1002",), (bad[0],), ("TP-1001",), (bad[1],)]))
+    with caplog.at_level(logging.INFO):
+        assert EhrSource(db).changed_patients("2026-11-23T14:05:09") == ["TP-1001", "TP-1002"]
+    assert any("2 invalid" in r.getMessage() for r in caplog.records)
+    for value in bad:
+        assert not any(value in r.getMessage() for r in caplog.records)
 
 
 @pytest.mark.parametrize("since", ["2026-11-23 14:05:09", "2026-13-01T00:00:00", "2026-11-23T14:05", "x' OR 1=1", None])

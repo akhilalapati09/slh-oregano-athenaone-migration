@@ -108,10 +108,16 @@ def read_ids(lines) -> tuple[list[str], int]:
     return ids, bad
 
 
+def network_path(path: str) -> bool:
+    """A UNC share or \\\\tsclient redirect - not a local drive on this machine."""
+    p = str(path)
+    return p.startswith(("\\\\", "//")) or "tsclient" in p.lower()
+
+
 def local_out_dir(path: str) -> Path:
     """The CSVs are PHI: only a local drive on this machine is allowed (no UNC share, no \\\\tsclient redirect)."""
     p = str(path)
-    if p.startswith(("\\\\", "//")) or "tsclient" in p.lower():
+    if network_path(p):
         raise SystemExit("Output is PHI: --out must be a LOCAL folder on this machine (not \\\\tsclient or a network share).")
     return Path(p)
 
