@@ -264,10 +264,18 @@ def test_load_script_is_strict_shell_with_a_private_folder_removed_on_exit():
     text = script()
     lines = text.splitlines()
     assert lines[0] == "set -euo pipefail" and lines[1] == "umask 077"
-    assert "R=/data/sync/r1" in lines and "D=/data/sync/r1/b0001" in lines
+    assert "S=/data/sync" in lines and "R=$S/r1" in lines and "D=$R/b0001" in lines
     trap = lines.index("trap 'rm -rf -- \"$D\"' EXIT")
     assert lines.index('rm -rf -- "$D"') < trap < next(i for i, line in enumerate(lines) if line.startswith("aws s3 cp"))
     assert 'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"' in lines  # PHI: readable by SQL Server only
+
+
+def test_load_script_takes_the_box_load_lock_before_touching_the_folder():
+    """A controller restarted while its last SSM command still runs must not delete that load's files under it."""
+    lines = script().splitlines()
+    lock = lines.index(f"flock -w {box.LOCK_WAIT_S} 9 || fail BOX_BUSY")
+    assert lines[lock - 1] == 'exec 9> "$S/.load.lock"' and lock < lines.index('rm -rf -- "$D"')
+    assert box.LOCK_WAIT_S < box.LOAD_TIMEOUT_S
 
 
 def test_load_script_downloads_and_unpacks_the_batch():

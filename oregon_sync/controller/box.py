@@ -45,6 +45,7 @@ GRACE_S = 60                # beyond the command's executionTimeout before we st
 MISSING_RETRIES = 5         # InvocationDoesNotExist right after send_command
 MAX_SCRIPT_BYTES = 60_000   # SSM commands parameter limit, with margin
 LOAD_TIMEOUT_S = 3600
+LOCK_WAIT_S = 1800          # for an earlier load still running on the box (flock); within LOAD_TIMEOUT_S
 SYNC_ROOT = "/data/sync"    # /data/sync/<run_id>/<batch_id>: the batch's files (PHI) while it loads, removed on exit
 PENDING = ("Pending", "InProgress", "Delayed", "Cancelling")
 MARKER = re.compile(r"@@[A-Z_]+(=[A-Za-z0-9_.-]*)?( [A-Z_]+=[A-Za-z0-9_.-]*)*")
@@ -193,9 +194,8 @@ def load_script(bucket: str, client: str, run_id: str, batch_id: str, patient_pr
     the shipped program and run it with sqlcmd -b; prints only the '@@' markers. Holds ids, table names and patient ids."""
     ids = _checked(client, run_id, batch_id, patient_profile_ids, include_reference, bucket, stage_db)
     prefix = f"s3://{bucket}/{keys.batch_prefix(client, run_id, batch_id)}"
-    root, folder = f"{SYNC_ROOT}/{run_id}", f"{SYNC_ROOT}/{run_id}/{batch_id}"
     params = {"run_id": run_id, "batch_id": batch_id, "patient_ids": ids, "include_reference": include_reference,
-              "folder": folder, "columns": f"{root}/_columns.csv"}
+              "folder": f"{SYNC_ROOT}/{run_id}/{batch_id}", "columns": f"{SYNC_ROOT}/{run_id}/_columns.csv"}
     code = _b64(gzip.compress(program().encode("utf-8"), mtime=0))
     sqlcmd = f'{SQLCMD} -b -x -I -d {stage_db} -h -1 -W -i "$1" > "$2" 2>&1'
     on_error = ('m=$(grep -m1 -oE "^@@ERROR=[A-Z_]+( TABLE=[A-Za-z0-9_]+)?" "$2" || true); [ -n "$m" ] && fail "${m#@@ERROR=}"; '
@@ -207,11 +207,14 @@ def load_script(bucket: str, client: str, run_id: str, batch_id: str, patient_pr
     return "\n".join([
         "set -euo pipefail",
         "umask 077",
-        f"R={root}",
-        f"D={folder}",
+        f"S={SYNC_ROOT}",
+        f"R=$S/{run_id}",
+        f"D=$R/{batch_id}",
         'fail() { echo "@@ERROR=$1"; exit 1; }',
         f'sql() {{ {sqlcmd} || {{ {on_error}; }}; }}',
-        f'install -d -m 0750 -o root -g mssql {SYNC_ROOT} "$R"',
+        'install -d -m 0750 -o root -g mssql "$S" "$R"',
+        'exec 9> "$S/.load.lock"',  # one load at a time, also across a controller restart mid-load
+        f"flock -w {LOCK_WAIT_S} 9 || fail BOX_BUSY",
         'rm -rf -- "$D"',
         "trap 'rm -rf -- \"$D\"' EXIT",
         'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"',
