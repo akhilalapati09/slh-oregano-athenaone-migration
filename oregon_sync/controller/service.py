@@ -98,6 +98,10 @@ class StateStorePort(Protocol):
 
     def set_patients(self, items: Iterable[PatientState]) -> None: ...
 
+    def get_mark(self, name: str) -> str | None: ...
+
+    def set_mark(self, name: str, value: str, expected: str | None) -> None: ...
+
     def get_active_run_id(self) -> str | None: ...
 
     def set_active_run_id(self, run_id: str | None, expected: str | None) -> None: ...
@@ -204,10 +208,47 @@ class Controller:
 
     # ---- the loop ---------------------------------------------------------------------------------------------------------
 
-    def _load(self) -> tuple[Run, list[Batch]] | None:
+    def _active_run(self) -> Run | None:
         run_id = self._state.get_active_run_id()
-        run = self._state.get_run(run_id) if run_id is not None else None
+        return self._state.get_run(run_id) if run_id is not None else None
+
+    def _load(self) -> tuple[Run, list[Batch]] | None:
+        run = self._active_run()
         return (run, self._state.batches(run.run_id)) if run is not None else None
+
+    def run_forever(self, stop: Callable[[], bool]) -> int:
+        """resume(), then tick() until stop(): 0 stopped, 3 agent silent, 1 unexpected error (logged by class name; ECS restarts
+        the task and the stored state carries on)."""
+        try:
+            self.resume()
+            while not stop():
+                code = self.tick()
+                if code is not None:
+                    return code
+        except Exception as exc:  # noqa: BLE001 - class name only (messages can quote data); the exit code reports it
+            log.error("controller_stopped code=%s", type(exc).__name__)
+            return 1
+        return 0
+
+    def resume(self) -> None:
+        """A run left agent_unavailable goes back to what it was doing with a fresh silence clock; its outstanding command ids are
+        kept, so the same-id re-sends and the agent's journal make the resume idempotent."""
+        run = self._active_run()
+        if run is None or run.status != "agent_unavailable":
+            return
+        status = "extracting" if set(BOOTSTRAP_KINDS) <= set(run.bootstrap_done) else "planning"
+        self._state.put_run(bump(replace(run, status=status, last_result_at=self._now())), run.version)
+        log.info("run_resumed run=%s status=%s", run.run_id, status)
+
+    def commit_marks(self, run: Run) -> None:
+        """Called by the stage that completes the run's load (M5/M6): writes each pending mark compare-and-set; the EHR watermark
+        never moves backwards (same fixed ISO format, so the larger string is the later time)."""
+        for name, value in sorted(run.pending_marks.items()):
+            current = self._state.get_mark(name)
+            if current == value or (name == "ehr" and current is not None and current > value):
+                continue
+            self._state.set_mark(name, value, current)
+            log.info("mark_committed run=%s mark=%s", run.run_id, name)
 
     def tick(self) -> int | None:
         """One iteration: apply the waiting results, then move the active run on. Returns an exit code to stop with, else None."""
@@ -319,6 +360,11 @@ class Controller:
     def _advance(self, run: Run, batches: list[Batch]) -> int | None:
         now = self._now()
         try:
+            outstanding = len(run.bootstrap) + planner.outstanding(batches)
+            if run.status in WORKING and outstanding and now - run.last_result_at >= AGENT_SILENT_S:
+                self._set_status(run, "agent_unavailable")  # marks untouched: they move only when a load completes
+                log.error("agent_silent run=%s outstanding=%d silent_s=%d", run.run_id, outstanding, now - run.last_result_at)
+                return 3
             if run.status == "planning" and run.bootstrap and now - run.bootstrap_sent_at > planner.RESEND_AFTER_S:
                 self._resend_bootstrap(run, now)
             elif run.status == "extracting":

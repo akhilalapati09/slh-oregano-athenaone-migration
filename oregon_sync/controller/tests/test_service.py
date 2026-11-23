@@ -595,3 +595,135 @@ def test_without_a_stage_the_run_waits_in_loading_and_logs_once(env, caplog):
         ctl.tick()
     assert run_of(env).status == "loading"
     assert sum("no_stage_configured" in r.getMessage() for r in caplog.records) == 1
+
+
+# ---- liveness and resume ------------------------------------------------------------------------------------------------------
+
+OLD_MARKS = {"ehr": "2026-11-01T00:00:00", "pm": "R20261101000000"}
+
+
+def test_agent_silent_marks_unavailable_and_keeps_watermark(env):
+    env.state.marks = dict(OLD_MARKS)
+    ctl = bootstrap(env)                         # extract commands outstanding, the agent goes quiet
+    sent = len(env.queue.sent)
+    env.clock.t += svc.AGENT_SILENT_S
+    assert ctl.tick() == 3
+    run = run_of(env)
+    assert run.status == "agent_unavailable"
+    assert env.state.marks == OLD_MARKS           # both marks exactly as they were
+    assert run.pending_marks == {"pm": run.run_id, "ehr": WATERMARK}
+    assert len(env.queue.sent) == sent           # nothing sent once the agent is judged silent
+
+
+def test_agent_not_silent_before_threshold(env):
+    ctl = bootstrap(env)
+    env.clock.t += svc.AGENT_SILENT_S - 1
+    assert ctl.tick() is None
+    assert run_of(env).status == "extracting"
+
+
+def test_agent_silent_during_bootstrap(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    env.clock.t += svc.AGENT_SILENT_S
+    assert ctl.tick() == 3
+    assert run_of(env).status == "agent_unavailable"
+
+
+def test_silence_not_judged_without_outstanding_commands(env):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()                                   # loading: nothing outstanding
+    env.clock.t += 10 * svc.AGENT_SILENT_S
+    assert ctl.tick() is None
+    assert run_of(env).status == "loading"
+
+
+def test_resume_from_agent_unavailable_keeps_command_ids(env):
+    ctl = bootstrap(env)
+    batch = env.state.batches(run_of(env).run_id)[0]
+    env.clock.t += svc.AGENT_SILENT_S
+    assert ctl.tick() == 3
+    restarted = env.controller()
+    restarted.resume()
+    run = run_of(env)
+    assert run.status == "extracting" and run.last_result_at == env.clock.t
+    sent = len(env.queue.sent)
+    assert restarted.tick() is None
+    resent = env.queue.sent[sent:]
+    assert {c.command_id for c in resent} == set(batch.command_ids.values())   # same ids: idempotent through the journal
+    env.agent.answer()
+    restarted.tick()
+    assert run_of(env).status == "loading"
+
+
+def test_resume_during_bootstrap_goes_back_to_planning(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    ids = dict(run_of(env).bootstrap)
+    env.clock.t += svc.AGENT_SILENT_S
+    assert ctl.tick() == 3
+    restarted = env.controller()
+    restarted.resume()
+    assert run_of(env).status == "planning"
+    restarted.tick()
+    assert {c.command_id: c.kind for c in env.queue.sent[4:]} == ids
+
+
+def test_resume_leaves_other_runs_alone(env):
+    ctl = bootstrap(env)
+    before = run_of(env)
+    ctl.resume()
+    assert run_of(env) == before
+
+
+# ---- run_forever --------------------------------------------------------------------------------------------------------------
+
+def test_run_forever_returns_3_when_agent_silent(env):
+    ctl = bootstrap(env)
+    env.clock.t += svc.AGENT_SILENT_S
+    assert ctl.run_forever(lambda: False) == 3
+
+
+def test_run_forever_stops_on_request(env):
+    ctl = env.controller()
+    stops = iter([False, False, True])
+    assert ctl.run_forever(lambda: next(stops)) == 0
+    assert env.queue.receives == 2
+
+
+def test_run_forever_resumes_first(env):
+    ctl = bootstrap(env)
+    env.clock.t += svc.AGENT_SILENT_S
+    ctl.tick()
+    assert env.controller().run_forever(lambda: True) == 0
+    assert run_of(env).status == "extracting"
+
+
+def test_run_forever_logs_class_name_and_returns_1(env, caplog):
+    def broken(max_messages, wait_s):
+        raise ValueError("PMX900001 leaked text")
+
+    env.queue.receive = broken
+    with caplog.at_level("INFO", logger="oregon_sync.controller.service"):
+        assert env.controller().run_forever(lambda: False) == 1
+    text = caplog.text
+    assert "ValueError" in text and "PMX" not in text
+
+
+# ---- marks --------------------------------------------------------------------------------------------------------------------
+
+def test_commit_marks_writes_pending_marks(env):
+    ctl = bootstrap(env)
+    ctl.commit_marks(run_of(env))
+    assert env.state.marks == {"pm": run_of(env).run_id, "ehr": WATERMARK}
+    ctl.commit_marks(run_of(env))                # idempotent
+    assert env.state.marks == {"pm": run_of(env).run_id, "ehr": WATERMARK}
+
+
+def test_commit_marks_never_moves_ehr_watermark_backwards(env):
+    later = "2026-12-01T00:00:00"
+    env.state.marks = {"ehr": later, "pm": "R20261101000000"}
+    ctl = bootstrap(env)
+    ctl.commit_marks(run_of(env))
+    assert env.state.marks == {"ehr": later, "pm": run_of(env).run_id}
