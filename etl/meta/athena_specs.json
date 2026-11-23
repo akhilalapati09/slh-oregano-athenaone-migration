@@ -1,0 +1,971 @@
+{
+ "Demographicsmatch": {
+  "headers": [
+   "Patient ID",
+   "Last Name",
+   "First Name",
+   "Middle Name",
+   "Name Suffix",
+   "Previous Last Name",
+   "Previous First Name",
+   "Legal Sex",
+   "DOB",
+   "SSN",
+   "Address",
+   "Address Line 2",
+   "City",
+   "State or Province",
+   "Zip Code",
+   "Country",
+   "Home Phone",
+   "Work Phone",
+   "Mobile Phone",
+   "Contact Preference",
+   "Provider Group",
+   "Sexual Orientation",
+   "Gender Identity",
+   "Assigned Sex at Birth",
+   "First Name Used",
+   "Preferred Pronouns",
+   "Homeless",
+   "Agricultural Worker",
+   "Veteran Status",
+   "Public Housing",
+   "School Based",
+   "Homeless type",
+   "Agricultural worker type",
+   "Unconfirmed family size",
+   "Unconfirmed family size declined",
+   "Unconfirmed pay period",
+   "Unconfirmed income per pay period",
+   "Unconfirmed income declined",
+   "Registration Department",
+   "Primary Department",
+   "Registration Date",
+   "Usual Provider",
+   "Race",
+   "Race2",
+   "Race3",
+   "Ethnicity 1",
+   "Primary Language",
+   "Marital Status",
+   "Referral Source",
+   "Patient Status",
+   "Employer name",
+   "Employer ID",
+   "Employer phone",
+   "Employer Address",
+   "Employer City",
+   "Employer State",
+   "Employer ZIP",
+   "Patient Relationship to Guarantor",
+   "Guarantor Last Name",
+   "Guarantor First Name",
+   "Guarantor Middle Init./Name",
+   "Guarantor Name Suffix",
+   "Guarantor DOB",
+   "Guarantor SSN",
+   "Guarantor Address",
+   "Guarantor Address Line 2",
+   "Guarantor City",
+   "Guarantor State",
+   "Guarantor ZIP",
+   "Guarantor Phone",
+   "Guarantor Employer Name",
+   "Guardian Last Name",
+   "Guardian First Name",
+   "Guardian Middle Init./Name",
+   "Guardian Name Suffix",
+   "Emergency Contact Name",
+   "Emergency Contact Relationship",
+   "Emergency Contact Phone",
+   "Emergency Contact Mobile Phone",
+   "Email",
+   "Notes",
+   "Deceased Date",
+   "Homebound",
+   "Notice of Privacy Given",
+   "Date Notice of Privacy Given",
+   "Release of Billing Information",
+   "Effective Date of Release of Billing Information",
+   "Assignment of Benefits",
+   "Effective Date of Assignment of Benefits",
+   "Record Number Category 1",
+   "Client Record Number 1"
+  ],
+  "columns": {
+   "Patient ID": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Last Name": {
+    "requirement": "Required",
+    "max_len": 60
+   },
+   "First Name": {
+    "requirement": "Required",
+    "max_len": 35
+   },
+   "Middle Name": {
+    "requirement": "Recommended",
+    "max_len": 25
+   },
+   "Name Suffix": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Previous Last Name": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "Previous First Name": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "Legal Sex": {
+    "requirement": null,
+    "max_len": null
+   },
+   "DOB": {
+    "requirement": "Required",
+    "max_len": 10
+   },
+   "SSN": {
+    "requirement": "Recommended",
+    "max_len": 13
+   },
+   "Address": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "Address Line 2": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "City": {
+    "requirement": "Recommended",
+    "max_len": 30
+   },
+   "State or Province": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Zip Code": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Country": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Home Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Work Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Mobile Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Contact Preference": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Provider Group": {
+    "requirement": "Conditionally Required",
+    "max_len": null
+   },
+   "Sexual Orientation": {
+    "requirement": null,
+    "max_len": 50
+   },
+   "Gender Identity": {
+    "requirement": null,
+    "max_len": 75
+   },
+   "Assigned Sex at Birth": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "First Name Used": {
+    "requirement": null,
+    "max_len": 35
+   },
+   "Preferred Pronouns": {
+    "requirement": null,
+    "max_len": 30
+   },
+   "Homeless": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Agricultural Worker": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Veteran Status": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Public Housing": {
+    "requirement": null,
+    "max_len": null
+   },
+   "School Based": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Homeless type": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Agricultural worker type": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Unconfirmed family size": {
+    "requirement": null,
+    "max_len": 2
+   },
+   "Unconfirmed family size declined": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Unconfirmed pay period": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Unconfirmed income per pay period": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Unconfirmed income declined": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Registration Department": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Primary Department": {
+    "requirement": "Recommended",
+    "max_len": 12
+   },
+   "Registration Date": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Usual Provider": {
+    "requirement": "Recommended",
+    "max_len": 12
+   },
+   "Race": {
+    "requirement": "Recommended",
+    "max_len": 12
+   },
+   "Race2": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Race3": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Ethnicity 1": {
+    "requirement": "Recommended",
+    "max_len": 12
+   },
+   "Primary Language": {
+    "requirement": "Recommended",
+    "max_len": 12
+   },
+   "Marital Status": {
+    "requirement": "Recommended",
+    "max_len": 1
+   },
+   "Referral Source": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Patient Status": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Employer name": {
+    "requirement": null,
+    "max_len": 100
+   },
+   "Employer ID": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Employer phone": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Employer Address": {
+    "requirement": null,
+    "max_len": 50
+   },
+   "Employer City": {
+    "requirement": null,
+    "max_len": 30
+   },
+   "Employer State": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Employer ZIP": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Patient Relationship to Guarantor": {
+    "requirement": "Recommended",
+    "max_len": 12
+   },
+   "Guarantor Last Name": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "Guarantor First Name": {
+    "requirement": "Recommended",
+    "max_len": 35
+   },
+   "Guarantor Middle Init./Name": {
+    "requirement": null,
+    "max_len": 25
+   },
+   "Guarantor Name Suffix": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Guarantor DOB": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Guarantor SSN": {
+    "requirement": "Recommended",
+    "max_len": 13
+   },
+   "Guarantor Address": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "Guarantor Address Line 2": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "Guarantor City": {
+    "requirement": "Recommended",
+    "max_len": 30
+   },
+   "Guarantor State": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Guarantor ZIP": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Guarantor Phone": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Guarantor Employer Name": {
+    "requirement": null,
+    "max_len": 100
+   },
+   "Guardian Last Name": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "Guardian First Name": {
+    "requirement": null,
+    "max_len": 35
+   },
+   "Guardian Middle Init./Name": {
+    "requirement": null,
+    "max_len": 25
+   },
+   "Guardian Name Suffix": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Emergency Contact Name": {
+    "requirement": null,
+    "max_len": 50
+   },
+   "Emergency Contact Relationship": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Emergency Contact Phone": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Emergency Contact Mobile Phone": {
+    "requirement": null,
+    "max_len": 20
+   },
+   "Email": {
+    "requirement": "Recommended",
+    "max_len": 50
+   },
+   "Notes": {
+    "requirement": null,
+    "max_len": 4000
+   },
+   "Deceased Date": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Homebound": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Notice of Privacy Given": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Date Notice of Privacy Given": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Release of Billing Information": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Effective Date of Release of Billing Information": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Assignment of Benefits": {
+    "requirement": null,
+    "max_len": 1
+   },
+   "Effective Date of Assignment of Benefits": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Record Number Category 1": {
+    "requirement": "Recommended",
+    "max_len": 50
+   },
+   "Client Record Number 1": {
+    "requirement": "Recommended",
+    "max_len": 50
+   }
+  }
+ },
+ "Patientinsurance": {
+  "headers": [
+   "Patient ID",
+   "Last Name",
+   "First Name",
+   "Middle Name",
+   "Legal Sex",
+   "DOB",
+   "SSN",
+   "Home Phone",
+   "Work Phone",
+   "Mobile Phone",
+   "Address",
+   "Address Line 2",
+   "City",
+   "State",
+   "ZIP Code",
+   "Record Number Category 1",
+   "Client Record Number 1",
+   "Provider Group",
+   "Insurance Type",
+   "athena Insurance Package ID",
+   "Insurance Company Name",
+   "Insurance Company ID",
+   "Insurance Company Address 1",
+   "Insurance Company Address 2",
+   "Insurance Company City",
+   "Insurance Company State",
+   "Insurance Company Zip",
+   "Insurance Plan Name",
+   "Insurance Plan ID",
+   "Insurance Member ID",
+   "Policy / Group Number",
+   "Policy Issue Date",
+   "Policy Expiration Date",
+   "Policy Notes",
+   "Patient's Relationship to Policy Holder",
+   "Policy Holder Last Name",
+   "Policy Holder First Name",
+   "Policy Holder Middle Initial",
+   "Policy Holder Suffix",
+   "Policy Holder Sex",
+   "Policy Holder DOB",
+   "Policy Holder SSN",
+   "Policy Holder Address",
+   "Policy Holder Address Line 2",
+   "Policy Holder City",
+   "Policy Holder State",
+   "Policy Holder Zip",
+   "Cancel Y/N",
+   "Cancellation Notes",
+   "Patient Insurance ID"
+  ],
+  "columns": {
+   "Patient ID": {
+    "requirement": "Conditionally Required",
+    "max_len": 12
+   },
+   "Last Name": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "First Name": {
+    "requirement": "Recommended",
+    "max_len": 35
+   },
+   "Middle Name": {
+    "requirement": "Recommended",
+    "max_len": 25
+   },
+   "Legal Sex": {
+    "requirement": null,
+    "max_len": null
+   },
+   "DOB": {
+    "requirement": "Required",
+    "max_len": 10
+   },
+   "SSN": {
+    "requirement": "Recommended",
+    "max_len": 13
+   },
+   "Home Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Work Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Mobile Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Address": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "Address Line 2": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "City": {
+    "requirement": "Recommended",
+    "max_len": 30
+   },
+   "State": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "ZIP Code": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Record Number Category 1": {
+    "requirement": "Recommended",
+    "max_len": 50
+   },
+   "Client Record Number 1": {
+    "requirement": "Recommended",
+    "max_len": 50
+   },
+   "Provider Group": {
+    "requirement": "Conditionally Required",
+    "max_len": null
+   },
+   "Insurance Type": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "athena Insurance Package ID": {
+    "requirement": "Conditionally Required",
+    "max_len": 200
+   },
+   "Insurance Company Name": {
+    "requirement": "Conditionally Required",
+    "max_len": 200
+   },
+   "Insurance Company ID": {
+    "requirement": "Recommended",
+    "max_len": 200
+   },
+   "Insurance Company Address 1": {
+    "requirement": "Conditionally Required",
+    "max_len": 100
+   },
+   "Insurance Company Address 2": {
+    "requirement": "Recommended",
+    "max_len": 100
+   },
+   "Insurance Company City": {
+    "requirement": "Conditionally Required",
+    "max_len": 30
+   },
+   "Insurance Company State": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Insurance Company Zip": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Insurance Plan Name": {
+    "requirement": "Conditionally Required",
+    "max_len": 200
+   },
+   "Insurance Plan ID": {
+    "requirement": "Recommended",
+    "max_len": 200
+   },
+   "Insurance Member ID": {
+    "requirement": "Required",
+    "max_len": 25
+   },
+   "Policy / Group Number": {
+    "requirement": null,
+    "max_len": 30
+   },
+   "Policy Issue Date": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Policy Expiration Date": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Policy Notes": {
+    "requirement": null,
+    "max_len": 1000
+   },
+   "Patient's Relationship to Policy Holder": {
+    "requirement": "Required",
+    "max_len": 80
+   },
+   "Policy Holder Last Name": {
+    "requirement": "Conditionally Required",
+    "max_len": 100
+   },
+   "Policy Holder First Name": {
+    "requirement": "Conditionally Required",
+    "max_len": 35
+   },
+   "Policy Holder Middle Initial": {
+    "requirement": null,
+    "max_len": 25
+   },
+   "Policy Holder Suffix": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Policy Holder Sex": {
+    "requirement": "Recommended",
+    "max_len": 1
+   },
+   "Policy Holder DOB": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Policy Holder SSN": {
+    "requirement": null,
+    "max_len": 9
+   },
+   "Policy Holder Address": {
+    "requirement": null,
+    "max_len": 100
+   },
+   "Policy Holder Address Line 2": {
+    "requirement": null,
+    "max_len": 100
+   },
+   "Policy Holder City": {
+    "requirement": null,
+    "max_len": 30
+   },
+   "Policy Holder State": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Policy Holder Zip": {
+    "requirement": null,
+    "max_len": 10
+   },
+   "Cancel Y/N": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Cancellation Notes": {
+    "requirement": null,
+    "max_len": 400
+   },
+   "Patient Insurance ID": {
+    "requirement": "Conditionally Required",
+    "max_len": 12
+   }
+  }
+ },
+ "Appointment": {
+  "headers": [
+   "Patient ID",
+   "Last Name",
+   "First Name",
+   "Middle Name",
+   "Legal Sex",
+   "DOB",
+   "SSN",
+   "Address",
+   "Address Line 2",
+   "City",
+   "State or Province",
+   "Zip Code",
+   "Country",
+   "Home Phone",
+   "Work Phone",
+   "Mobile Phone",
+   "Department",
+   "Provider Name",
+   "Appointment Type",
+   "Appointment Date",
+   "Start Time",
+   "Duration",
+   "Slot Length",
+   "Notes",
+   "Appointment Cancel Reason",
+   "Record Number Category",
+   "Client Record Number",
+   "Appointment Record Number Category 1",
+   "Appointment Record Number 1",
+   "Show Notes on Schedule"
+  ],
+  "columns": {
+   "Patient ID": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Last Name": {
+    "requirement": "Required",
+    "max_len": 60
+   },
+   "First Name": {
+    "requirement": "Required",
+    "max_len": 35
+   },
+   "Middle Name": {
+    "requirement": "Recommended",
+    "max_len": 25
+   },
+   "Legal Sex": {
+    "requirement": null,
+    "max_len": null
+   },
+   "DOB": {
+    "requirement": "Required",
+    "max_len": 10
+   },
+   "SSN": {
+    "requirement": "Recommended",
+    "max_len": 13
+   },
+   "Address": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "Address Line 2": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "City": {
+    "requirement": "Recommended",
+    "max_len": 30
+   },
+   "State or Province": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Zip Code": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Country": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Home Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Work Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Mobile Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Department": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Provider Name": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Appointment Type": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Appointment Date": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Start Time": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Duration": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Slot Length": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Notes": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Appointment Cancel Reason": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Record Number Category": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Client Record Number": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Appointment Record Number Category 1": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Appointment Record Number 1": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Show Notes on Schedule": {
+    "requirement": null,
+    "max_len": null
+   }
+  }
+ },
+ "Clientrecordnumber": {
+  "headers": [
+   "Patient ID",
+   "Last Name",
+   "First Name",
+   "Middle Name",
+   "Legal Sex",
+   "DOB",
+   "SSN",
+   "Address",
+   "Address Line 2",
+   "City",
+   "State",
+   "ZIP Code",
+   "Home Phone",
+   "Work Phone",
+   "Mobile Phone",
+   "Provider Group",
+   "Record Number Category",
+   "Client Record Number"
+  ],
+  "columns": {
+   "Patient ID": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Last Name": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "First Name": {
+    "requirement": "Recommended",
+    "max_len": 35
+   },
+   "Middle Name": {
+    "requirement": "Recommended",
+    "max_len": 25
+   },
+   "Legal Sex": {
+    "requirement": null,
+    "max_len": null
+   },
+   "DOB": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "SSN": {
+    "requirement": "Recommended",
+    "max_len": 13
+   },
+   "Address": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "Address Line 2": {
+    "requirement": null,
+    "max_len": 60
+   },
+   "City": {
+    "requirement": "Recommended",
+    "max_len": 30
+   },
+   "State": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "ZIP Code": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Home Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Work Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Mobile Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Provider Group": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Record Number Category": {
+    "requirement": "Required",
+    "max_len": null
+   },
+   "Client Record Number": {
+    "requirement": "Required",
+    "max_len": null
+   }
+  }
+ }
+}

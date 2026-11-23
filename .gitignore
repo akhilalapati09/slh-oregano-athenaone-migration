@@ -16,3 +16,8 @@ config.json
 agent_config.json
 dist/
 Exports/
+
+# reference / dictionary CSVs of the ETL are code inputs, not data
+!etl/meta/**/*.csv
+!etl/meta/*.csv
+!etl/ref/**/*.csv

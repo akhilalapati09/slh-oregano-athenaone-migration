@@ -1,0 +1,230 @@
+﻿athena_file,order,athena_column,pm_table,pm_field,transformation,status
+Demographicsmatch,1,Patient ID,,,Blank - athena assigns it,blank
+Demographicsmatch,2,Last Name,PatientProfile,Last,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,3,First Name,PatientProfile,First,"Trim, cut to athena length (35)",mapped
+Demographicsmatch,4,Middle Name,PatientProfile,Middle,"Trim, cut to athena length (25)",mapped
+Demographicsmatch,5,Name Suffix,PatientProfile,Suffix,"Trim, cut to athena length (10)",mapped
+Demographicsmatch,6,Previous Last Name,PatientProfile,PreviousLastName,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,7,Previous First Name,PatientProfile,PreviousFirstName,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,8,Legal Sex,PatientProfile,Sex,Kept only if M / F / U,mapped
+Demographicsmatch,9,DOB,PatientProfile,Birthdate,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,10,SSN,PatientProfile,SSN,Digits only; must be 9 digits; placeholders 000000000/999999999/123456789 blanked,mapped
+Demographicsmatch,11,Address,PatientProfile,Address1,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,12,Address Line 2,PatientProfile,Address2,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,13,City,PatientProfile,City,"Trim, cut to athena length (30)",mapped
+Demographicsmatch,14,State or Province,PatientProfile,State,"Trim; kept only if 2 letters, upper-cased (R-STATE)",mapped
+Demographicsmatch,15,Zip Code,PatientProfile,Zip,"Dashes, spaces and line breaks removed (R-ZIP)",mapped
+Demographicsmatch,16,Country,PatientProfile,Country,Trim,mapped
+Demographicsmatch,17,Home Phone,PatientProfile,Phone1..3 where Phone?Type = Home*,"Punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
+Demographicsmatch,18,Work Phone,PatientProfile,Phone1..3 where Phone?Type = Work*/Business*/Office*,Same phone rule,mapped
+Demographicsmatch,19,Mobile Phone,PatientProfile,Phone1..3 where Phone?Type = Cell*/Mobile*,Same phone rule,mapped
+Demographicsmatch,20,Contact Preference,PatientProfile -> MedLists,ContactByMId -> Description,Portal->Portal; Cell/Mobile->Mobile Phone; Work->Work Phone; Home/Phone->Home Phone; Mail->Mail; else blank,mapped
+Demographicsmatch,21,Provider Group,,,Blank - set in athena import parameters,blank
+Demographicsmatch,22,Sexual Orientation,PatientProfile -> MedLists,SexualOrientationID -> Description,Kept only if one of athena's 6 values,mapped
+Demographicsmatch,23,Gender Identity,PatientProfile -> MedLists,GenderIdentityID -> Description,Kept only if one of athena's 9 values,mapped
+Demographicsmatch,24,Assigned Sex at Birth,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,25,First Name Used,PatientProfile,Nickname,"Trim, cut to athena length (35)",mapped
+Demographicsmatch,26,Preferred Pronouns,PatientProfile -> MedLists,PronounMId -> Description,"he/him, she/her, they/them; else blank",mapped
+Demographicsmatch,27,Homeless,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,28,Agricultural Worker,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,29,Veteran Status,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,30,Public Housing,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,31,School Based,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,32,Homeless type,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,33,Agricultural worker type,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,34,Unconfirmed family size,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,35,Unconfirmed family size declined,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,36,Unconfirmed pay period,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,37,Unconfirmed income per pay period,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,38,Unconfirmed income declined,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,39,Registration Department,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,40,Primary Department,PatientProfile -> DoctorFacility,FacilityId -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+Demographicsmatch,41,Registration Date,PatientProfile,Created,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,42,Usual Provider,PatientProfile -> DoctorFacility,PrimaryCareDoctorId (else DoctorId) -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+Demographicsmatch,43,Race,PatientRace -> MedLists,1st PatientRaceMid -> Description (fallback PatientProfile.RaceMId),PM description - check vs athena list,mapped
+Demographicsmatch,44,Race2,PatientRace -> MedLists,2nd PatientRaceMid -> Description,PM description - check vs athena list,mapped
+Demographicsmatch,45,Race3,PatientRace -> MedLists,3rd PatientRaceMid -> Description,PM description - check vs athena list,mapped
+Demographicsmatch,46,Ethnicity 1,PatientProfile -> MedLists,EthnicityMId -> Description,PM description - check vs athena list,mapped
+Demographicsmatch,47,Primary Language,PatientProfile -> Language / MedLists,LanguageId -> ShortDescription (fallback PrefLanguageMId),PM description - check vs athena list,mapped
+Demographicsmatch,48,Marital Status,PatientProfile -> MedLists,MaritalStatusMId -> Description,"Div->D, Mar->M, Sing->S, Wid->W, Sep->X, Partner->P, Unk->U",mapped
+Demographicsmatch,49,Referral Source,PatientProfile -> MedLists,ReferenceSourceMId -> Description,PM description - NEEDS CROSSWALK,needs crosswalk
+Demographicsmatch,50,Patient Status,PatientProfile -> MedLists,PatientStatusMId -> Description (fallback pstatus),"Active->active; Inactive/Deceased->inactive; pstatus A->active, I/X->inactive",mapped
+Demographicsmatch,51,Employer name,Employer,Name (via PatientProfile.EmployerId),"Trim, cut to athena length (100)",mapped
+Demographicsmatch,52,Employer ID,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,53,Employer phone,Employer,Phone1..2 (first non-fax),Same phone rule,mapped
+Demographicsmatch,54,Employer Address,Employer,Address1,"Trim, cut to athena length (50)",mapped
+Demographicsmatch,55,Employer City,Employer,City,"Trim, cut to athena length (30)",mapped
+Demographicsmatch,56,Employer State,Employer,State,"2 letters upper-cased, else blank",mapped
+Demographicsmatch,57,Employer ZIP,Employer,Zip,Dashes removed (10),mapped
+Demographicsmatch,58,Patient Relationship to Guarantor,PatientProfile -> MedLists,"PatientSameAsGuarantor, PatientRelationToGuarantorMId -> Description",Self / Spouse / Grandparent / Child / Other; no guarantor -> blank,mapped
+Demographicsmatch,59,Guarantor Last Name,Guarantor,Last (via PatientProfile.GuarantorId),"Trim, cut to athena length (60)",mapped
+Demographicsmatch,60,Guarantor First Name,Guarantor,First,"Trim, cut to athena length (35)",mapped
+Demographicsmatch,61,Guarantor Middle Init./Name,Guarantor,Middle,"Trim, cut to athena length (25)",mapped
+Demographicsmatch,62,Guarantor Name Suffix,Guarantor,Suffix,"Trim, cut to athena length (10)",mapped
+Demographicsmatch,63,Guarantor DOB,Guarantor,Birthdate,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,64,Guarantor SSN,Guarantor,SSN,Same SSN rule,mapped
+Demographicsmatch,65,Guarantor Address,Guarantor,Address1,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,66,Guarantor Address Line 2,Guarantor,Address2,"Trim, cut to athena length (60)",mapped
+Demographicsmatch,67,Guarantor City,Guarantor,City,"Trim, cut to athena length (30)",mapped
+Demographicsmatch,68,Guarantor State,Guarantor,State,"2 letters upper-cased, else blank",mapped
+Demographicsmatch,69,Guarantor ZIP,Guarantor,Zip,Dashes removed (10),mapped
+Demographicsmatch,70,Guarantor Phone,Guarantor,Phone1..3,"Home, else mobile, else any non-fax; phone rule",mapped
+Demographicsmatch,71,Guarantor Employer Name,Guarantor -> Employer,EmployerId -> Name,"Trim, cut to athena length (100)",mapped
+Demographicsmatch,72,Guardian Last Name,PatientRelationship -> PatientContacts,"Last (Type 5, IsGuardian = Y, first by ListOrder)","Trim, cut to athena length (60)",mapped
+Demographicsmatch,73,Guardian First Name,PatientRelationship -> PatientContacts,First (same guardian),"Trim, cut to athena length (35)",mapped
+Demographicsmatch,74,Guardian Middle Init./Name,PatientRelationship -> PatientContacts,Middle (same guardian),"Trim, cut to athena length (25)",mapped
+Demographicsmatch,75,Guardian Name Suffix,PatientRelationship -> PatientContacts,Suffix (same guardian),"Trim, cut to athena length (10)",mapped
+Demographicsmatch,76,Emergency Contact Name,PatientRelationship -> PatientContacts,"First + ' ' + Last (Type 5, IsEmergencyContact = Y)",Trim (50),mapped
+Demographicsmatch,77,Emergency Contact Relationship,PatientRelationship -> MedLists,RelationshipTypeMId -> Description,SPOUSE / GUARDIAN / PARENT / CHILD / SIBLING / COUSIN / FRIEND / OTHER,mapped
+Demographicsmatch,78,Emergency Contact Phone,PatientContacts,Phone1..3,"Home, else work, else any; phone rule",mapped
+Demographicsmatch,79,Emergency Contact Mobile Phone,PatientContacts,Phone1..3 where type Cell*/Mobile*,Phone rule,mapped
+Demographicsmatch,80,Email,PatientProfile,EMailAddress,"Trim, cut to athena length (50)",mapped
+Demographicsmatch,81,Notes,PatientProfile,ProfileNotes,"Line breaks/tabs -> spaces, cut to 4000",mapped
+Demographicsmatch,82,Deceased Date,PatientProfile,DeathDate,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,83,Homebound,,,Blank - no PM source / set in athena,blank
+Demographicsmatch,84,Notice of Privacy Given,PatientProfile -> MedLists,PrivacyPolicyAcknowledgementMId -> Description,"Y if starts with Y or contains 'Acknowledg', else blank",mapped
+Demographicsmatch,85,Date Notice of Privacy Given,PatientProfile,PrivacyPolicyAcknowledgementDate,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,86,Release of Billing Information,PatientProfile -> MedLists,ReleaseOfInformationIndicatorMId -> Description / ReleaseInfo,Y if starts with Y or flag set,mapped
+Demographicsmatch,87,Effective Date of Release of Billing Information,PatientProfile,ReleaseOfInformationIndicatorDate,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,88,Assignment of Benefits,PatientProfile -> MedLists,BenefitAssignmentMId -> Description,Y if starts with Y,mapped
+Demographicsmatch,89,Effective Date of Assignment of Benefits,PatientProfile,BenefitAssignmentDate,Date -> MM/DD/YYYY,mapped
+Demographicsmatch,90,Record Number Category 1,(constant),@RecordCategory = 'Legacy Patient ID',Patient match key - athena custom field Legacy Patient ID,mapped
+Demographicsmatch,91,Client Record Number 1,PatientProfile,PatientId,Patient match key,mapped
+Patientinsurance,1,Patient ID,,,Blank - athena assigns it,blank
+Patientinsurance,2,Last Name,PatientProfile,Last,"Trim, cut to athena length (60)",mapped
+Patientinsurance,3,First Name,PatientProfile,First,"Trim, cut to athena length (35)",mapped
+Patientinsurance,4,Middle Name,PatientProfile,Middle,"Trim, cut to athena length (25)",mapped
+Patientinsurance,5,Legal Sex,PatientProfile,Sex,Kept only if M / F / U,mapped
+Patientinsurance,6,DOB,PatientProfile,Birthdate,Date -> MM/DD/YYYY,mapped
+Patientinsurance,7,SSN,PatientProfile,SSN,Digits only; must be 9 digits; placeholders 000000000/999999999/123456789 blanked,mapped
+Patientinsurance,8,Home Phone,PatientProfile,Phone1..3 where Phone?Type = Home*,"Punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
+Patientinsurance,9,Work Phone,PatientProfile,Phone1..3 where Phone?Type = Work*/Business*/Office*,Same phone rule,mapped
+Patientinsurance,10,Mobile Phone,PatientProfile,Phone1..3 where Phone?Type = Cell*/Mobile*,Same phone rule,mapped
+Patientinsurance,11,Address,PatientProfile,Address1,"Trim, cut to athena length (60)",mapped
+Patientinsurance,12,Address Line 2,PatientProfile,Address2,"Trim, cut to athena length (60)",mapped
+Patientinsurance,13,City,PatientProfile,City,"Trim, cut to athena length (30)",mapped
+Patientinsurance,14,State,PatientProfile,State,"2 letters upper-cased, else blank",mapped
+Patientinsurance,15,ZIP Code,PatientProfile,Zip,Dashes removed (10),mapped
+Patientinsurance,16,Record Number Category 1,(constant),@RecordCategory = 'Legacy Patient ID',Patient match key - athena custom field Legacy Patient ID,mapped
+Patientinsurance,17,Client Record Number 1,PatientProfile,PatientId,Patient match key,mapped
+Patientinsurance,18,Provider Group,,,Blank - set in athena import parameters,blank
+Patientinsurance,19,Insurance Type,PatientInsurance -> MedLists,"InsurancePolicyTypesMId -> Description, OrderForClaims","Mental / Dental from policy type; else OrderForClaims 1->Primary, 2->Secondary; 3+ dropped",mapped
+Patientinsurance,20,athena Insurance Package ID,InsuranceCarriers -> ref.crosswalk,Name -> carrier_package athena value,Carrier crosswalk; blank until mapped - NEEDS CROSSWALK,needs crosswalk
+Patientinsurance,21,Insurance Company Name,,,Blank - carrier name is sent as Plan Name (confirm),blank
+Patientinsurance,22,Insurance Company ID,InsuranceCarriers,ECSPayorId,Trim (200) - electronic payer ID,mapped
+Patientinsurance,23,Insurance Company Address 1,InsuranceCarriers,Address1,"Trim, cut to athena length (100)",mapped
+Patientinsurance,24,Insurance Company Address 2,InsuranceCarriers,Address2,"Trim, cut to athena length (100)",mapped
+Patientinsurance,25,Insurance Company City,InsuranceCarriers,City,"Trim, cut to athena length (30)",mapped
+Patientinsurance,26,Insurance Company State,InsuranceCarriers,State,"2 letters upper-cased, else blank",mapped
+Patientinsurance,27,Insurance Company Zip,InsuranceCarriers,Zip,Dashes/spaces removed (10),mapped
+Patientinsurance,28,Insurance Plan Name,InsuranceCarriers,Name,"Trim, cut to athena length (200)",mapped
+Patientinsurance,29,Insurance Plan ID,InsuranceCarriers,InsuranceCarriersId,PM internal id (confirm),mapped
+Patientinsurance,30,Insurance Member ID,PatientInsurance,InsuredId,"Trim, cut to athena length (25)",mapped
+Patientinsurance,31,Policy / Group Number,PatientInsurance,GroupId,"Trim, cut to athena length (30)",mapped
+Patientinsurance,32,Policy Issue Date,PatientInsurance,InsCardEffectiveDate,Date -> MM/DD/YYYY,mapped
+Patientinsurance,33,Policy Expiration Date,PatientInsurance,InsCardTerminationDate,Date -> MM/DD/YYYY,mapped
+Patientinsurance,34,Policy Notes,PatientInsurance,Notes,"Line breaks -> spaces, cut to 1000",mapped
+Patientinsurance,35,Patient's Relationship to Policy Holder,PatientInsurance -> MedLists,"InsuredSameAsPatient, PatRelToInsuredMId -> Description",Self / athena relationship names / Other / Unknown,mapped
+Patientinsurance,36,Policy Holder Last Name,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Last,"Trim, cut to athena length (100); only when relationship is not Self",mapped
+Patientinsurance,37,Policy Holder First Name,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,First,"Trim, cut to athena length (35); only when relationship is not Self",mapped
+Patientinsurance,38,Policy Holder Middle Initial,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Middle,"Trim, cut to athena length (25); only when relationship is not Self",mapped
+Patientinsurance,39,Policy Holder Suffix,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Suffix,"Trim, cut to athena length (10); only when relationship is not Self",mapped
+Patientinsurance,40,Policy Holder Sex,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Sex,M/F only; only when relationship is not Self,mapped
+Patientinsurance,41,Policy Holder DOB,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Birthdate,Date -> MM/DD/YYYY; only when relationship is not Self,mapped
+Patientinsurance,42,Policy Holder SSN,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,SSN,Same SSN rule; only when relationship is not Self,mapped
+Patientinsurance,43,Policy Holder Address,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Address1,"Trim, cut to athena length (100); only when relationship is not Self",mapped
+Patientinsurance,44,Policy Holder Address Line 2,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Address2,"Trim, cut to athena length (100); only when relationship is not Self",mapped
+Patientinsurance,45,Policy Holder City,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,City,"Trim, cut to athena length (30); only when relationship is not Self",mapped
+Patientinsurance,46,Policy Holder State,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,State,2 letters upper-cased; only when relationship is not Self,mapped
+Patientinsurance,47,Policy Holder Zip,Guarantor (if InsuredSameAsGuarantor) else PatientInsurance insured fields,Zip,Dashes/spaces removed (10); only when relationship is not Self,mapped
+Patientinsurance,48,Cancel Y/N,(constant),'N',Constant,mapped
+Patientinsurance,49,Cancellation Notes,,,Blank - no PM source / set in athena,blank
+Patientinsurance,50,Patient Insurance ID,,,Blank - no PM source / set in athena,blank
+Appointment,1,Patient ID,,,Blank - athena assigns it,blank
+Appointment,2,Last Name,PatientProfile,Last,"Trim, cut to athena length (60)",mapped
+Appointment,3,First Name,PatientProfile,First,"Trim, cut to athena length (35)",mapped
+Appointment,4,Middle Name,PatientProfile,Middle,"Trim, cut to athena length (25)",mapped
+Appointment,5,Legal Sex,PatientProfile,Sex,Kept only if M / F / U,mapped
+Appointment,6,DOB,PatientProfile,Birthdate,Date -> MM/DD/YYYY,mapped
+Appointment,7,SSN,PatientProfile,SSN,Digits only; must be 9 digits; placeholders 000000000/999999999/123456789 blanked,mapped
+Appointment,8,Address,PatientProfile,Address1,"Trim, cut to athena length (60)",mapped
+Appointment,9,Address Line 2,PatientProfile,Address2,"Trim, cut to athena length (60)",mapped
+Appointment,10,City,PatientProfile,City,"Trim, cut to athena length (30)",mapped
+Appointment,11,State or Province,PatientProfile,State,"Trim; kept only if 2 letters, upper-cased (R-STATE)",mapped
+Appointment,12,Zip Code,PatientProfile,Zip,"Dashes, spaces and line breaks removed (R-ZIP)",mapped
+Appointment,13,Country,PatientProfile,Country,Trim,mapped
+Appointment,14,Home Phone,PatientProfile,Phone1..3 where Phone?Type = Home*,"Punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
+Appointment,15,Work Phone,PatientProfile,Phone1..3 where Phone?Type = Work*/Business*/Office*,Same phone rule,mapped
+Appointment,16,Mobile Phone,PatientProfile,Phone1..3 where Phone?Type = Cell*/Mobile*,Same phone rule,mapped
+Appointment,17,Department,Appointments -> DoctorFacility,FacilityId -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+Appointment,18,Provider Name,Appointments -> DoctorFacility,DoctorId (else ResourceId) -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+Appointment,19,Appointment Type,Appointments -> ApptType,ApptTypeId -> Name (fallback Appointments.Type),PM name - NEEDS CROSSWALK,needs crosswalk
+Appointment,20,Appointment Date,Appointments,ApptStart,Date -> MM/DD/YYYY,mapped
+Appointment,21,Start Time,Appointments,ApptStart,Time -> HH:MM (24h),mapped
+Appointment,22,Duration,Appointments / ApptType,"Duration (else ApptStop - ApptStart, else ApptType.Duration)",Minutes,mapped
+Appointment,23,Slot Length,,,Blank - no PM source / set in athena,blank
+Appointment,24,Notes,Appointments,Notes,"Line breaks/tabs -> spaces, cut to 4000",mapped
+Appointment,25,Appointment Cancel Reason,,,Blank - no PM source / set in athena,blank
+Appointment,26,Record Number Category,(constant),@RecordCategory = 'Legacy Patient ID',Patient match key - athena custom field Legacy Patient ID,mapped
+Appointment,27,Client Record Number,PatientProfile,PatientId,Patient match key,mapped
+Appointment,28,Appointment Record Number Category 1,,,Blank - no PM source / set in athena,blank
+Appointment,29,Appointment Record Number 1,,,Blank - no PM source / set in athena,blank
+Appointment,30,Show Notes on Schedule,(constant),'N',Constant,mapped
+Demographicsmatch,92,Record Number Category 2,(parameter),@EhrRecordCategory,athena custom field Legacy EHR ID; blank when Client Record Number 2 is blank,mapped
+Demographicsmatch,93,Client Record Number 2,EHR ML.PERSON via ML.EXTID (ref.ehr_mrn),PATIENTID,"EHR chart MRN linked to PM PatientId, obsolete charts ignored; none / 2+ charts = blank (R-EHR-MRN)",mapped
+EncounterHistory,1,Record Number Category,(parameter),@RecordCategory,Same match key as the other files,mapped
+EncounterHistory,2,Client Record Number,PatientProfile,PatientId,Same match key as the other files,mapped
+EncounterHistory,3,Last Name,PatientProfile,Last,"Trim, cut to athena length (60)",mapped
+EncounterHistory,4,First Name,PatientProfile,First,"Trim, cut to athena length (35)",mapped
+EncounterHistory,5,DOB,PatientProfile,Birthdate,Date -> MM/DD/YYYY,mapped
+EncounterHistory,6,Legal Sex,PatientProfile,Sex,Kept only if M / F / U,mapped
+EncounterHistory,7,Encounter ID,PatientVisit,PatientVisitId,PM id as text,mapped
+EncounterHistory,8,Ticket Number,PatientVisit,TicketNumber,"Trim, cut to athena length (50)",mapped
+EncounterHistory,9,Encounter Date,PatientVisit,Visit,Date -> MM/DD/YYYY,mapped
+EncounterHistory,10,Department,PatientVisit -> DoctorFacility,FacilityId -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+EncounterHistory,11,Rendering Provider,PatientVisit -> DoctorFacility,DoctorId -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+EncounterHistory,12,Referring Provider,PatientVisit -> DoctorFacility,ReferringDoctorId -> ListName,"Trim, cut to athena length (100)",mapped
+EncounterHistory,13,Referring Provider NPI,PatientVisit -> DoctorFacility,ReferringDoctorId -> NPI,"Trim, cut to athena length (10)",mapped
+EncounterHistory,14,Billing Company,PatientVisit -> DoctorFacility,CompanyId -> ListName,"Trim, cut to athena length (100)",mapped
+EncounterHistory,15,Financial Class,PatientVisit -> MedLists,FinancialClassMId -> Description,"Trim, cut to athena length (100)",mapped
+EncounterHistory,16,Primary Insurance,PatientVisit -> InsuranceCarriers,PrimaryInsuranceCarriersId -> Name,"Trim, cut to athena length (100)",mapped
+EncounterHistory,17,Diagnosis Codes,PatientVisitDiags,"Code (else ICD9Code), by ListOrder","'; '-separated, cut to 4000",mapped
+EncounterHistory,18,Diagnosis Descriptions,PatientVisitDiags,"Description, by ListOrder","'; '-separated, each cut to 200",mapped
+EncounterHistory,19,Procedure Codes,PatientVisitProcs -> MedLists,CPTCode (else Code) + Modifier1-4MId -> Code + Units,'CPT-MOD xUnits; ...'; voided lines and reversals left out,mapped
+EncounterHistory,20,Procedure Descriptions,PatientVisitProcs,"Description, by ListOrder","'; '-separated, each cut to 200",mapped
+EncounterHistory,21,Total Charges,PatientVisitProcs,SUM(TotalFee) of non-voided lines,2 decimals,mapped
+EncounterHistory,22,Encounter Description,PatientVisit,Description,"Trim, cut to athena length (255)",mapped
+ProviderWorksheet,1,PM Provider ID,DoctorFacility,DoctorFacilityId,PM id as text,mapped
+ProviderWorksheet,2,PM Provider Type,DoctorFacility,Type,"1 Doctor, 2 Facility, 3 Referring doctor, 5 Company, 6 Resource, 7 Other provider",mapped
+ProviderWorksheet,3,Active,DoctorFacility,Inactive,Y / N,mapped
+ProviderWorksheet,4,PM Name (crosswalk key),DoctorFacility,ListName,Trim - the provider crosswalk key used by all files,mapped
+ProviderWorksheet,5,Last Name,DoctorFacility,Last,"Trim, cut to athena length (60)",mapped
+ProviderWorksheet,6,First Name,DoctorFacility,First,"Trim, cut to athena length (35)",mapped
+ProviderWorksheet,7,Middle Name,DoctorFacility,Middle,"Trim, cut to athena length (25)",mapped
+ProviderWorksheet,8,Suffix,DoctorFacility,Suffix,"Trim, cut to athena length (10)",mapped
+ProviderWorksheet,9,NPI,DoctorFacility,NPI,"Trim, cut to athena length (10)",mapped
+ProviderWorksheet,10,Specialty,DoctorFacility -> MedLists,SpecialtyMId -> Description,"Trim, cut to athena length (100)",mapped
+ProviderWorksheet,11,Patients (usual provider),PatientProfile,PrimaryCareDoctorId (else DoctorId),Count of included patients,mapped
+ProviderWorksheet,12,Appointments (all),Appointments,DoctorId (else ResourceId),Count of included appointments,mapped
+ProviderWorksheet,13,Future Appointments,Appointments,"DoctorId (else ResourceId), ApptStart >= run date",Count,mapped
+ProviderWorksheet,14,Encounters,PatientVisit,DoctorId,Count of included encounters,mapped
+ProviderWorksheet,15,Last Seen,Appointments / PatientVisit,"MAX(ApptStart, Visit)",Date -> MM/DD/YYYY,mapped
+ProviderWorksheet,16,athena Provider,ref.crosswalk,provider: PM name -> athena value,Blank = to fill in (NEEDS CROSSWALK),needs crosswalk
+Clientrecordnumber,1,Patient ID,,,Blank - athena assigns it,blank
+Clientrecordnumber,2,Last Name,PatientProfile,Last,Same as Demographicsmatch (match key),mapped
+Clientrecordnumber,3,First Name,PatientProfile,First,Same as Demographicsmatch (match key),mapped
+Clientrecordnumber,4,Middle Name,PatientProfile,Middle,Same as Demographicsmatch,mapped
+Clientrecordnumber,5,Legal Sex,PatientProfile,Sex,Same as Demographicsmatch,mapped
+Clientrecordnumber,6,DOB,PatientProfile,Birthdate,Same as Demographicsmatch (match key),mapped
+Clientrecordnumber,7,SSN,PatientProfile,SSN,Same as Demographicsmatch,mapped
+Clientrecordnumber,8,Address,PatientProfile,Address1,Same as Demographicsmatch,mapped
+Clientrecordnumber,9,Address Line 2,PatientProfile,Address2,Same as Demographicsmatch,mapped
+Clientrecordnumber,10,City,PatientProfile,City,Same as Demographicsmatch,mapped
+Clientrecordnumber,11,State,PatientProfile,State,Same as Demographicsmatch (R-STATE),mapped
+Clientrecordnumber,12,ZIP Code,PatientProfile,Zip,Same as Demographicsmatch (R-ZIP),mapped
+Clientrecordnumber,13,Home Phone,PatientProfile,Phone1..3,Same as Demographicsmatch,mapped
+Clientrecordnumber,14,Work Phone,PatientProfile,Phone1..3,Same as Demographicsmatch,mapped
+Clientrecordnumber,15,Mobile Phone,PatientProfile,Phone1..3,Same as Demographicsmatch,mapped
+Clientrecordnumber,16,Provider Group,,,Blank - set in athena import parameters,blank
+Clientrecordnumber,17,Record Number Category,(parameter),@RecordCategory / @EhrRecordCategory,Row 1: athena custom field Legacy Patient ID; row 2: athena custom field Legacy EHR ID,mapped
+Clientrecordnumber,18,Client Record Number,PatientProfile / EHR ML.PERSON via ML.EXTID (ref.ehr_mrn),PatientId / PATIENTID,"Row 1: PM PatientId (R-OLD-PM-ID); row 2: EHR chart MRN linked to PM PatientId, obsolete charts ignored, 2+ charts = left out (R-EHR-MRN)",mapped

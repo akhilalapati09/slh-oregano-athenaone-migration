@@ -1,0 +1,67 @@
+# Runbook
+
+## Run
+Prerequisites: the client box is **running** (monitor app → Start instance), the AWS profile `slh-migration-deployer`.
+
+```
+cd C:\Users\lovin\Akhil\Jobs\Oregano
+python etl\run_etl.py oregano                   # full run: build, check, export files (+ S3 copy)
+python etl\run_etl.py oregano --no-export       # build and check only
+python etl\run_etl.py oregano --from-step 21    # after editing a crosswalk CSV: reload + reprocess + export
+python etl\run_etl.py oregano --from-date 2026-12-01   # only appointments on/after a date (default: all, past + future)
+python etl\run_etl.py oregano --go-live         # unmapped department/provider/appointment type stop the run
+```
+
+Files (output) in `/data/extracts/run_<N>/`: `demographicsmatch`, `patientinsurance`, `appointment_future`,
+`appointment_history`, `encounter_history`, `provider_worksheet`, `clientrecordnumber` (.csv). Raw input as read from PM in `run_<N>/raw/`:
+`patient`, `policy`, `appointment`, `encounter`, `encounter_diagnosis`, `encounter_procedure`, `provider`. On the box, copied to
+`s3://slh-migration-files-…/oregano/extracts/run_<N>/` → monitor app → **Box files** tab → select → **Download selected to this PC**.
+
+## EHR MRN (Clientrecordnumber file)
+athena's CRN import holds ONE category/number pair per row, so each patient gets **two rows**: custom field **Legacy Patient ID**
+= PM PatientId (`record_category`, also the match key in every other file) and **Legacy EHR ID** = athenaFlow EHR chart MRN
+(e.g. `593779-2470001`, `ehr_record_category`). Both custom fields must exist in athena (Gear > Practice Manager > Custom
+Fields) before import. athena blanks a CRN missing from a later CRN import, so always send the full file. Refresh the crosswalk before the go-live run:
+
+1. On **ONA0067**, SQL Developer, connection `cpoemr`: run
+   `@\\tsclient\C\Users\lovin\Akhil\Jobs\Oregano\sql\tools\ehr_mrn_export.sql` (F5). It writes
+   `Exports\ehr_mrn_crosswalk.csv` on this laptop and shows only a row count. **The file holds identifiers (PHI).**
+2. `python etl\run_etl.py oregano --upload-ehr-mrn Exports\ehr_mrn_crosswalk.csv` - checks the file (counts only) and
+   uploads it to `s3://slh-migration-files-…/oregano/inbound/ehr_mrn_crosswalk.csv` (replaces the previous one).
+   Then **delete the local file**.
+3. `python etl\run_etl.py oregano --from-step 22` - reloads it on the box (step 22) and rebuilds everything after it.
+
+The same EHR MRN is also sent in `demographicsmatch.csv` as `Record Number Category 2` = Legacy EHR ID / `Client Record Number 2` (the last two columns; blank when the patient has no single EHR chart).
+
+No file uploaded yet = `clientrecordnumber.csv` is empty and DQ-13 warns; nothing else changes. Checks: DQ-14 patients
+with no EHR chart, DQ-15 patients linked to 2+ EHR charts (left out for review), DQ-16 one EHR MRN on 2+ patients.
+
+## Read the results (database `oregano_migration`, TablePlus or the app's SQL tab)
+| Want | Query |
+|---|---|
+| Last runs | `SELECT * FROM etl.run ORDER BY run_id DESC` |
+| Steps of a run | `SELECT * FROM etl.step WHERE run_id = <N>` |
+| Does it balance? | `SELECT * FROM etl.recon WHERE run_id = <N>` |
+| Data quality | `SELECT * FROM etl.dq_result WHERE run_id = <N>` |
+| What each rule did | `SELECT * FROM etl.rule_stat WHERE run_id = <N> ORDER BY records DESC` |
+| Why is a value blank? | `SELECT * FROM xform.issue WHERE entity = 'patient' AND record_key = <PatientProfileId>` |
+| Source vs output for a patient | `SELECT ssn_src, ssn, home_phone_src, home_phone FROM xform.patient WHERE client_record_number = '<PatientId>'` |
+| Why is a record not in the file? | `SELECT include_flag, exclude_reason FROM xform.appointment WHERE appointments_id = <id>` |
+| Unmapped values to add to a crosswalk | `SELECT field, src_value, COUNT(*) FROM xform.issue WHERE outcome = 'unmapped' GROUP BY field, src_value ORDER BY 3 DESC` |
+
+## Fill a crosswalk
+1. Find the PM values: run `Map · crosswalk sources` in the app, or the *unmapped values* query above.
+2. Add rows to `etl\ref\oregano\<crosswalk>.csv`: `pm_value` exactly as PM shows it, `athena_value`, optional `notes`.
+3. Re-run from step 21. The issue count for that rule drops; `--go-live` passes when nothing is unmapped.
+
+## When a run fails
+| Step | Typical cause | Fix |
+|---|---|---|
+| 10_src | source column missing (different PM version) | adjust `10_src_views.sql` only |
+| 21_ref_load | duplicate `pm_value` in a CSV | remove the duplicate row |
+| 40_dq | blocking check failed (duplicate match key, unmapped value on `--go-live`) | `SELECT * FROM etl.dq_result WHERE run_id = <N>` |
+| 55_export | box disk or S3 permission | monitor app → Box files / S3 scope |
+| 60_recon | counts do not balance | `SELECT * FROM etl.recon WHERE run_id = <N>`: a join dropped rows |
+
+All ETL objects live in `oregano_migration`; dropping that database removes everything. The restored source
+database `athenapm_oregano` is only read.
