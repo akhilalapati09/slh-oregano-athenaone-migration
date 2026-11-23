@@ -56,6 +56,34 @@ e.g. SQL Server not ready three times) goes back to loading with `controller res
 `documents.csv` lists the documents of the load; their files stay under `<client>/sync/documents/` - delivering the
 documents themselves to athena is a separate manual step. Nothing reaches athena without `approve-load`.
 
+## Delta cycle (Phase 2)
+After the migration load is approved, the controller's service loop starts a delta run by itself every
+`SYNC_INTERVAL_HOURS` (task environment, default 24) when no run is in progress, or as soon as possible after
+`controller sync-now`. A run `awaiting_approval` or `agent_unavailable` blocks the next cycle until it is approved,
+rejected, resumed or failed. The delta re-extracts only the touched patients (changed in PM, changed in the EHR, or new)
+and stages them; then, per cycle:
+
+```
+controller status                     # phase=delta status=building waiting_for=etl-done; "touched patients=N ..."
+python etl\run_etl.py oregano --src-db oregano_stage              # the ETL on the FULL staging database; note run N
+controller etl-done --etl-run N
+controller status                     # status=awaiting_approval load_id=L00x, or outcome=empty
+# review s3://slh-migration-files-…/oregano/athena-loads/L00x/reconciliation.json (counts per file: added, changed,
+# removed, sent; appointment cancellations; notes)
+controller approve-load L00x --by "<name>"                         # or: controller reject-load L00x --by ... --reason ...
+```
+- `outcome=empty`: nothing changed since the last approved load: nothing to approve; the cycle's marks move on by
+  themselves. A delta that touched no patient ends `empty` straight after its bootstrap, without loading or the ETL.
+- A delta load holds only new or changed rows. Deleted appointments arrive in `appointment_cancel.csv`
+  (`Appointment Cancel Reason` = `deleted in source`); patients or encounters gone from the export are counted
+  `removed` and not sent; `clientrecordnumber.csv` holds new patients only (import as insert). Deleted clinical entries
+  are not detected (additions and changes only).
+- `appointments: not diffed - unsafe key`: the appointment files are keyed by the composite fallback (the ETL leaves
+  `Appointment Record Number 1` empty) or a key repeats - no appointment file is produced and the load is not balanced.
+  `key changed since baseline`: a file's key columns differ from the previous load - that file is not compared.
+- `--allow-unbalanced` approves such a load anyway, after review: the appointments (or the refused file) are then NOT
+  delivered by this cycle. `reject-load` leaves every mark where it was: the next cycle finds the same changes again.
+
 ## EHR MRN (Clientrecordnumber file)
 athena's CRN import holds ONE category/number pair per row, so each patient gets **two rows**: custom field **Legacy Patient ID**
 = PM PatientId (`record_category`, also the match key in every other file) and **Legacy EHR ID** = athenaFlow EHR chart MRN

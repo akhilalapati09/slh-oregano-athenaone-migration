@@ -25,7 +25,8 @@ WATERMARK = "2026-11-23T11:59:30"
 # synthetic patients: (patient_profile_id, PM PatientId, included)
 OLD_MARKS = {"ehr": "2026-11-01T00:00:00", "pm": "R20261101000000"}  # committed by an earlier run
 PATIENTS = ((900001, "PMX900001", 1), (900002, "PMX900002", 1), (900003, "", 0), (900004, "PMX900004", 0))
-EHR_PROBLEMS_HEADER = ("Record Number Category 1", "Client Record Number 1", "Last Name", "DOB", "src_problem_id")
+EHR_PROBLEMS_HEADER = ("Record Number Category 1", "Client Record Number 1", "Last Name", "DOB", "Problem Code",
+                       "src_problem_id")
 
 
 class FakeQueue:
@@ -293,10 +294,10 @@ class FakeAgent:
                 data["pm_patient_ids"] = list(self.changed_ehr)
         elif cmd.kind == "extract_ehr":   # one patient-level EHR output (a row per patient) and one lookup output
             batch_id = cmd.params["batch_id"]
-            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", src_id)
+            problems = [("Legacy Patient ID", pm_id, "TESTPATIENT", "01/15/1970", code, src_id)
                         for pm_id in cmd.params["pm_patient_ids"]
-                        for src_id, _code in (self.problems.get(pm_id, []) if self.problems is not None
-                                              else [(f"{batch_id}-{pm_id}", "")])]
+                        for src_id, code in (self.problems.get(pm_id, []) if self.problems is not None
+                                             else [(f"{batch_id}-{pm_id}", "")])]
             for name, header, rows in (
                     ("EHR_S01_problems", EHR_PROBLEMS_HEADER, problems),
                     ("EHR_S05_vitals_B", ("HDID", "NAME"), [("1", "WEIGHT")])):
