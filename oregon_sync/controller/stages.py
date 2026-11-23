@@ -18,6 +18,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
 
 from oregon_sync.controller import loads
+from oregon_sync.controller.planner import _order as batch_order  # the planner's order: its reference batch is the lowest
 from oregon_sync.controller.box import BoxError, LoadCount
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Run, bump
 
@@ -31,7 +32,7 @@ class BoxPort(Protocol):
     def ensure_running(self) -> None: ...
 
     def load_batch(self, client: str, run_id: str, batch_id: str, patient_profile_ids: Sequence[int],
-                   include_reference: bool) -> dict[str, LoadCount]: ...
+                   include_reference: bool, expect_ehr: bool) -> dict[str, LoadCount]: ...
 
 
 @dataclass(frozen=True)
@@ -50,15 +51,17 @@ def _counts(counts: dict[str, LoadCount]) -> dict[str, dict[str, int]]:
 
 
 class LoadingStage:
-    """One batch per call, so a tick stays one box load long and progress is stored between batches. A BoxError is
-    counted on the batch and retried on the next tick; MAX_LOAD_ATTEMPTS consecutive failures fail the run."""
+    """One batch per call, in the planner's batch order, so a tick stays one box load long and progress is stored between
+    batches. The reference tables travel with the lowest batch (as the planner asked the agent); EHR files are expected
+    only from a batch whose EHR step was sent (no PM PatientId in a batch: nothing extracted). A BoxError is counted on the
+    batch and retried on the next tick; MAX_LOAD_ATTEMPTS consecutive failures fail the run."""
 
     def __init__(self, ctx: StageContext):
         self._ctx = ctx
 
     def __call__(self, run: Run) -> Run:
         ctx = self._ctx
-        batches = ctx.state.batches(run.run_id)
+        batches = sorted(ctx.state.batches(run.run_id), key=lambda b: batch_order(b.batch_id))
         pending = [b for b in batches if b.loaded_at is None]
         if not pending:
             return replace(run, status="building")
@@ -66,7 +69,8 @@ class LoadingStage:
         try:
             ctx.box.ensure_running()
             counts = ctx.box.load_batch(ctx.client, run.run_id, batch.batch_id, batch.patient_profile_ids,
-                                        include_reference=batch.batch_id == batches[0].batch_id)
+                                        include_reference=batch.batch_id == batches[0].batch_id,
+                                        expect_ehr="ehr" in batch.command_ids)
         except BoxError as exc:
             attempts = batch.load_attempts + 1
             ctx.state.put_batch(bump(replace(batch, load_attempts=attempts)), batch.version)

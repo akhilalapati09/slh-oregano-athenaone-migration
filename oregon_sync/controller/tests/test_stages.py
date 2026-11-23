@@ -17,14 +17,14 @@ from oregon_sync.controller.tests.fakes import BUCKET, CLIENT, FakeBox
 RUN_ID = "R20261123120000"
 
 
-def loading_run(env, batches: int = 3, status: str = "loading") -> Run:
+def loading_run(env, batches: int = 3, status: str = "loading", ids=None) -> Run:
     """A run whose batches are all verified, stored in the fake state; batch n holds patients 900n01..900n02."""
     run = Run(RUN_ID, "migration", status, None, "2026-11-23T12:00:00Z", 5, pending_marks={"pm": RUN_ID})
     env.state.runs[RUN_ID] = run
     env.state.active = RUN_ID
-    for n in range(1, batches + 1):
-        batch = Batch(RUN_ID, f"B{n:04d}", (900000 + 100 * n + 1, 900000 + 100 * n + 2), {"pm": "verified", "ehr": "verified"},
-                      {}, {}, {}, 3)
+    for n, batch_id in enumerate(ids or [f"B{n:04d}" for n in range(1, batches + 1)], start=1):
+        batch = Batch(RUN_ID, batch_id, (900000 + 100 * n + 1, 900000 + 100 * n + 2), {"pm": "verified", "ehr": "verified"},
+                      {}, {"pm": f"c{n}p", "ehr": f"c{n}e"}, {}, 3)
         env.state.batch_map[(RUN_ID, batch.batch_id)] = batch
     return run
 
@@ -45,7 +45,7 @@ def test_loading_loads_one_batch_per_tick_in_order_and_persists_loaded_at(env, c
     run = loading_run(env)
     stage = stages.LoadingStage(ctx)
     assert stage(run) == run                                # one batch, the run itself unchanged
-    assert box.loads == [("B0001", (900101, 900102), True)] and box.ensured == 1
+    assert box.loads == [("B0001", (900101, 900102), True, True)] and box.ensured == 1
     first = env.state.batches(RUN_ID)[0]
     assert (first.loaded_at, first.load_attempts, first.version) == (env.clock.t, 0, 4)
     assert first.load_counts == {"PatientProfile": {"landed": 2, "loaded": 2, "nulled": 0},
@@ -53,8 +53,18 @@ def test_loading_loads_one_batch_per_tick_in_order_and_persists_loaded_at(env, c
     assert [b.loaded_at for b in env.state.batches(RUN_ID)[1:]] == [None, None]
     env.clock.t += 30
     stage(run)
-    assert box.loads[1] == ("B0002", (900201, 900202), False)   # reference tables with the lowest batch only
+    assert box.loads[1] == ("B0002", (900201, 900202), False, True)   # reference tables with the lowest batch only
     assert env.state.batches(RUN_ID)[1].loaded_at == env.clock.t
+
+
+def test_loading_follows_the_planner_batch_order_and_expects_ehr_files_only_where_ehr_was_extracted(env, ctx, box):
+    run = loading_run(env, ids=["B10000", "B9999"])          # zero-padded ids: shorter is lower, as the planner orders
+    batch = env.state.batch_map[(RUN_ID, "B10000")]
+    env.state.batch_map[(RUN_ID, "B10000")] = dataclasses.replace(batch, command_ids={"pm": "c1p"})  # no PM ids: no EHR
+    stage = stages.LoadingStage(ctx)
+    stage(run)
+    stage(run)
+    assert [(b[0], b[2], b[3]) for b in box.loads] == [("B9999", True, True), ("B10000", False, False)]
 
 
 def test_loading_moves_to_building_once_the_last_batch_is_loaded(env, ctx, box):

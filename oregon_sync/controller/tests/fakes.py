@@ -181,20 +181,20 @@ class FakeState:
 
 
 class FakeBox:
-    """The staging box: records each load (batch id, patient ids, include_reference); `fail` holds BoxErrors raised by the next
-    loads, one per call. Counts: one PM row per patient, two EHR rows (one of them with a value nulled by conversion)."""
+    """The staging box: records each load (batch id, patient ids, include_reference, expect_ehr); `fail` holds BoxErrors raised
+    by the next loads, one per call. Counts: one PM row per patient, two EHR rows (one with a value nulled by conversion)."""
 
     def __init__(self):
-        self.loads: list[tuple[str, tuple[int, ...], bool]] = []
+        self.loads: list[tuple[str, tuple[int, ...], bool, bool]] = []
         self.ensured = 0
         self.fail: list[Exception] = []
 
     def ensure_running(self) -> None:
         self.ensured += 1
 
-    def load_batch(self, client, run_id, batch_id, patient_profile_ids, include_reference):
+    def load_batch(self, client, run_id, batch_id, patient_profile_ids, include_reference, expect_ehr):
         assert client == CLIENT
-        self.loads.append((batch_id, tuple(patient_profile_ids), include_reference))
+        self.loads.append((batch_id, tuple(patient_profile_ids), include_reference, expect_ehr))
         if self.fail:
             raise self.fail.pop(0)
         n = len(patient_profile_ids)

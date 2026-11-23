@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Protocol
 
 from oregon_sync.common import keys
 from oregon_sync.controller.items import LOAD_COUNT_FIELDS, Batch, Load, Run
+from oregon_sync.controller.planner import _order as batch_order  # the planner's batch order (B9999 before B10000)
 from oregon_sync.controller.row_hash import ATHENA_FILES, CSV_ENCODING, LoadError, count_rows, hash_csv
 
 if TYPE_CHECKING:
@@ -279,7 +280,7 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
     for name in PM_FILES:
         if f"{export}{name}.csv" not in present:
             raise LoadError("EXPORT_FILE_MISSING", f"{name}.csv")
-    batches = ctx.state.batches(run.run_id)
+    batches = sorted(ctx.state.batches(run.run_id), key=lambda b: batch_order(b.batch_id))
     clinical: dict[str, dict[str, int]] = {}
     with tempfile.TemporaryDirectory(prefix="oregon-load-") as folder:
         tmp = Path(folder)
