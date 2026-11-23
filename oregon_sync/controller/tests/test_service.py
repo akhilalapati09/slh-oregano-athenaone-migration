@@ -476,3 +476,122 @@ def test_parse_patients_rejects(data, code):
         svc.parse_patients(data)
     assert err.value.code == code
     assert "PMX" not in str(err.value)
+
+
+# ---- extract commands and batch results ---------------------------------------------------------------------------------------
+
+def synthetic_patients(count: int) -> list[tuple[int, str, int]]:
+    return [(800000 + i, f"PMX{800000 + i}", 1) for i in range(count)]
+
+
+def test_extract_commands_sent_after_bootstrap(env):
+    bootstrap(env)
+    batch = env.state.batches(run_of(env).run_id)[0]
+    extracts = [c for c in env.queue.sent if c.kind.startswith("extract_")]
+    assert sorted(c.kind for c in extracts) == ["extract_ehr", "extract_pm"]
+    assert batch.steps == {"pm": "sent", "ehr": "sent"}
+    assert {c.command_id for c in extracts} == set(batch.command_ids.values())
+    ehr = next(c for c in extracts if c.kind == "extract_ehr")
+    assert ehr.params == {"batch_id": "B0001", "pm_patient_ids": ["PMX900001", "PMX900002", "PMX900004"]}
+
+
+def test_extract_commands_persisted_before_send_and_resent_after_restart(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    env.agent.answer()
+    env.queue.fail_send = True                   # the bootstrap results are applied, the extract sends fail
+    with pytest.raises(ConnectionError):
+        ctl.tick()
+    batch = env.state.batches(run_of(env).run_id)[0]
+    assert batch.steps == {"pm": "sent", "ehr": "sent"} and not any(c.kind.startswith("extract_") for c in env.queue.sent)
+    env.queue.fail_send = False
+    env.clock.t += planner.RESEND_AFTER_S + 1
+    env.controller().tick()                      # restarted: the patient list is re-read from the object store
+    extracts = {c.command_id: c for c in env.queue.sent if c.kind.startswith("extract_")}
+    assert set(extracts) == set(batch.command_ids.values())
+    ehr = next(c for c in extracts.values() if c.kind == "extract_ehr")
+    assert ehr.params["pm_patient_ids"] == ["PMX900001", "PMX900002", "PMX900004"]
+
+
+def test_batch_results_verify_steps_and_run_reaches_loading(env):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()
+    run = run_of(env)
+    assert env.state.batches(run.run_id)[0].steps == {"pm": "verified", "ehr": "verified"}
+    assert run.status == "loading" and run.last_result_at == env.clock.t
+
+
+def test_failed_step_fails_run(env):
+    env.agent.fail = {"extract_ehr": "BAD_PARAMS"}
+    ctl = bootstrap(env)
+    env.agent.answer()
+    ctl.tick()
+    assert run_of(env).status == "failed"
+
+
+def test_stale_batch_when_sending_skips_its_commands_until_next_tick(env):
+    ctl = env.controller()
+    ctl.start_run(None)
+    ping = next(c for c in env.queue.sent if c.kind == "ping")
+    env.agent.answered.add(ping.command_id)
+    env.agent.answer()
+    ctl.tick()                                   # three bootstrap kinds done, batch B0001 planned
+    env.agent.answered.discard(ping.command_id)
+    env.agent.answer()
+    env.state.stale_on.add("put_batch")          # the extract-step write of B0001 loses to another writer
+    assert ctl.tick() is None
+    assert run_of(env).status == "extracting"
+    assert not any(c.kind.startswith("extract_") for c in env.queue.sent)
+    ctl.tick()
+    assert sum(c.kind.startswith("extract_") for c in env.queue.sent) == 2
+
+
+def test_end_to_end_in_memory_run(env):
+    env.agent.patients = synthetic_patients(1300)    # 3 batches of up to 500
+    ctl = env.controller()
+    ctl.start_run(None)
+    for _ in range(10):
+        env.agent.answer()
+        ctl.tick()
+        if run_of(env).status != "extracting":
+            break
+    run = run_of(env)
+    batches = env.state.batches(run.run_id)
+    assert run.status == "loading"
+    assert len(batches) == 3 and all(s == "verified" for b in batches for s in b.steps.values())
+    assert run.pending_marks == {"pm": run.run_id, "ehr": WATERMARK} and env.state.marks == {}
+    assert env.queue.inbox == [] and env.queue.in_flight == []
+    assert len([c for c in env.queue.sent if c.kind.startswith("extract_")]) == 6
+
+
+# ---- stage seam ---------------------------------------------------------------------------------------------------------------
+
+def test_stage_seam_calls_registered_stages_and_persists_their_run(env):
+    calls: list[str] = []
+
+    def loading(run: Run) -> Run:
+        calls.append(run.status)
+        return dataclasses.replace(run, status="building", load_id="L001")
+
+    def building(run: Run) -> Run:
+        calls.append(run.status)
+        return dataclasses.replace(run, status="awaiting_approval")
+
+    ctl = bootstrap(env, env.controller({"loading": loading, "building": building}))
+    env.agent.answer()
+    ctl.tick()
+    assert calls == ["loading"] and run_of(env).status == "building" and run_of(env).load_id == "L001"
+    ctl.tick()
+    assert calls == ["loading", "building"] and run_of(env).status == "awaiting_approval"
+
+
+def test_without_a_stage_the_run_waits_in_loading_and_logs_once(env, caplog):
+    ctl = bootstrap(env)
+    env.agent.answer()
+    with caplog.at_level("INFO", logger="oregon_sync.controller.service"):
+        ctl.tick()
+        ctl.tick()
+        ctl.tick()
+    assert run_of(env).status == "loading"
+    assert sum("no_stage_configured" in r.getMessage() for r in caplog.records) == 1

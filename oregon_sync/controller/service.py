@@ -22,7 +22,7 @@ from typing import Any, Protocol
 
 from oregon_sync.common import keys
 from oregon_sync.common.protocol import PROTOCOL_VERSION, Command, ProtocolError, Result, decode_result
-from oregon_sync.controller import planner
+from oregon_sync.controller import planner, results
 from oregon_sync.controller.items import BOOTSTRAP_KINDS, Batch, PatientState, Run, bump
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.verify import verify_artifact
@@ -170,6 +170,7 @@ class Controller:
         self._client, self._bucket = client, bucket
         self._now, self._new_id = now, new_id
         self._stages = stages
+        self._unstaged: tuple[str, str] | None = None  # (run_id, status) already logged as having no stage
         self._pm_ids: tuple[str, dict[int, str | None]] | None = None  # (run_id, profile id -> PM PatientId), rebuilt on restart
         self._on_ok: dict[str, Callable[[Run, list[Batch], Result], tuple[Run, list[Batch]]]] = {
             "ping": lambda run, batches, result: (run, []), "list_patients": self._list_patients,
@@ -245,7 +246,8 @@ class Controller:
         run = replace(run, last_result_at=self._now())
         if result.command_id in run.bootstrap:
             return self._bootstrap_result(run, batches, result)
-        return _Outcome(run, [], [])
+        run, changed = results.apply_result(run, batches, result, lambda a: verify_artifact(self._objects, self._bucket, a))
+        return _Outcome(run, changed, [])
 
     # ---- bootstrap ----------------------------------------------------------------------------------------------------------
 
@@ -319,9 +321,57 @@ class Controller:
         try:
             if run.status == "planning" and run.bootstrap and now - run.bootstrap_sent_at > planner.RESEND_AFTER_S:
                 self._resend_bootstrap(run, now)
+            elif run.status == "extracting":
+                self._extract(run, batches, now)
+            elif run.status in ("loading", "building"):
+                self._run_stage(run)
         except StaleState as exc:
             log.warning("stale_state key=%s action=reload_next_tick", exc.key[0])
         return None
+
+    def _set_status(self, run: Run, status: str) -> Run:
+        stored = bump(replace(run, status=status))
+        self._state.put_run(stored, run.version)
+        log.info("run_status run=%s status=%s", run.run_id, status)
+        return stored
+
+    def _extract(self, run: Run, batches: list[Batch], now: float) -> None:
+        failed = planner.any_failed(batches)
+        if failed:
+            self._set_status(run, "failed")
+            log.error("run_failed run=%s steps=%s", run.run_id, ",".join(f"{b}/{s}" for b, s in failed))
+            return
+        if planner.all_verified(batches):
+            self._run_stage(self._set_status(run, "loading"))
+            return
+        commands, changed = planner.next_commands(run, batches, now, self._new_id, self._patient_ids(run), run.manifest_sha256)
+        for batch in changed:  # each batch persisted BEFORE its commands are sent; a StaleState stops here
+            self._state.put_batch(batch, batch.version - 1)
+            for command in (c for c in commands if c.params["batch_id"] == batch.batch_id):
+                self._queue.send(command)
+        if commands:
+            log.info("extracts_sent run=%s commands=%d outstanding=%d", run.run_id, len(commands),
+                     planner.outstanding(_merge(batches, changed)))
+
+    def _patient_ids(self, run: Run) -> dict[int, str | None]:
+        """Profile id -> PM PatientId from the run's patient list, re-read from the object store after a restart."""
+        if self._pm_ids is None or self._pm_ids[0] != run.run_id:
+            rows = parse_patients(self._objects.read(self._patients_key(run.run_id)))
+            self._pm_ids = (run.run_id, {r.patient_profile_id: r.patient_id or None for r in rows})
+        return self._pm_ids[1]
+
+    def _run_stage(self, run: Run) -> None:
+        """Stage seam (M5/M6): the stage registered for the run's status gets the run; a changed run it returns is stored."""
+        stage = self._stages.get(run.status)
+        if stage is None:
+            if self._unstaged != (run.run_id, run.status):
+                log.info("no_stage_configured run=%s status=%s", run.run_id, run.status)
+                self._unstaged = (run.run_id, run.status)
+            return
+        updated = stage(run)
+        if updated != run:
+            self._state.put_run(bump(replace(updated, version=run.version)), run.version)
+            log.info("stage_done run=%s from=%s to=%s", run.run_id, run.status, updated.status)
 
     def _resend_bootstrap(self, run: Run, now: float) -> None:
         """Same ids again (the agent's journal answers a finished command from its journal): repairs a lost or unsent command."""
