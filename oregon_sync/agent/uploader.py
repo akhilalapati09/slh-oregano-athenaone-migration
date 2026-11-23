@@ -11,10 +11,14 @@ import hashlib
 from pathlib import Path
 from typing import Any
 
+from boto3.exceptions import S3UploadFailedError
 from botocore import exceptions as bexc
 
-TRANSIENT_CODES = frozenset({"SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "ExpiredToken"})
-CONNECTION_ERRORS = (ConnectionError, TimeoutError, bexc.ConnectionError, bexc.ReadTimeoutError)
+TRANSIENT_CODES = frozenset({
+    "SlowDown", "RequestTimeout", "InternalError", "ServiceUnavailable", "ExpiredToken", "ExpiredTokenException",
+    "RequestExpired", "Throttling", "ThrottlingException", "RequestThrottled",
+})
+CONNECTION_ERRORS = (ConnectionError, TimeoutError, bexc.ConnectionError, bexc.HTTPClientError)
 
 
 class UploadError(RuntimeError):
@@ -22,6 +26,19 @@ class UploadError(RuntimeError):
         super().__init__(code)
         self.code = code
         self.transient = transient
+
+
+def _code(exc: bexc.ClientError) -> str:
+    return str(exc.response.get("Error", {}).get("Code") or type(exc).__name__)
+
+
+def is_transient(exc: BaseException) -> bool:
+    """True for faults worth retrying later: connection/timeout errors, transient AWS error codes, UploadError.transient."""
+    if isinstance(exc, UploadError):
+        return exc.transient
+    if isinstance(exc, bexc.ClientError):
+        return _code(exc) in TRANSIENT_CODES
+    return isinstance(exc, CONNECTION_ERRORS)
 
 
 def sha256_file(path: Path, chunk: int = 1 << 20) -> tuple[str, int]:
@@ -50,8 +67,12 @@ class Uploader:
                     ExtraArgs={"ChecksumAlgorithm": "CRC64NVME", "Metadata": {"sha256": sha256_hex}},
                 )
         except bexc.ClientError as exc:
-            code = str(exc.response.get("Error", {}).get("Code") or type(exc).__name__)
-            raise UploadError(code, code in TRANSIENT_CODES) from exc
+            raise UploadError(_code(exc), is_transient(exc)) from exc
+        except S3UploadFailedError as exc:  # upload_file wraps the ClientError; its text holds the local path, never surfaced
+            cause = exc.__context__ or exc.__cause__
+            if isinstance(cause, bexc.ClientError):
+                raise UploadError(_code(cause), is_transient(cause)) from exc
+            raise UploadError(type(exc).__name__, False) from exc
         except CONNECTION_ERRORS as exc:
             raise UploadError(type(exc).__name__, True) from exc
 

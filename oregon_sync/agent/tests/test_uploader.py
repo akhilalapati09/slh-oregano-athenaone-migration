@@ -7,10 +7,13 @@ import hashlib
 
 import boto3
 import pytest
-from botocore.exceptions import ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError
+from boto3.exceptions import S3UploadFailedError
+from botocore.exceptions import (
+    ClientError, ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError,
+)
 from botocore.stub import ANY, Stubber
 
-from oregon_sync.agent.uploader import UploadError, Uploader, sha256_file
+from oregon_sync.agent.uploader import UploadError, Uploader, is_transient, sha256_file
 
 BUCKET = "bkt"
 KEY = "run1/c1/part1.csv"
@@ -110,7 +113,8 @@ def test_error_code_classification(s3, payload, code, transient):
 @pytest.mark.parametrize(
     "error",
     [EndpointConnectionError(endpoint_url="https://x"), ConnectTimeoutError(endpoint_url="https://x"),
-     ReadTimeoutError(endpoint_url="https://x"), ConnectionResetError(), TimeoutError()],
+     ReadTimeoutError(endpoint_url="https://x"), ConnectionClosedError(endpoint_url="https://x"), ConnectionResetError(),
+     TimeoutError()],
 )
 def test_connection_and_timeout_errors_are_transient(payload, error):
     with pytest.raises(UploadError) as exc:
@@ -130,3 +134,45 @@ def test_object_at_the_limit_uses_put_object(payload):
     client = _Recorder()
     Uploader(client, BUCKET, multipart_over=payload.stat().st_size).put(payload, KEY, _sha(payload))
     assert [c[0] for c in client.calls] == ["put_object"]
+
+
+def _client_error(code: str) -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": "m"}}, "PutObject")
+
+
+class _UploadFileRaises:
+    """upload_file double: boto3 wraps the ClientError in S3UploadFailedError, raised from inside the except block."""
+
+    def __init__(self, cause: Exception | None):
+        self.cause = cause
+
+    def upload_file(self, *_a, **_kw):
+        if self.cause is None:
+            raise S3UploadFailedError("Failed to upload /local/Smith/file.csv")
+        try:
+            raise self.cause
+        except ClientError:
+            raise S3UploadFailedError("Failed to upload /local/Smith/file.csv to b/k: boom") from None
+
+
+@pytest.mark.parametrize(
+    "cause, transient, code",
+    [(_client_error("SlowDown"), True, "SlowDown"), (_client_error("ExpiredToken"), True, "ExpiredToken"),
+     (_client_error("AccessDenied"), False, "AccessDenied"), (None, False, "S3UploadFailedError")],
+)
+def test_large_upload_failures_are_classified(payload, cause, transient, code):
+    with pytest.raises(UploadError) as exc:
+        Uploader(_UploadFileRaises(cause), BUCKET, multipart_over=10).put(payload, KEY, _sha(payload))
+    assert (exc.value.transient, exc.value.code) == (transient, code)
+    assert "Smith" not in str(exc.value) and exc.value.__cause__ is not None
+
+
+@pytest.mark.parametrize(
+    "error, expected",
+    [(_client_error(c), True) for c in ("Throttling", "ThrottlingException", "RequestThrottled", "ExpiredTokenException",
+                                         "RequestExpired", "SlowDown")]
+    + [(_client_error("AccessDenied"), False), (_client_error("QueueDoesNotExist"), False), (KeyError("x"), False),
+       (UploadError("SlowDown", True), True), (UploadError("BadDigest", False), False), (TimeoutError(), True)],
+)
+def test_is_transient(error, expected):
+    assert is_transient(error) is expected

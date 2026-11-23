@@ -7,7 +7,7 @@ import threading
 
 import boto3
 import pytest
-from botocore.exceptions import EndpointConnectionError
+from botocore.exceptions import ClientError, EndpointConnectionError
 from botocore.stub import Stubber
 
 from oregon_sync.agent import loop
@@ -122,6 +122,10 @@ def test_journal_corrupt_complete_line_raises_typed_error(tmp_path, line):
         Journal(path)
 
 
+def _client_error(code: str) -> ClientError:
+    return ClientError({"Error": {"Code": code, "Message": "m"}}, "SendMessage")
+
+
 # ---- run_once -----------------------------------------------------------------------------------------------------------
 
 def test_idle_when_no_message(journal):
@@ -181,6 +185,48 @@ def test_transient_on_send_keeps_message_and_next_delivery_replays(journal):
     queue.messages.append(_msg())
     assert run_once(queue, journal, None, {"ping": _ok}) == "replayed"
     assert queue.deleted == ["rc1"] and len(queue.sent) == 1
+
+
+def test_queue_client_error_transient_on_receive(journal):
+    queue = FakeQueue()
+    queue.receive_error = _client_error("ExpiredToken")
+    assert run_once(queue, journal, None, {}) == "transient"
+
+
+def test_queue_throttling_on_send_after_journal_keeps_message_and_replays(journal):
+    queue = FakeQueue([_msg()])
+    queue.send_error = _client_error("ThrottlingException")
+    assert run_once(queue, journal, None, {"ping": _ok}) == "transient"
+    assert queue.deleted == [] and journal.get("c1") is not None
+    queue.send_error = None
+    queue.messages.append(_msg())
+    assert run_once(queue, journal, None, {"ping": _ok}) == "replayed"
+    assert queue.deleted == ["rc1"]
+
+
+def test_permanent_queue_client_error_propagates(journal):
+    queue = FakeQueue()
+    queue.receive_error = _client_error("AccessDenied")
+    with pytest.raises(ClientError):
+        run_once(queue, journal, None, {})
+
+
+def test_oversize_ids_are_deleted_without_result_when_rejection_cannot_be_encoded(journal):
+    body = json.dumps({"command_id": "c" * 250_000, "run_id": "r1", "kind": "ping"})
+    queue = FakeQueue([Message(body, "rc9")])
+    assert run_once(queue, journal, None, {"ping": _ok}) == "rejected"
+    assert queue.sent == [] and queue.deleted == ["rc9"]
+
+
+def test_failed_result_that_cannot_be_encoded_is_deleted_not_journaled(journal):
+    cmd = _command(command_id="c" * 245_650)
+
+    def handler(c, ctx):
+        raise KeyError("x")
+
+    queue = FakeQueue([_msg(cmd)])
+    assert run_once(queue, journal, None, {"ping": handler}) == "rejected"
+    assert queue.sent == [] and queue.deleted == ["rc1"] and journal.get(cmd.command_id) is None
 
 
 def test_bad_message_deleted_with_failed_result(journal):

@@ -21,7 +21,7 @@ from datetime import datetime, timezone
 from typing import Any, Protocol
 
 from oregon_sync.agent.journal import Journal
-from oregon_sync.agent.uploader import CONNECTION_ERRORS, UploadError
+from oregon_sync.agent.uploader import is_transient
 from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, decode_command, encode
 
 log = logging.getLogger(__name__)
@@ -74,15 +74,20 @@ class SqsQueue:
         self._sqs.send_message(QueueUrl=self._result_url, MessageBody=body)
 
 
-_TRANSIENT = (TransientFailure, *CONNECTION_ERRORS)
+def _transient(exc: BaseException) -> bool:
+    return isinstance(exc, TransientFailure) or is_transient(exc)
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _failed(command_id: str, run_id: str, kind: str, error_code: str) -> str:
-    return encode(Result(command_id, run_id, kind, "failed", {}, error_code=error_code, finished_at=_now()))
+def _failed(command_id: str, run_id: str, kind: str, error_code: str) -> str | None:
+    """Encoded failed result, or None when even that cannot be encoded (e.g. ids too large for a message)."""
+    try:
+        return encode(Result(command_id, run_id, kind, "failed", {}, error_code=error_code, finished_at=_now()))
+    except ProtocolError:
+        return None
 
 
 def _readable_ids(body: str) -> tuple[str, str, str] | None:
@@ -123,21 +128,18 @@ def _heartbeat(queue: Queue, receipt: str, interval_s: float, visibility_s: int)
 
 
 def _execute(command: Command, ctx: Any, registry: Mapping[str, Handler], queue: Queue, receipt: str,
-             heartbeat_s: float, visibility_s: int) -> str:
-    """Run the handler and return the encoded result; a handler fault other than a transient one becomes a failed result."""
+             heartbeat_s: float, visibility_s: int) -> str | None:
+    """Run the handler and return the encoded result; a non-transient handler fault becomes a failed result.
+    None means no result can be encoded at all."""
     handler = registry.get(command.kind)
     if handler is None:
         return _failed(command.command_id, command.run_id, command.kind, "BAD_PARAMS")
     try:
         with _heartbeat(queue, receipt, heartbeat_s, visibility_s):
             return encode(handler(command, ctx))
-    except _TRANSIENT:
-        raise
-    except UploadError as exc:
-        if exc.transient:
-            raise
-        code = type(exc).__name__
     except Exception as exc:  # noqa: BLE001 - one bad command must not stop the agent; report the class name only
+        if _transient(exc):
+            raise
         code = type(exc).__name__
     log.warning("handler_failed kind=%s code=%s", command.kind, code)
     return _failed(command.command_id, command.run_id, command.kind, code)
@@ -145,10 +147,11 @@ def _execute(command: Command, ctx: Any, registry: Mapping[str, Handler], queue:
 
 def _reject(queue: Queue, message: Message, error: ProtocolError) -> str:
     ids = _readable_ids(message.body)
-    if ids is not None:
-        queue.send_result(_failed(*ids, error.code))
+    body = _failed(*ids, error.code) if ids is not None else None
+    if body is not None:
+        queue.send_result(body)
     queue.delete(message.receipt)
-    log.warning("rejected code=%s answered=%s", error.code, ids is not None)
+    log.warning("rejected code=%s answered=%s", error.code, body is not None)
     return "rejected"
 
 
@@ -164,6 +167,10 @@ def _handle(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Han
         queue.delete(message.receipt)
         return "replayed"
     body = _execute(command, ctx, registry, queue, message.receipt, heartbeat_s, visibility_s)
+    if body is None:
+        queue.delete(message.receipt)
+        log.warning("rejected code=UNENCODABLE_RESULT")
+        return "rejected"
     journal.put(command.command_id, body)
     queue.send_result(body)
     queue.delete(message.receipt)
@@ -177,11 +184,8 @@ def run_once(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Ha
         if not messages:
             return "idle"
         return _handle(queue, journal, ctx, registry, messages[0], heartbeat_s, visibility_s)
-    except _TRANSIENT as exc:
-        log.warning("transient code=%s", type(exc).__name__)
-        return "transient"
-    except UploadError as exc:
-        if not exc.transient:
+    except Exception as exc:  # noqa: BLE001 - only transient faults are absorbed; anything else fails loud
+        if not _transient(exc):
             raise
         log.warning("transient code=%s", type(exc).__name__)
         return "transient"
