@@ -1,0 +1,225 @@
+"""Item model of the controller state table: dataclasses, allowed values, key builders, validation and the pure conversion
+between dataclasses and DynamoDB attribute values. No AWS calls here.
+
+    run_to_item(run)            # {"pk": {"S": "RUN#r1"}, "sk": {"S": "META"}, ...}
+    item_to_run(item) == run    # round trip for Run, Batch, PatientState and Load
+Errors carry ids, counts and codes only."""
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from typing import Any, TypeVar
+
+from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
+
+PHASES = ("migration", "delta")
+RUN_STATUSES = (
+    "planning", "extracting", "loading", "building", "awaiting_approval", "delivered", "empty", "agent_unavailable", "failed",
+)
+STEPS = ("pm", "ehr", "attachments")
+STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
+PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
+MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id"}
+
+_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
+_SER = TypeSerializer()
+_DESER = TypeDeserializer()
+_T = TypeVar("_T", "Run", "Batch", "Load")
+
+
+class StateError(ValueError):
+    def __init__(self, code: str, detail: str = ""):
+        super().__init__(f"{code}: {detail}" if detail else code)
+        self.code = code
+
+
+@dataclass(frozen=True)
+class Run:
+    run_id: str
+    phase: str
+    status: str
+    load_id: str | None
+    started_at: str
+    version: int
+
+
+@dataclass(frozen=True)
+class Batch:
+    """steps/attempts/command_ids/sent_at are keyed by step name (pm | ehr | attachments); sent_at is epoch seconds."""
+    run_id: str
+    batch_id: str
+    patient_profile_ids: tuple[int, ...]
+    steps: dict[str, str]
+    attempts: dict[str, int]
+    command_ids: dict[str, str]
+    sent_at: dict[str, float]
+    version: int
+
+
+@dataclass(frozen=True)
+class PatientState:
+    patient_profile_id: int
+    pm_patient_id: str
+    last_run_id: str
+    last_load_id: str | None
+    status: str
+
+
+@dataclass(frozen=True)
+class Load:
+    load_id: str
+    status: str
+    files: dict[str, int]
+    approved_by: str | None
+    approved_at: str | None
+    version: int
+
+
+def bump(obj: _T) -> _T:
+    """The object with version + 1: the new value to write after reading `obj` at its current version."""
+    return replace(obj, version=obj.version + 1)
+
+
+# ---- keys ---------------------------------------------------------------------------------------------------------------------
+
+def _check_id(value: str) -> str:
+    if not isinstance(value, str) or not _ID.fullmatch(value):
+        raise StateError("BAD_KEY", "key component must match [A-Za-z0-9_.-]+")
+    return value
+
+
+def run_key(run_id: str) -> tuple[str, str]:
+    return f"RUN#{_check_id(run_id)}", "META"
+
+
+def batch_key(run_id: str, batch_id: str) -> tuple[str, str]:
+    return f"RUN#{_check_id(run_id)}", f"BATCH#{_check_id(batch_id)}"
+
+
+def patient_key(patient_profile_id: int) -> tuple[str, str]:
+    if not isinstance(patient_profile_id, int) or isinstance(patient_profile_id, bool) or patient_profile_id < 0:
+        raise StateError("BAD_KEY", "patient profile id must be a non-negative int")
+    return f"PATIENT#{patient_profile_id}", "STATE"
+
+
+def mark_key(name: str) -> tuple[str, str]:
+    if name not in MARK_ATTRIBUTES:
+        raise StateError("BAD_MARK", f"mark must be one of {sorted(MARK_ATTRIBUTES)}")
+    return f"MARK#{name}", "STATE"
+
+
+def load_key(load_id: str) -> tuple[str, str]:
+    return f"LOAD#{_check_id(load_id)}", "META"
+
+
+# ---- validation ---------------------------------------------------------------------------------------------------------------
+
+def _check_in(value: str, allowed: tuple[str, ...], what: str) -> None:
+    if value not in allowed:
+        raise StateError("BAD_STATUS", f"{what} must be one of {list(allowed)}")
+
+
+def validate_run(run: Run) -> None:
+    _check_in(run.phase, PHASES, "phase")
+    _check_in(run.status, RUN_STATUSES, "run status")
+
+
+def validate_batch(batch: Batch) -> None:
+    for name, mapping in (("steps", batch.steps), ("attempts", batch.attempts), ("command_ids", batch.command_ids),
+                          ("sent_at", batch.sent_at)):
+        unknown = set(mapping) - set(STEPS)
+        if unknown:
+            raise StateError("BAD_STEP", f"{name} has unknown steps; allowed {list(STEPS)}")
+    for status in batch.steps.values():
+        _check_in(status, STEP_STATUSES, "step status")
+
+
+def validate_patient(patient: PatientState) -> None:
+    _check_in(patient.status, PATIENT_STATUSES, "patient status")
+
+
+# ---- (de)serialisation --------------------------------------------------------------------------------------------------------
+
+def _plain(value: Any) -> Any:
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(v) for v in value]
+    return value
+
+
+def _dump(value: Any) -> Any:
+    if isinstance(value, float):
+        return Decimal(repr(value))
+    if isinstance(value, dict):
+        return {k: _dump(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_dump(v) for v in value]
+    return value
+
+
+def _to_item(key: tuple[str, str], fields: dict[str, Any]) -> dict[str, Any]:
+    attrs = {"pk": key[0], "sk": key[1], **{k: v for k, v in fields.items() if v is not None}}
+    return {k: _SER.serialize(_dump(v)) for k, v in attrs.items()}
+
+
+def _from_item(item: dict[str, Any]) -> dict[str, Any]:
+    attrs = {k: _plain(_DESER.deserialize(v)) for k, v in item.items()}
+    attrs.pop("pk")
+    attrs.pop("sk")
+    return attrs
+
+
+def run_to_item(run: Run) -> dict[str, Any]:
+    return _to_item(run_key(run.run_id), {
+        "run_id": run.run_id, "phase": run.phase, "status": run.status, "load_id": run.load_id,
+        "started_at": run.started_at, "version": run.version,
+    })
+
+
+def item_to_run(item: dict[str, Any]) -> Run:
+    a = _from_item(item)
+    return Run(a["run_id"], a["phase"], a["status"], a.get("load_id"), a["started_at"], a["version"])
+
+
+def batch_to_item(batch: Batch) -> dict[str, Any]:
+    return _to_item(batch_key(batch.run_id, batch.batch_id), {
+        "run_id": batch.run_id, "batch_id": batch.batch_id, "patient_profile_ids": list(batch.patient_profile_ids),
+        "steps": batch.steps, "attempts": batch.attempts, "command_ids": batch.command_ids, "sent_at": batch.sent_at,
+        "version": batch.version,
+    })
+
+
+def item_to_batch(item: dict[str, Any]) -> Batch:
+    a = _from_item(item)
+    return Batch(
+        a["run_id"], a["batch_id"], tuple(a["patient_profile_ids"]), a["steps"], a["attempts"], a["command_ids"],
+        {step: float(at) for step, at in a["sent_at"].items()}, a["version"],
+    )
+
+
+def patient_to_item(patient: PatientState) -> dict[str, Any]:
+    return _to_item(patient_key(patient.patient_profile_id), {
+        "patient_profile_id": patient.patient_profile_id, "pm_patient_id": patient.pm_patient_id,
+        "last_run_id": patient.last_run_id, "last_load_id": patient.last_load_id, "status": patient.status,
+    })
+
+
+def item_to_patient(item: dict[str, Any]) -> PatientState:
+    a = _from_item(item)
+    return PatientState(a["patient_profile_id"], a["pm_patient_id"], a["last_run_id"], a.get("last_load_id"), a["status"])
+
+
+def load_to_item(load: Load) -> dict[str, Any]:
+    return _to_item(load_key(load.load_id), {
+        "load_id": load.load_id, "status": load.status, "files": load.files, "approved_by": load.approved_by,
+        "approved_at": load.approved_at, "version": load.version,
+    })
+
+
+def item_to_load(item: dict[str, Any]) -> Load:
+    a = _from_item(item)
+    return Load(a["load_id"], a["status"], a["files"], a.get("approved_by"), a.get("approved_at"), a["version"])

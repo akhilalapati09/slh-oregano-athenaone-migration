@@ -9,11 +9,10 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.stub import Stubber
 
-from oregon_sync.controller.state import (
-    Batch, Load, PatientState, Run, StaleState, StateError, StateStore, batch_key, batch_to_item, bump, item_to_batch,
-    item_to_load, item_to_patient, item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key,
-    run_to_item,
+from oregon_sync.controller.items import (
+    Batch, Load, PatientState, Run, StateError, batch_to_item, bump, load_to_item, patient_to_item, run_to_item,
 )
+from oregon_sync.controller.state import StaleState, StateStore
 
 TABLE = "t-state"
 
@@ -49,53 +48,6 @@ BATCH = Batch(
 )
 PATIENT = PatientState(11, "pm-9", "r1", None, "pending")
 LOAD = Load("L001", "building", {"a.csv": 10}, None, None, 1)
-
-
-# ---- pure serialisation -------------------------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("obj,to_item,from_item", [
-    (RUN, run_to_item, item_to_run),
-    (dataclasses.replace(RUN, load_id="L001"), run_to_item, item_to_run),
-    (BATCH, batch_to_item, item_to_batch),
-    (dataclasses.replace(BATCH, patient_profile_ids=(), steps={}, attempts={}, command_ids={}, sent_at={}),
-     batch_to_item, item_to_batch),
-    (PATIENT, patient_to_item, item_to_patient),
-    (dataclasses.replace(PATIENT, last_load_id="L002", status="loaded"), patient_to_item, item_to_patient),
-    (LOAD, load_to_item, item_to_load),
-    (dataclasses.replace(LOAD, approved_by="reviewer-1", approved_at="2026-01-02T00:00:00Z"), load_to_item, item_to_load),
-])
-def test_round_trip(obj, to_item, from_item):
-    assert from_item(to_item(obj)) == obj
-
-
-def test_item_keys_follow_design():
-    assert run_to_item(RUN)["pk"] == s("RUN#r1") and run_to_item(RUN)["sk"] == s("META")
-    assert batch_to_item(BATCH)["sk"] == s("BATCH#b001")
-    assert patient_to_item(PATIENT)["pk"] == s("PATIENT#11") and patient_to_item(PATIENT)["sk"] == s("STATE")
-    assert load_to_item(LOAD)["pk"] == s("LOAD#L001") and load_to_item(LOAD)["sk"] == s("META")
-
-
-def test_bump_increments_version_only():
-    assert bump(RUN) == dataclasses.replace(RUN, version=4)
-
-
-def test_keys_reject_free_text():
-    for bad in ("", "a b", "a#b", "x/../y", "name\nline", "r1;drop"):
-        with pytest.raises(StateError) as err:
-            run_key(bad)
-        assert err.value.code == "BAD_KEY"
-    with pytest.raises(StateError):
-        batch_key("r1", "b 1")
-    with pytest.raises(StateError):
-        load_key("L#1")
-    for bad in ("11", -1, True, 1.5):
-        with pytest.raises(StateError):
-            patient_key(bad)
-    with pytest.raises(StateError) as err:
-        mark_key("other")
-    assert err.value.code == "BAD_MARK"
-    assert run_key("r-1_a.b") == ("RUN#r-1_a.b", "META")
-    assert mark_key("ehr") == ("MARK#ehr", "STATE")
 
 
 # ---- conditional writes -------------------------------------------------------------------------------------------------------
@@ -147,7 +99,7 @@ def test_put_batch_and_load_are_conditional(ddb, stub):
 def test_other_client_errors_propagate(ddb, stub):
     stub.add_client_error("put_item", "ProvisionedThroughputExceededException")
     with pytest.raises(ClientError):
-        make_store(ddb).put_run(RUN, None)
+        make_store(ddb).put_run(dataclasses.replace(RUN, version=0), None)
 
 
 def test_bad_status_rejected_before_any_call(ddb, stub):
@@ -164,6 +116,16 @@ def test_bad_status_rejected_before_any_call(ddb, stub):
         with pytest.raises(StateError) as err:
             case()
         assert err.value.code in {"BAD_STATUS", "BAD_STEP"}
+
+
+@pytest.mark.parametrize("expected,version", [(3, 3), (3, 5), (None, 3), (None, 1)])
+def test_unbumped_version_rejected_before_any_call(ddb, stub, expected, version):
+    store = make_store(ddb)
+    for write, obj in ((store.put_run, RUN), (store.put_batch, BATCH), (store.put_load, LOAD)):
+        with pytest.raises(StateError) as err:
+            write(dataclasses.replace(obj, version=version), expected)
+        assert err.value.code == "BAD_VERSION"
+        assert str(version) in str(err.value) or "version" in str(err.value)
 
 
 # ---- reads --------------------------------------------------------------------------------------------------------------------
@@ -197,6 +159,12 @@ def test_batches_follow_pagination_and_sort(ddb, stub):
     stub.add_response("query", {"Items": [batch_to_item(b3), batch_to_item(b1)], "LastEvaluatedKey": last}, base)
     stub.add_response("query", {"Items": [batch_to_item(b2)]}, {**base, "ExclusiveStartKey": last})
     assert make_store(ddb).batches("r1") == [b1, b2, b3]
+
+
+def test_get_mark_item_without_attribute_is_none(ddb, stub):
+    key = {"pk": s("MARK#ehr"), "sk": s("STATE")}
+    stub.add_response("get_item", {"Item": key}, {"TableName": TABLE, "Key": key, "ConsistentRead": True})
+    assert make_store(ddb).get_mark("ehr") is None
 
 
 def test_get_mark(ddb, stub):
@@ -276,6 +244,13 @@ def test_unprocessed_after_max_rounds_raises(ddb, stub):
     assert err.value.code == "UNPROCESSED_ITEMS"
     assert "1" in str(err.value) and "pm-9" not in str(err.value)
     assert len(sleeps) == 4
+
+
+def test_set_patients_collapses_duplicate_ids_last_wins(ddb, stub):
+    first, second, third = patients(3)
+    dup = dataclasses.replace(first, status="loaded")
+    stub.add_response("batch_write_item", {"UnprocessedItems": {}}, {"RequestItems": {TABLE: requests([dup, second, third])}})
+    make_store(ddb).set_patients([first, second, third, dup])
 
 
 def test_set_patients_empty_makes_no_call(ddb, stub):
