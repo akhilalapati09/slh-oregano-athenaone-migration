@@ -580,7 +580,8 @@ def test_load_sql_accepts_staging_created_by_an_earlier_load():
         staged[f"dbo.{table}"] = ss.parse_columns([HEADER, *rows])[table]
     for stem, header in EHR_HEADERS.items():
         table = ss.ehr_table(stem)
-        rows = [[table, c.name, str(c.ordinal), *reported(ss.stage_type(c)), "YES"] for c in ss.ehr_columns(ss.ehr_header(header))]
+        cols = ss.ehr_columns(ss.ehr_header(header))
+        rows = [[table, c.name, str(c.ordinal), *reported(ss.stage_type(c)), "YES"] for c in cols]
         staged[f"ehr.{table}"] = ss.parse_columns([HEADER, *rows])[table]
     assert ss.load_sql(batch(), source_schema(), staged) == load()
 

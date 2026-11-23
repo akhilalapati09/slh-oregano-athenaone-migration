@@ -4,17 +4,26 @@ checked as text and its box-side program is run locally on synthetic files (head
 from __future__ import annotations
 
 import ast
+import base64
+import csv
+import gzip
+import json
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 from botocore.exceptions import ClientError
 
-from oregon_sync.controller import box
+from oregon_sync.controller import box, stage_schema
 from oregon_sync.controller.box import Box, BoxError
+from oregon_sync.controller.tests import test_stage_schema as tss
 
 ROOT = Path(__file__).resolve().parents[3]
 IID = "i-0123456789abcdef0"
 BUCKET = "test-sync-bucket"
+SECRET = "TESTPATIENT"  # synthetic row value: must never reach a script, a comment, an error or the SQL
 
 
 class Clock:
@@ -232,6 +241,283 @@ def test_ensure_running_terminated_box_fails_at_once():
     with pytest.raises(BoxError) as info:
         b.ensure_running()
     assert info.value.code == "BOX_TERMINATED" and clock.sleeps == []
+
+
+# ---------- construction ----------
+
+# ---------- load_script ----------
+
+def script(**overrides) -> str:
+    args = {"bucket": BUCKET, "client": "acme", "run_id": "r1", "batch_id": "b0001", "patient_profile_ids": [1002, 1001],
+            "include_reference": True, "stage_db": "oregano_stage", **overrides}
+    return box.load_script(**args)
+
+
+def decoded(text: str) -> tuple[str, dict]:
+    """(the program the script ships, its parameters) - decoded from the script text."""
+    code = re.search(r"^echo ([A-Za-z0-9+/=]+) \| base64 -d \| gunzip > build\.py$", text, re.M).group(1)
+    params = re.search(r"^P=([A-Za-z0-9+/=]+)$", text, re.M).group(1)
+    return gzip.decompress(base64.b64decode(code)).decode("utf-8"), json.loads(base64.b64decode(params))
+
+
+def test_load_script_is_strict_shell_with_a_private_folder_removed_on_exit():
+    text = script()
+    lines = text.splitlines()
+    assert lines[0] == "set -euo pipefail" and lines[1] == "umask 077"
+    assert "R=/data/sync/r1" in lines and "D=/data/sync/r1/b0001" in lines
+    trap = lines.index("trap 'rm -rf -- \"$D\"' EXIT")
+    assert lines.index('rm -rf -- "$D"') < trap < next(i for i, line in enumerate(lines) if line.startswith("aws s3 cp"))
+    assert 'install -d -m 0700 -o mssql -g mssql "$D" "$D/pm" "$D/ehr"' in lines  # PHI: readable by SQL Server only
+
+
+def test_load_script_downloads_and_unpacks_the_batch():
+    text = script()
+    prefix = f"s3://{BUCKET}/acme/sync/r1/batches/b0001/"
+    assert f'aws s3 cp --recursive --only-show-errors "{prefix}pm/" "$D/pm/" || fail S3_COPY_FAILED' in text
+    assert f'aws s3 cp --recursive --only-show-errors "{prefix}ehr/" "$D/ehr/" || fail S3_COPY_FAILED' in text
+    assert "find \"$D\" -type f -name '*.csv.gz' -exec gunzip -f -- {} + || fail GUNZIP_FAILED" in text
+    assert 'install -m 0640 -o root -g mssql "$D/pm/ref__columns.csv" "$R/_columns.csv"' in text
+    lines = text.splitlines()
+    assert [line for line in lines if line.startswith("python3 ")] == [
+        'python3 -I build.py columns "$P"', 'python3 -I build.py schema "$P"', 'python3 -I build.py load "$P"']
+    assert [line for line in lines if line.startswith("sql ")] == [
+        "sql columns.sql columns.out", "sql schema.sql schema.tsv", "sql load.sql load.out"]
+    assert lines[-2:] == ["unset SQLCMDPASSWORD", "grep '^@@' load.out"]
+
+
+def test_load_script_without_reference_skips_reference_files_and_the_schema_reload():
+    text = script(include_reference=False)
+    assert "--exclude 'ref_*'" in text and "_columns.csv" not in text and "build.py columns" not in text
+    assert "build.py schema" in text and "build.py load" in text
+
+
+def test_load_script_runs_sqlcmd_with_the_box_password_convention_and_never_prints_it():
+    text = script()
+    assert text.count(box.SA_ENV) == 1
+    assert f'{box.SQLCMD} -b -x -I -d oregano_stage -h -1 -W -i "$1" > "$2" 2>&1' in text
+    without_sa_env = text.replace(box.SA_ENV, "")
+    assert "SQLCMDPASSWORD" not in without_sa_env.replace("unset SQLCMDPASSWORD", "")
+    assert "secretsmanager" not in without_sa_env and "-P " not in text
+
+
+def test_load_script_ships_the_stage_schema_program_and_only_ids_as_parameters():
+    program, params = decoded(script())
+    assert program.startswith(Path(stage_schema.__file__).read_text(encoding="utf-8")) and program.endswith(box.DRIVER)
+    assert params == {"run_id": "r1", "batch_id": "b0001", "patient_ids": [1001, 1002], "include_reference": True,
+                      "folder": "/data/sync/r1/b0001", "columns": "/data/sync/r1/_columns.csv"}
+    ast.parse(program, feature_version=(3, 10))
+
+
+def test_load_script_is_deterministic_and_fits_ssm_with_a_full_batch():
+    ids = list(range(10**12, 10**12 + 500))
+    assert script(patient_profile_ids=ids) == script(patient_profile_ids=ids)
+    assert len(script(patient_profile_ids=ids).encode("utf-8")) < box.MAX_SCRIPT_BYTES
+
+
+HOSTILE = ['"; rm -rf /', "a'b", "$(reboot)", "`id`", "a b", "a;b", "../x", "", "x" * 65]
+
+
+@pytest.mark.parametrize("field", ["client", "run_id", "batch_id"])
+@pytest.mark.parametrize("value", HOSTILE)
+def test_load_script_refuses_hostile_ids_before_building_anything(field, value):
+    with pytest.raises(BoxError) as info:
+        script(**{field: value})
+    assert (info.value.code, info.value.detail) == ("BAD_PARAMS", field)
+    assert value not in str(info.value) or value == ""
+
+
+@pytest.mark.parametrize("ids", [[], [True], ["1001"], [0], [-5], [1.0], [2**63], "1001"])
+def test_load_script_refuses_anything_but_positive_int_patient_ids(ids):
+    with pytest.raises(BoxError) as info:
+        script(patient_profile_ids=ids)
+    assert (info.value.code, info.value.detail) == ("BAD_PARAMS", "patient_profile_ids")
+
+
+@pytest.mark.parametrize("field, value", [("bucket", '"; rm -rf /'), ("bucket", "$(id)"), ("stage_db", "x]; DROP--"),
+                                          ("include_reference", "yes")])
+def test_load_script_refuses_unsafe_settings(field, value):
+    with pytest.raises(BoxError) as info:
+        script(**{field: value})
+    assert (info.value.code, info.value.detail) == ("BAD_PARAMS", field)
+
+
+# ---------- the shipped program, run locally on synthetic files ----------
+
+def _write_csv(path: Path, rows) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        csv.writer(fh, lineterminator="\n").writerows(rows)
+
+
+def _box_folder(tmp_path: Path, include_reference=True, ehr=True) -> Path:
+    """tmp/r1/b0001 laid out as on the box after download + gunzip; every data row is a synthetic marker value."""
+    folder = tmp_path / "r1" / "b0001"
+    for stem, header in tss.pm_headers(include_reference).items():
+        _write_csv(folder / "pm" / f"{stem}.csv", [header, [SECRET] * len(header)])
+    for stem, header in (tss.EHR_HEADERS if ehr else {}).items():
+        _write_csv(folder / "ehr" / f"{stem}.csv", [header, [SECRET] * len(header)])
+    (folder / "ehr").mkdir(exist_ok=True)
+    _write_csv(tmp_path / "r1" / "_columns.csv", tss.columns_rows())
+    schema = ["\t".join(["S", *row]) for row in tss.columns_rows()[1:]]
+    (folder / "schema.tsv").write_text("\n".join(schema) + "\n", encoding="utf-8")
+    return folder
+
+
+def _run_program(text: str, folder: Path, mode: str) -> subprocess.CompletedProcess:
+    program, _ = decoded(text)
+    (folder / "build.py").write_text(program, encoding="utf-8")
+    encoded = re.search(r"^P=(\S+)$", text, re.M).group(1)
+    return subprocess.run([sys.executable, "-I", "build.py", mode, encoded], cwd=folder, capture_output=True, text=True,
+                          timeout=60)
+
+
+def test_box_program_renders_the_three_sql_files(tmp_path):
+    folder, text = _box_folder(tmp_path), script()
+    for mode in ("columns", "schema", "load"):
+        done = _run_program(text, folder, mode)
+        assert (done.returncode, done.stdout, done.stderr) == (0, "", ""), mode
+    assert (folder / "columns.sql").read_text(encoding="utf-8") == stage_schema.source_columns_sql(
+        "r1", "/data/sync/r1/_columns.csv")
+    assert (folder / "schema.sql").read_text(encoding="utf-8") == stage_schema.schema_sql("r1")
+    expected = stage_schema.load_sql(tss.batch(patient_ids=(1001, 1002)), tss.source_schema(), {})
+    assert (folder / "load.sql").read_text(encoding="utf-8") == expected
+    assert not any(SECRET in p.read_text(encoding="utf-8") for p in folder.glob("*.sql"))
+
+
+def test_load_batch_is_delete_then_insert_in_one_transaction(tmp_path):
+    folder, text = _box_folder(tmp_path), script()
+    assert _run_program(text, folder, "load").returncode == 0
+    sql = (folder / "load.sql").read_text(encoding="utf-8")
+    assert sql.count("BEGIN TRANSACTION;") == 1 and sql.count("COMMIT TRANSACTION;") == 1
+    assert sql.index("SET XACT_ABORT ON;") < sql.index("BEGIN TRANSACTION;")
+    begin, commit = sql.index("BEGIN TRANSACTION;"), sql.index("COMMIT TRANSACTION;")
+    owner_deletes = [(m.start(), m.group(1)) for m in re.finditer(r"DELETE t FROM dbo\.\[(\w+)\] t\n WHERE .*?#batch_ids", sql,
+                                                                    re.S)]
+    order = [t for _, t in owner_deletes]
+    assert order.index("PatientVisitDiags") < order.index("PatientVisit") and order[-1] == "PatientProfile"
+    assert order.index("PatientVisitProcs") < order.index("PatientVisit")
+    for spec in stage_schema.TABLES:
+        insert = sql.index(f"INSERT dbo.[{spec.table}] (")
+        key_delete = sql.index(f"DELETE t FROM dbo.[{spec.table}] t WHERE t.[{spec.key}] IN")
+        assert begin < key_delete < insert < commit, spec.table
+        assert all(p < insert for p, _ in owner_deletes), spec.table
+    for table in ("ehr_s01_problems", "ehr_s05_vitals_b"):
+        assert begin < sql.index(f"FROM ehr.[{table}]") < sql.index(f"INSERT ehr.[{table}]") < commit
+
+
+def test_box_program_reports_drift_as_a_marker_and_writes_no_load_script(tmp_path):
+    folder = _box_folder(tmp_path)
+    with open(folder / "schema.tsv", "a", encoding="utf-8") as fh:
+        fh.write("E\tdbo.PatientVisit\tPatientVisitId\t1\tint\t\t10\t0\t\tYES\n")  # staging lacks PatientProfileId
+    done = _run_program(script(), folder, "load")
+    assert done.returncode == 2 and done.stdout.strip().splitlines()[-1] == "@@ERROR=STAGE_SCHEMA_DRIFT TABLE=PatientVisit"
+    assert not (folder / "load.sql").exists() and SECRET not in done.stdout + done.stderr
+
+
+def test_box_program_rejects_a_malformed_columns_file(tmp_path):
+    folder = _box_folder(tmp_path)
+    _write_csv(tmp_path / "r1" / "_columns.csv", [["TABLE_NAME", "COLUMN_NAME"], ["T", "A"]])
+    done = _run_program(script(), folder, "columns")
+    assert (done.returncode, done.stdout.strip()) == (2, "@@ERROR=STAGE_COLUMNS_INVALID")
+
+
+def test_box_program_unexpected_failure_reports_the_exception_class_only(tmp_path):
+    folder = _box_folder(tmp_path)
+    (folder / "schema.tsv").unlink()
+    done = _run_program(script(), folder, "load")
+    assert (done.returncode, done.stdout.strip(), done.stderr) == (2, "@@ERROR=BUILD_FAILED TYPE=FileNotFoundError", "")
+
+
+def test_box_program_refuses_files_it_does_not_know(tmp_path):
+    folder = _box_folder(tmp_path)
+    (folder / "pm" / "notes.txt").write_text(SECRET, encoding="utf-8")
+    done = _run_program(script(), folder, "load")
+    assert (done.returncode, done.stdout.strip()) == (2, "@@ERROR=STAGE_UNEXPECTED_FILE TABLE=notes.txt")
+
+
+# ---------- load_batch and its markers ----------
+
+def markers(include_reference=True, **override) -> str:
+    tables = [s.table for s in stage_schema.TABLES if include_reference or s.kind != stage_schema.REFERENCE]
+    lines = [f"@@TABLE={t} LANDED={override.get(t, (3, 3, 0))[0]} LOADED={override.get(t, (3, 3, 0))[1]} "
+             f"NULLED={override.get(t, (3, 3, 0))[2]}" for t in tables]
+    return "\n".join(["", *lines, "@@TABLE=ehr_s01_problems LANDED=2 LOADED=2 NULLED=0", "@@DONE", ""])
+
+
+def test_parse_load_output_returns_counts_per_table():
+    counts = box.parse_load_output(markers(PatientVisit=(5, 5, 2)), include_reference=True)
+    assert counts["PatientVisit"] == box.LoadCount(5, 5, 2) and counts["ehr_s01_problems"] == box.LoadCount(2, 2, 0)
+    assert len(counts) == len(stage_schema.TABLES) + 1
+
+
+def test_parse_load_output_without_done_is_incomplete():
+    with pytest.raises(BoxError, match="LOAD_INCOMPLETE"):
+        box.parse_load_output(markers().replace("@@DONE", ""), include_reference=True)
+
+
+def test_parse_load_output_missing_pm_table_is_incomplete():
+    out = "\n".join(line for line in markers().splitlines() if "Guarantor" not in line)
+    with pytest.raises(BoxError) as info:
+        box.parse_load_output(out, include_reference=True)
+    assert (info.value.code, info.value.table) == ("LOAD_INCOMPLETE", "Guarantor")
+
+
+def test_parse_load_output_row_mismatch_names_the_table():
+    with pytest.raises(BoxError) as info:
+        box.parse_load_output(markers(Employer=(4, 3, 0)), include_reference=True)
+    assert (info.value.code, info.value.table) == ("LOAD_ROW_MISMATCH", "Employer")
+
+
+def test_load_batch_runs_one_script_and_returns_the_counts():
+    ssm = FakeSsm([_status("Success", markers(include_reference=False))])
+    b, _ = _box(ssm)
+    counts = b.load_batch("acme", "r1", "b0001", [1001], include_reference=False)
+    assert counts["PatientProfile"] == box.LoadCount(3, 3, 0)
+    sent, = ssm.sent
+    assert sent["Comment"] == "oregon-sync stage load r1 b0001"
+    assert sent["Parameters"]["executionTimeout"] == [str(box.LOAD_TIMEOUT_S)]
+    assert sent["Parameters"]["commands"] == [script(patient_profile_ids=[1001], include_reference=False)]
+
+
+def test_load_batch_twice_sends_the_same_script():
+    ssm = FakeSsm([_status("Success", markers())])
+    b, _ = _box(ssm)
+    first = b.load_batch("acme", "r1", "b0001", [1002, 1001], include_reference=True)
+    second = b.load_batch("acme", "r1", "b0001", [1001, 1002], include_reference=True)
+    assert first == second and ssm.sent[0]["Parameters"] == ssm.sent[1]["Parameters"]
+
+
+@pytest.mark.parametrize("marker, code, table, detail", [
+    ("@@ERROR=STAGE_SCHEMA_DRIFT TABLE=PatientVisit", "STAGE_SCHEMA_DRIFT", "PatientVisit", ""),
+    ("@@ERROR=LOAD_ROW_MISMATCH TABLE=Employer", "LOAD_ROW_MISMATCH", "Employer", ""),
+    ("@@ERROR=SQL_FAILED MSG=4864", "SQL_FAILED", "", "MSG=4864"),
+    ("@@ERROR=BUILD_FAILED TYPE=FileNotFoundError", "BUILD_FAILED", "", "TYPE=FileNotFoundError"),
+    ("@@ERROR=S3_COPY_FAILED", "S3_COPY_FAILED", "", ""),
+    ("TESTPATIENT", "SSM_FAILED", "", ""),
+])
+def test_load_batch_failure_maps_the_box_marker_to_a_typed_error(marker, code, table, detail):
+    b, _ = _box(FakeSsm([_status("Failed", f"some output\n{marker}\n")]))
+    with pytest.raises(BoxError) as info:
+        b.load_batch("acme", "r1", "b0001", [1001], include_reference=False)
+    assert (info.value.code, info.value.table, info.value.detail) == (code, table, detail)
+    assert "TESTPATIENT" not in str(info.value)
+
+
+def test_load_batch_refuses_an_oversized_batch_before_sending():
+    ssm = FakeSsm([_status("Success")])
+    b, _ = _box(ssm)
+    with pytest.raises(BoxError, match="SCRIPT_TOO_LARGE"):
+        b.load_batch("acme", "r1", "b0001", list(range(10**15, 10**15 + 20000)), include_reference=False)
+    assert not ssm.sent
+
+
+@pytest.mark.parametrize("value", HOSTILE)
+def test_load_batch_refuses_hostile_values_before_sending(value):
+    ssm = FakeSsm([_status("Success")])
+    b, _ = _box(ssm)
+    with pytest.raises(BoxError, match="BAD_PARAMS"):
+        b.load_batch(value, "r1", "b0001", [1001], include_reference=False)
+    assert not ssm.sent
 
 
 # ---------- construction ----------
