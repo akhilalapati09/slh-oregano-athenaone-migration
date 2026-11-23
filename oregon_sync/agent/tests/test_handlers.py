@@ -1,0 +1,488 @@
+"""Unit tests for oregon_sync/agent/handlers.py. The PM and EHR sources and the uploader are fakes; the document drop is a
+temporary folder with a synthetic manifest (TESTPATIENT, DOB 01/15/1970). Nothing touches a database or AWS.
+   py -m pytest oregon_sync/agent/tests/test_handlers.py -q"""
+from __future__ import annotations
+
+import csv
+import gzip
+import hashlib
+import io
+from datetime import datetime, time
+from pathlib import Path
+
+import pytest
+
+from oregon_sync.agent import handlers as h
+from oregon_sync.agent.loop import TransientFailure
+from oregon_sync.agent.sources.attachments import COLUMNS
+from oregon_sync.agent.sources.ehr import RUNNER_SEGMENTS, EhrSourceError
+from oregon_sync.agent.sources.pm import PM_REFERENCE, PM_TABLES, PatientRef, PmSourceError
+from oregon_sync.agent.uploader import UploadError
+from oregon_sync.common import keys
+from oregon_sync.common.protocol import KINDS, Command, decode_result, encode
+
+CLIENT, RUN = "acme", "run1"
+IN_WINDOW = datetime(2026, 11, 23, 20, 0)
+OUT_OF_WINDOW = datetime(2026, 11, 23, 12, 0)
+WATERMARK = "2026-11-23T14:05:09"
+PHI = ("TESTPATIENT", "01/15/1970")
+
+
+def _gz(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(gzip.compress(text.encode("utf-8"), mtime=0))
+
+
+class FakeUploader:
+    """Records (file exists at upload time, key, sha256) and checks the hash; can fail chosen keys."""
+
+    def __init__(self):
+        self.calls: list[tuple[bool, str, str]] = []
+        self.files: dict[str, bytes] = {}
+        self.fail: dict[str, Exception] = {}
+
+    def put(self, path: Path, key: str, sha256_hex: str) -> None:
+        exists = path.exists()
+        self.calls.append((exists, key, sha256_hex))
+        for suffix, exc in self.fail.items():
+            if key.endswith(suffix):
+                raise exc
+        data = path.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == sha256_hex
+        self.files[key] = data
+
+    def uploaded_keys(self) -> list[str]:
+        return [key for _, key, _ in self.calls]
+
+
+class FakePm:
+    def __init__(self, error: Exception | None = None):
+        self.error = error
+        self.calls: list[str] = []
+        self.dirs: list[Path] = []
+
+    def _write(self, out_dir: Path, names: tuple[str, ...], suffix: str) -> dict[str, int]:
+        self.dirs.append(out_dir)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        counts = {}
+        for n, table in enumerate(names, start=1):
+            _gz(out_dir / f"{table}{suffix}", "Id\n" + "".join(f"{i}\n" for i in range(n)))
+            counts[table] = n
+            if self.error is not None and n == 2:
+                raise self.error
+        return counts
+
+    def list_patients(self) -> list[PatientRef]:
+        self.calls.append("list_patients")
+        return [PatientRef(1, "TP-1001", True), PatientRef(2, None, False), PatientRef(3, "TP-1003", True)]
+
+    def snapshot(self, out_dir: Path) -> dict[str, int]:
+        self.calls.append("snapshot")
+        return self._write(out_dir, PM_TABLES, ".snapshot.csv.gz")
+
+    def extract(self, patient_ids, out_dir: Path) -> dict[str, int]:
+        self.calls.append(f"extract:{len(patient_ids)}")
+        return self._write(out_dir, PM_TABLES, ".csv.gz")
+
+    def extract_reference(self, out_dir: Path) -> dict[str, int]:
+        self.calls.append("extract_reference")
+        return self._write(out_dir, PM_REFERENCE, ".csv.gz")
+
+
+class FakeEhr:
+    def __init__(self, changed: list[str] | None = None, error: Exception | None = None):
+        self.changed = changed or []
+        self.error = error
+        self.calls: list[str] = []
+
+    def server_time(self) -> str:
+        self.calls.append("server_time")
+        if self.error is not None:
+            raise self.error
+        return WATERMARK
+
+    def changed_patients(self, since: str) -> list[str]:
+        self.calls.append(f"changed_patients:{since}")
+        return self.changed
+
+    def extract(self, pm_patient_ids, out_dir: Path, segments=RUNNER_SEGMENTS) -> dict[str, int]:
+        self.calls.append(f"extract:{','.join(segments)}")
+        assert not out_dir.exists()
+        out_dir.mkdir(parents=True)
+        counts = {}
+        for n, seg in enumerate(segments, start=1):
+            _gz(out_dir / f"EHR_{seg}_query.csv.gz", "a\n" * n)
+            counts[f"EHR_{seg}_query"] = n
+        if self.error is not None:
+            raise self.error
+        return counts
+
+
+def _ctx(tmp_path: Path, now: datetime = IN_WINDOW, pm=None, ehr=None, uploader=None, drop: Path | None = None):
+    return h.AgentContext(
+        client=CLIENT, pm=pm or FakePm(), ehr=ehr or FakeEhr(), attachments_root=drop,
+        manifest_file=drop / "metadata.csv" if drop else None, uploader=uploader or FakeUploader(),
+        work_dir=tmp_path / "work", window=(time(19), time(6)), now=lambda: now)
+
+
+def _run(kind: str, ctx, command_id: str = "c1", **params):
+    result = h.REGISTRY[kind](Command(command_id, RUN, kind, params, "2026-11-23T00:00:00Z"), ctx)
+    body = encode(result)  # every result must be a valid protocol message
+    assert not [p for p in PHI if p in body]
+    assert decode_result(body) == result
+    return result
+
+
+def test_registry_covers_every_kind():
+    assert set(h.REGISTRY) == set(KINDS)
+
+
+@pytest.mark.parametrize("now, expected", [
+    (time(19, 0), True), (time(23, 59), True), (time(0, 0), True), (time(5, 59), True), (time(6, 0), False),
+    (time(12, 0), False), (time(18, 59), False),
+])
+def test_in_window_spans_midnight(now, expected):
+    assert h.in_window(now, (time(19), time(6))) is expected
+
+
+@pytest.mark.parametrize("now, expected", [(time(8, 0), True), (time(16, 59), True), (time(17, 0), False), (time(7, 0), False)])
+def test_in_window_same_day(now, expected):
+    assert h.in_window(now, (time(8), time(17))) is expected
+
+
+def test_ping_reports_version_and_free_space(tmp_path):
+    result = _run("ping", _ctx(tmp_path))
+    assert result.status == "ok" and result.counts["agent_version"] == 1 and result.counts["free_gb"] >= 0
+    assert not (tmp_path / "work" / "c1").exists()
+
+
+def test_list_patients_uploads_control_file(tmp_path):
+    uploader = FakeUploader()
+    result = _run("list_patients", _ctx(tmp_path, uploader=uploader))
+    key = keys.part_key(CLIENT, RUN, "run", "control", "patients.csv.gz")
+    assert result.status == "ok" and result.counts == {"patients": 3, "included": 2}
+    assert [a.s3_key for a in result.artifacts] == [key] and result.artifacts[0].rows == 3
+    rows = list(csv.reader(io.StringIO(gzip.decompress(uploader.files[key]).decode("utf-8"))))
+    assert rows == [["patient_profile_id", "patient_id", "included"], ["1", "TP-1001", "1"], ["2", "", "0"],
+                    ["3", "TP-1003", "1"]]
+
+
+def test_snapshot_pm_one_artifact_per_table(tmp_path):
+    uploader = FakeUploader()
+    result = _run("snapshot_pm", _ctx(tmp_path, uploader=uploader))
+    assert uploader.uploaded_keys() == [keys.snapshot_key(CLIENT, RUN, t) for t in PM_TABLES]
+    assert result.counts == {t: n for n, t in enumerate(PM_TABLES, start=1)}
+    assert all(exists for exists, _, _ in uploader.calls)
+
+
+def test_snapshot_ehr_mark_returns_watermark(tmp_path):
+    result = _run("snapshot_ehr_mark", _ctx(tmp_path))
+    assert result.status == "ok" and result.data == {"ehr_watermark": WATERMARK}
+
+
+def test_changed_ehr_small_list_inline_watermark_read_first(tmp_path):
+    ehr = FakeEhr(changed=["TP-1001", "TP-1002"])
+    result = _run("changed_ehr", _ctx(tmp_path, ehr=ehr), since="2026-11-22T19:00:00")
+    assert ehr.calls == ["server_time", "changed_patients:2026-11-22T19:00:00"]
+    assert result.data == {"pm_patient_ids": ["TP-1001", "TP-1002"], "ehr_watermark": WATERMARK}
+    assert result.counts == {"pm_patient_ids": 2} and result.artifacts == ()
+
+
+def test_changed_ehr_large_list_goes_to_artifact(tmp_path):
+    ids = [f"TP-{i:05d}" for i in range(5001)]
+    uploader = FakeUploader()
+    result = _run("changed_ehr", _ctx(tmp_path, ehr=FakeEhr(changed=ids), uploader=uploader), since="2026-11-22T19:00:00")
+    key = keys.part_key(CLIENT, RUN, "run", "control", "changed_ehr_ids.csv.gz")
+    assert result.data == {"ehr_watermark": WATERMARK, "pm_patient_ids_artifact": True}
+    assert result.counts == {"pm_patient_ids": 5001}
+    assert [(a.s3_key, a.rows) for a in result.artifacts] == [(key, 5001)]
+    assert uploader.calls[0][0] is True
+    lines = gzip.decompress(uploader.files[key]).decode("utf-8").splitlines()
+    assert lines[0] == "pm_patient_id" and lines[1:] == ids
+
+
+@pytest.mark.parametrize("params", [{}, {"since": "yesterday"}, {"since": 5}, {"since": "2026-11-22T19:00:00", "x": 1}])
+def test_changed_ehr_bad_params(tmp_path, params):
+    ehr = FakeEhr()
+    result = _run("changed_ehr", _ctx(tmp_path, ehr=ehr), **params)
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS") and ehr.calls == []
+
+
+def test_extract_pm_uploads_one_artifact_per_table(tmp_path):
+    uploader = FakeUploader()
+    result = _run("extract_pm", _ctx(tmp_path, uploader=uploader), batch_id="b0001", patient_profile_ids=[3, 1, 2])
+    expected = [keys.part_key(CLIENT, RUN, "b0001", "pm", f"{t}.csv.gz") for t in PM_TABLES]
+    assert uploader.uploaded_keys() == expected and [a.s3_key for a in result.artifacts] == expected
+    assert all(exists for exists, _, _ in uploader.calls)
+    assert [a.sha256 for a in result.artifacts] == [sha for _, _, sha in uploader.calls]
+    assert result.status == "ok" and result.counts == {t: n for n, t in enumerate(PM_TABLES, start=1)}
+    assert not (tmp_path / "work" / "c1").exists()
+
+
+def test_extract_pm_reference_tables_on_request(tmp_path):
+    uploader, pm = FakeUploader(), FakePm()
+    result = _run("extract_pm", _ctx(tmp_path, pm=pm, uploader=uploader), batch_id="b0001", patient_profile_ids=[1],
+                  include_reference=True)
+    refs = [keys.part_key(CLIENT, RUN, "b0001", "pm", f"ref_{t}.csv.gz") for t in PM_REFERENCE]
+    assert uploader.uploaded_keys()[len(PM_TABLES):] == refs and pm.calls == ["extract:1", "extract_reference"]
+    assert result.counts["ref_DoctorFacility"] == 1 and len(result.artifacts) == len(PM_TABLES) + len(PM_REFERENCE)
+
+
+@pytest.mark.parametrize("params", [
+    {"patient_profile_ids": [1]}, {"batch_id": "b1"}, {"batch_id": "b 1", "patient_profile_ids": [1]},
+    {"batch_id": "b1", "patient_profile_ids": []}, {"batch_id": "b1", "patient_profile_ids": [True]},
+    {"batch_id": "b1", "patient_profile_ids": ["1"]}, {"batch_id": "b1", "patient_profile_ids": list(range(501))},
+    {"batch_id": "b1", "patient_profile_ids": [1], "include_reference": "yes"},
+    {"batch_id": "b1", "patient_profile_ids": [1], "phase": 1}, {"batch_id": "b1", "patient_profile_ids": [1], "other": 1},
+    {"batch_id": "..", "patient_profile_ids": [1]},
+])
+def test_extract_pm_bad_params_reads_nothing(tmp_path, params):
+    pm = FakePm()
+    result = _run("extract_pm", _ctx(tmp_path, pm=pm), **params)
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS") and pm.calls == []
+
+
+def test_bad_command_id_is_bad_params(tmp_path):
+    result = _run("ping", _ctx(tmp_path), command_id="..\\escape")
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS")
+    assert not (tmp_path / "escape").exists()
+
+
+def test_extract_ehr_artifacts_per_file(tmp_path):
+    uploader, ehr = FakeUploader(), FakeEhr()
+    result = _run("extract_ehr", _ctx(tmp_path, ehr=ehr, uploader=uploader), batch_id="b0001",
+                  pm_patient_ids=["TP-1001", "TP-1002"], segments=["S01", "S09"])
+    assert ehr.calls == ["extract:S01,S09"]
+    assert uploader.uploaded_keys() == [keys.part_key(CLIENT, RUN, "b0001", "ehr", f"EHR_{s}_query.csv.gz") for s in ("S01", "S09")]
+    assert result.counts == {"EHR_S01_query": 1, "EHR_S09_query": 2} and result.status == "ok"
+
+
+def test_extract_ehr_defaults_to_runner_segments(tmp_path):
+    ehr = FakeEhr()
+    result = _run("extract_ehr", _ctx(tmp_path, ehr=ehr), batch_id="b0001", pm_patient_ids=["TP-1001"])
+    assert ehr.calls == [f"extract:{','.join(RUNNER_SEGMENTS)}"] and len(result.artifacts) == len(RUNNER_SEGMENTS)
+
+
+@pytest.mark.parametrize("params", [
+    {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": ["S10"]},
+    {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": []},
+    {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "segments": "S01"},
+    {"batch_id": "b1", "pm_patient_ids": []}, {"batch_id": "b1", "pm_patient_ids": [1001]},
+    {"batch_id": "b1", "pm_patient_ids": ["TP 1001; DROP"]},
+    {"batch_id": "b1", "pm_patient_ids": [f"TP-{i}" for i in range(501)]},
+])
+def test_extract_ehr_bad_params_reads_nothing(tmp_path, params):
+    ehr = FakeEhr()
+    result = _run("extract_ehr", _ctx(tmp_path, ehr=ehr), **params)
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS") and ehr.calls == []
+
+
+# ---------- window ----------
+
+def _drop(tmp_path: Path, rows: list[dict[str, str]]) -> Path:
+    drop = tmp_path / "drop"
+    drop.mkdir(exist_ok=True)
+    out = io.StringIO()
+    writer = csv.DictWriter(out, fieldnames=COLUMNS, lineterminator="\n")
+    writer.writeheader()
+    for row in rows:
+        writer.writerow({col: row.get(col, "") for col in COLUMNS})
+    (drop / "metadata.csv").write_text(out.getvalue(), encoding="utf-8")
+    return drop
+
+
+def _doc(pm_id: str, doc_id: str, name: str, content: bytes | None = b"%PDF-synthetic") -> dict[str, str]:
+    return {"PM_PATIENT_ID": pm_id, "EHR_MRN": "M1", "PATIENT_LAST_NAME": "TESTPATIENT", "PATIENT_FIRST_NAME": "TEST",
+            "PATIENT_DOB": "01/15/1970", "PATIENT_SEX": "F", "DOCUMENT_ID": doc_id, "DOCUMENT_TYPE": "Letter",
+            "DOCUMENT_DESCRIPTION": "Synthetic letter", "DOCUMENT_DATE": "01/15/2020", "PROVIDER_NAME": "Dr Test",
+            "LOCATION_OF_CARE": "Main", "SIGNED_STATUS": "Signed", "FILE_NAME": name, "FILE_PATH": f"docs\\{name}",
+            "_content": content}
+
+
+def _drop_with_files(tmp_path: Path, docs: list[dict]) -> Path:
+    drop = _drop(tmp_path, docs)
+    (drop / "docs").mkdir(exist_ok=True)
+    for doc in docs:
+        if doc["_content"] is not None:
+            (drop / "docs" / doc["FILE_NAME"]).write_bytes(doc["_content"])
+    return drop
+
+
+def _manifest_sha(drop: Path) -> str:
+    return hashlib.sha256((drop / "metadata.csv").read_bytes()).hexdigest()
+
+
+WINDOWED = [
+    ("extract_pm", {"batch_id": "b1", "patient_profile_ids": [1]}),
+    ("extract_ehr", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"]}),
+    ("extract_attachments", {"batch_id": "b1", "pm_patient_ids": ["TP-1001"]}),
+]
+
+
+@pytest.mark.parametrize("kind, params", WINDOWED)
+def test_outside_window_refused_for_migration_allowed_for_delta(tmp_path, kind, params):
+    drop = _drop_with_files(tmp_path, [_doc("TP-1001", "D1", "a.pdf")])
+    if kind == "extract_attachments":
+        params = {**params, "manifest_sha256": _manifest_sha(drop)}
+    pm, ehr, uploader = FakePm(), FakeEhr(), FakeUploader()
+    refused = _run(kind, _ctx(tmp_path, OUT_OF_WINDOW, pm, ehr, uploader, drop), **params)
+    assert (refused.status, refused.error_code) == ("failed", "OUTSIDE_WINDOW")
+    assert pm.calls == [] and ehr.calls == [] and uploader.calls == []
+    delta = _run(kind, _ctx(tmp_path, OUT_OF_WINDOW, pm, ehr, uploader, drop), command_id="c2", **params, phase="delta")
+    assert delta.status == "ok" and uploader.calls
+
+
+def test_control_commands_ignore_the_window(tmp_path):
+    assert _run("list_patients", _ctx(tmp_path, OUT_OF_WINDOW)).status == "ok"
+
+
+# ---------- work dir, source errors ----------
+
+def test_work_files_deleted_even_on_failure(tmp_path):
+    stale = tmp_path / "work" / "c1" / "old.csv.gz"
+    _gz(stale, "left over from a crashed attempt\n")
+    pm = FakePm(error=PmSourceError("PM_EXTRACT_FAILED", "PatientRace", "OperationalError"))
+    result = _run("extract_pm", _ctx(tmp_path, pm=pm), batch_id="b1", patient_profile_ids=[1])
+    assert (result.status, result.error_code) == ("failed", "QUERY_FAILED")
+    assert pm.dirs and not pm.dirs[0].exists() and not (tmp_path / "work" / "c1").exists()
+
+    uploader = FakeUploader()
+    uploader.fail["Guarantor.csv.gz"] = UploadError("AccessDenied", transient=False)
+    with pytest.raises(UploadError):
+        _run("extract_pm", _ctx(tmp_path, uploader=uploader), batch_id="b1", patient_profile_ids=[1])
+    assert not (tmp_path / "work" / "c1").exists()
+
+    ehr = FakeEhr(error=EhrSourceError("EHR_EXTRACT_FAILED", "S01", "QueriesFailed"))
+    _run("extract_ehr", _ctx(tmp_path, ehr=ehr), batch_id="b1", pm_patient_ids=["TP-1001"])
+    assert not (tmp_path / "work" / "c1").exists()
+
+
+def test_transient_source_error_raises_for_retry(tmp_path):
+    error = PmSourceError("PM_LIST_FAILED", "PatientProfile", "TimeoutError")
+    error.__cause__ = TimeoutError()
+    pm = FakePm()
+    pm.list_patients = lambda: (_ for _ in ()).throw(error)
+    with pytest.raises(TransientFailure):
+        _run("list_patients", _ctx(tmp_path, pm=pm))
+    assert not (tmp_path / "work" / "c1").exists()
+
+
+def test_ehr_transient_after_runner_retries_raises_for_retry(tmp_path):
+    error = EhrSourceError("EHR_SERVER_TIME_FAILED", "server_time", "Transient")
+    error.__cause__ = h.clinical_extract.Transient("ORA-03113")
+    with pytest.raises(TransientFailure):
+        _run("snapshot_ehr_mark", _ctx(tmp_path, ehr=FakeEhr(error=error)))
+
+
+def test_permanent_ehr_error_is_query_failed(tmp_path):
+    error = EhrSourceError("EHR_SERVER_TIME_FAILED", "server_time", "ExtractError")
+    error.__cause__ = h.clinical_extract.ExtractError("ORA-00942")
+    result = _run("snapshot_ehr_mark", _ctx(tmp_path, ehr=FakeEhr(error=error)))
+    assert (result.status, result.error_code, result.data) == ("failed", "QUERY_FAILED", {})
+
+
+def test_transient_upload_propagates(tmp_path):
+    uploader = FakeUploader()
+    uploader.fail["patients.csv.gz"] = UploadError("SlowDown", transient=True)
+    with pytest.raises(UploadError):
+        _run("list_patients", _ctx(tmp_path, uploader=uploader))
+
+
+# ---------- attachments ----------
+
+def _attach(tmp_path, docs, pm_ids=("TP-1001",), uploader=None, **extra):
+    drop = _drop_with_files(tmp_path, docs)
+    uploader = uploader or FakeUploader()
+    params = {"batch_id": "b1", "pm_patient_ids": list(pm_ids), "manifest_sha256": _manifest_sha(drop), **extra}
+    return _run("extract_attachments", _ctx(tmp_path, uploader=uploader, drop=drop), **params), uploader, drop
+
+
+def test_locked_attachment_fails_row_batch_continues(tmp_path, monkeypatch):
+    real = h.sha256_file
+
+    def locked(path: Path, *args):
+        if path.name == "b.PDF":
+            raise PermissionError(13, "locked", str(path))
+        return real(path, *args)
+
+    monkeypatch.setattr(h, "sha256_file", locked)
+    docs = [_doc("TP-1001", "D1", "a.pdf"), _doc("TP-1001", "D2", "b.PDF"), _doc("TP-1001", "D3", "c.pdf", b"other")]
+    result, uploader, _ = _attach(tmp_path, docs)
+    assert result.status == "partial" and result.counts == {"uploaded": 2, "rejected": 0, "failed": 1}
+    assert [(i.ref, i.status, i.reason) for i in result.items] == [("D2", "failed", "FILE_LOCKED")]
+    doc_keys = [k for k in uploader.uploaded_keys() if "/documents/" in k]
+    assert len(doc_keys) == 2 and all(k.endswith(".pdf") for k in doc_keys)
+    assert uploader.uploaded_keys()[-1] == keys.part_key(CLIENT, RUN, "b1", "attachments", "attachments.csv.gz")
+    assert all(exists for exists, _, _ in uploader.calls)
+
+
+def test_attachments_metadata_file_and_items(tmp_path):
+    docs = [_doc("TP-1001", "D1", "a.pdf"), _doc("TP-1002", "D2", "b.pdf", b"x"), _doc("TP-1001", "D3", "gone.pdf", None),
+            _doc("TP-1001", "D4", "odd.p-f"), _doc("TP-9999", "D5", "lost.pdf", None)]
+    result, uploader, _ = _attach(tmp_path, docs)
+    meta_key = keys.part_key(CLIENT, RUN, "b1", "attachments", "attachments.csv.gz")
+    sha_a = hashlib.sha256(b"%PDF-synthetic").hexdigest()
+    doc_key = keys.document_key(CLIENT, sha_a, ".pdf")
+    assert uploader.uploaded_keys() == [doc_key, meta_key]
+    assert [a.s3_key for a in result.artifacts] == [meta_key]  # documents are listed in the metadata file only
+    # every manifest reject is itemised (a Reject has no patient id); uploaded documents are not
+    assert sorted((i.ref, i.status, i.reason) for i in result.items) == [
+        ("D3", "rejected", "FILE_MISSING"), ("D4", "rejected", "NAME_PATH_MISMATCH"), ("D5", "rejected", "FILE_MISSING")]
+    assert result.counts == {"uploaded": 1, "rejected": 3, "failed": 0} and result.status == "partial"
+    header = _header(uploader.files[meta_key])
+    assert header == [*COLUMNS, "s3_key", "sha256", "status", "reason"]
+    rows = [dict(zip(header, r)) for r in _body(uploader.files[meta_key])]
+    assert [(r["DOCUMENT_ID"], r["status"], r["reason"], r["s3_key"]) for r in rows] == [
+        ("D1", "uploaded", "", doc_key), ("D3", "rejected", "FILE_MISSING", ""), ("D4", "rejected", "NAME_PATH_MISMATCH", "")]
+    assert rows[0]["sha256"] == sha_a and rows[0]["PATIENT_LAST_NAME"] == "TESTPATIENT"
+    assert result.artifacts[0].rows == 3
+
+
+def _header(data: bytes) -> list[str]:
+    return next(csv.reader(io.StringIO(gzip.decompress(data).decode("utf-8"))))
+
+
+def _body(data: bytes) -> list[list[str]]:
+    return list(csv.reader(io.StringIO(gzip.decompress(data).decode("utf-8"))))[1:]
+
+
+def test_attachments_all_uploaded_is_ok(tmp_path):
+    result, _, _ = _attach(tmp_path, [_doc("TP-1001", "D1", "a.pdf")])
+    assert result.status == "ok" and result.items == () and result.counts == {"uploaded": 1, "rejected": 0, "failed": 0}
+
+
+def test_attachments_permanent_upload_failure_is_item_transient_propagates(tmp_path):
+    uploader = FakeUploader()
+    uploader.fail[".pdf"] = UploadError("AccessDenied", transient=False)
+    result, _, _ = _attach(tmp_path, [_doc("TP-1001", "D1", "a.pdf"), _doc("TP-1001", "D2", "b.txt", b"t")],
+                           uploader=uploader)
+    assert [(i.ref, i.status, i.reason) for i in result.items] == [("D1", "failed", "UPLOAD_FAILED")]
+    assert result.counts == {"uploaded": 1, "rejected": 0, "failed": 1}
+    uploader = FakeUploader()
+    uploader.fail[".pdf"] = UploadError("SlowDown", transient=True)
+    with pytest.raises(UploadError):
+        _attach(tmp_path, [_doc("TP-1001", "D1", "a.pdf")], uploader=uploader)
+    assert not (tmp_path / "work" / "c1").exists()
+
+
+def test_attachments_manifest_changed(tmp_path):
+    uploader = FakeUploader()
+    result, _, _ = _attach(tmp_path, [_doc("TP-1001", "D1", "a.pdf")], uploader=uploader, manifest_sha256="0" * 64)
+    assert (result.status, result.error_code) == ("failed", "MANIFEST_CHANGED") and uploader.calls == []
+
+
+def test_attachments_not_configured_or_bad_manifest(tmp_path):
+    params = {"batch_id": "b1", "pm_patient_ids": ["TP-1001"], "manifest_sha256": "0" * 64}
+    result = _run("extract_attachments", _ctx(tmp_path), **params)
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS")
+    drop = tmp_path / "drop"
+    drop.mkdir()
+    (drop / "metadata.csv").write_text("A,B\n1,2\n", encoding="utf-8")  # MISSING_COLUMNS is not a protocol reason
+    result = _run("extract_attachments", _ctx(tmp_path, drop=drop), **params)
+    assert (result.status, result.error_code) == ("failed", "BAD_PARAMS")
+
+
+def test_attachments_items_truncated_when_too_large(tmp_path):
+    docs = [_doc("TP-1001", f"DOC-{i:05d}-{'x' * 150}", f"m{i}.pdf", None) for i in range(1500)]
+    result, _, _ = _attach(tmp_path, docs)
+    assert len(result.items) == 1000 and result.counts["items_truncated"] == 500 and result.counts["rejected"] == 1500
