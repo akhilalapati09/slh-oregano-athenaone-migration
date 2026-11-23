@@ -38,6 +38,12 @@
       ]
     },
     {
+      "Sid": "SyncReadEtlExports",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::slh-migration-files-366218099789-us-east-1/*/extracts/*"
+    },
+    {
       "Sid": "SyncBucketList",
       "Effect": "Allow",
       "Action": "s3:ListBucket",
@@ -46,7 +52,8 @@
         "StringLike": {
           "s3:prefix": [
             "*/sync/*",
-            "*/athena-loads/*"
+            "*/athena-loads/*",
+            "*/extracts/*"
           ]
         }
       }
@@ -87,6 +94,7 @@
       "Effect": "Allow",
       "Action": [
         "ssm:GetCommandInvocation",
+        "ssm:DescribeInstanceInformation",
         "ec2:DescribeInstances",
         "ecr:GetAuthorizationToken"
       ],

@@ -24,6 +24,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from oregon_sync.common.protocol import Command, encode
@@ -33,6 +34,7 @@ from oregon_sync.controller.state import StateStore
 
 log = logging.getLogger("oregon_sync.controller")
 
+DOWNLOAD_CHUNK = 1024 * 1024
 AWS_TIMEOUTS = {"connect_timeout": 10, "read_timeout": 60, "retries": {"mode": "standard", "total_max_attempts": 3}}
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 ENV_NAMES = {
@@ -110,6 +112,21 @@ class S3Objects:
 
     def copy(self, source_key: str, dest_key: str) -> None:
         self._s3.copy_object(Bucket=self._bucket, Key=dest_key, CopySource={"Bucket": self._bucket, "Key": source_key})
+
+    def download(self, key: str, path: Path) -> None:
+        """Streams the object to a local file in DOWNLOAD_CHUNK pieces (never the whole body in memory)."""
+        body = self._s3.get_object(Bucket=self._bucket, Key=key)["Body"]
+        try:
+            with open(path, "wb") as out:
+                for chunk in body.iter_chunks(DOWNLOAD_CHUNK):
+                    out.write(chunk)
+        finally:
+            body.close()
+
+    def upload(self, path: Path, key: str) -> None:
+        """One PUT streamed from the local file (bucket default encryption applies; a load file stays far below 5 GB)."""
+        with open(path, "rb") as body:
+            self._s3.put_object(Bucket=self._bucket, Key=key, Body=body)
 
     def head_object(self, **kwargs: Any) -> dict:
         return self._s3.head_object(**kwargs)

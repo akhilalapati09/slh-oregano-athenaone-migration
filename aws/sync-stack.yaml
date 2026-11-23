@@ -16,7 +16,7 @@ Parameters:
     Default: slh-migration-files-366218099789-us-east-1
     AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
     Description: Shared migration bucket (stack slh-migration-shared-s3). The agent writes <Client>/sync/, the controller
-      writes <Client>/athena-loads/.
+      writes <Client>/athena-loads/ and reads the ETL export <Client>/extracts/.
   ClusterArn:
     Type: String
     AllowedPattern: '^arn:aws:ecs:[a-z0-9-]+:\d{12}:cluster/[A-Za-z0-9_-]+$'
@@ -251,13 +251,17 @@ Resources:
                 Resource:
                   - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/sync/*'
                   - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/athena-loads/*'
+              - Sid: ReadEtlExportOnly
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/extracts/*'
               - Sid: ListOwnPrefixesOnly
                 Effect: Allow
                 Action: s3:ListBucket
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}'
                 Condition:
                   StringLike:
-                    s3:prefix: [!Sub '${Client}/sync/*', !Sub '${Client}/athena-loads/*']
+                    s3:prefix: [!Sub '${Client}/sync/*', !Sub '${Client}/athena-loads/*', !Sub '${Client}/extracts/*']
               - Sid: RunShellScriptOnBoxOnly
                 Effect: Allow
                 Action: ssm:SendCommand
@@ -269,6 +273,12 @@ Resources:
               - Sid: ReadCommandResults
                 Effect: Allow
                 Action: ssm:GetCommandInvocation
+                Resource: '*'
+              # ssm:DescribeInstanceInformation does not support resource-level permissions ('*' is the only possible
+              # scope); Box.ensure_running reads the box's SSM ping status with it (filtered to the box's instance id).
+              - Sid: ReadBoxSsmStatus
+                Effect: Allow
+                Action: ssm:DescribeInstanceInformation
                 Resource: '*'
               - Sid: StartStopBoxOnly
                 Effect: Allow

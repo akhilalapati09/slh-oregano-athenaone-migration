@@ -11,7 +11,7 @@ import logging
 import boto3
 import pytest
 from botocore.response import StreamingBody
-from botocore.stub import Stubber
+from botocore.stub import ANY, Stubber
 
 from oregon_sync.common.protocol import Command, encode
 from oregon_sync.controller import main as m
@@ -242,6 +242,18 @@ def test_s3_objects_read_list_copy_head(s3):
     assert objects.keys("b/") == []
     objects.copy("a/k1", "a/approved/k1")
     assert objects.head_object(Bucket=BUCKET, Key="a/k1", ChecksumMode="ENABLED")["ContentLength"] == 3
+
+
+def test_s3_objects_download_streams_to_a_file_and_upload_puts_from_a_file(s3, tmp_path):
+    client, stub = s3
+    data = b"synthetic,header\r\nTESTPATIENT,01/15/1970\r\n" * 1000
+    stub.add_response("get_object", {"Body": StreamingBody(io.BytesIO(data), len(data))}, {"Bucket": BUCKET, "Key": "a/x.csv"})
+    stub.add_response("put_object", {}, {"Bucket": BUCKET, "Key": "a/athena-loads/L001/x.csv", "Body": ANY})
+    objects = m.S3Objects(client, BUCKET)
+    local = tmp_path / "x.csv"
+    objects.download("a/x.csv", local)
+    assert local.read_bytes() == data
+    objects.upload(local, "a/athena-loads/L001/x.csv")
 
 
 def test_build_app_uses_timeouts_and_region():

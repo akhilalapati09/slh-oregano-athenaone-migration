@@ -246,7 +246,10 @@ def test_task_role_ssm_limited_to_box(resources):
     document = "arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript"
     assert by_action["ssm:SendCommand"] == [("Allow", [instance, document], None)]
     assert by_action["ssm:GetCommandInvocation"] == [("Allow", ["*"], None)]
-    assert {a for a in by_action if a.startswith("ssm:")} == {"ssm:SendCommand", "ssm:GetCommandInvocation"}
+    assert by_action["ssm:DescribeInstanceInformation"] == [("Allow", ["*"], None)]   # Box.ensure_running
+    assert {a for a in by_action if a.startswith("ssm:")} == {
+        "ssm:SendCommand", "ssm:GetCommandInvocation", "ssm:DescribeInstanceInformation",
+    }
 
 
 def test_task_role_ec2_start_stop_tag_conditioned(resources):
@@ -281,12 +284,13 @@ def test_task_role_sqs_dynamodb_s3_scoped(resources):
     for action in ddb:
         assert by_action[action] == [("Allow", ["${StateTable.Arn}"], None)]
     objects = ["arn:aws:s3:::${Bucket}/${Client}/sync/*", "arn:aws:s3:::${Bucket}/${Client}/athena-loads/*"]
-    assert by_action["s3:GetObject"] == [("Allow", objects, None)]
+    extracts = ["arn:aws:s3:::${Bucket}/${Client}/extracts/*"]   # the ETL export the load builder reads: read only
+    assert by_action["s3:GetObject"] == [("Allow", objects, None), ("Allow", extracts, None)]
     assert by_action["s3:PutObject"] == [("Allow", objects, None)]
     ((effect, bucket, condition),) = by_action["s3:ListBucket"]
     assert (effect, bucket) == ("Allow", ["arn:aws:s3:::${Bucket}"])
     prefixes = condition["StringLike"]["s3:prefix"]
-    assert sorted(_render(p) for p in prefixes) == ["${Client}/athena-loads/*", "${Client}/sync/*"]
+    assert sorted(_render(p) for p in prefixes) == ["${Client}/athena-loads/*", "${Client}/extracts/*", "${Client}/sync/*"]
     assert {a for a in by_action if a.startswith("s3:")} == {"s3:GetObject", "s3:PutObject", "s3:ListBucket"}
 
 
@@ -297,13 +301,14 @@ def test_no_wildcard_actions_and_only_documented_wildcard_resources(resources):
         assert stmt["Effect"] == "Allow"
         assert all("*" not in a for a in _actions(stmt)), stmt
     star_actions = sorted(a for s in agent + task if "*" in _resources_of(s) for a in _actions(s))
-    assert star_actions == ["ec2:DescribeInstances", "ssm:GetCommandInvocation"]
+    assert star_actions == ["ec2:DescribeInstances", "ssm:DescribeInstanceInformation", "ssm:GetCommandInvocation"]
 
 
 def test_wildcard_resource_exceptions_are_commented_in_the_template():
     text = TEMPLATE.read_text(encoding="utf-8")
     assert re.search(r"(?i)GetCommandInvocation.*(resource-level|not support)", text, re.S)
     assert re.search(r"(?i)DescribeInstances.*(resource-level|not support)", text, re.S)
+    assert re.search(r"(?i)DescribeInstanceInformation.*(resource-level|not support)", text, re.S)
 
 
 def test_assume_role_principals(resources):
@@ -629,6 +634,81 @@ def test_task_role_and_boundary_allow_every_state_store_dynamodb_call(resources)
     allowed = {a for stmt in doc["Statement"] if stmt["Effect"] == "Allow" and table in _list(stmt["Resource"])
                for a in _actions(stmt)}
     assert used <= allowed, used - allowed
+
+
+BOX_PY = AWS_DIR.parent / "oregon_sync" / "controller" / "box.py"
+MAIN_PY = AWS_DIR.parent / "oregon_sync" / "controller" / "main.py"
+# S3 client methods of the controller's adapters -> the IAM actions that authorize them
+S3_METHOD_ACTIONS = {"get_object": {"s3:GetObject"}, "put_object": {"s3:PutObject"}, "head_object": {"s3:GetObject"},
+                     "copy_object": {"s3:GetObject", "s3:PutObject"}, "get_paginator": {"s3:ListBucket"}}
+
+
+def _client_calls(path, attribute):
+    """Method names of every low-level client call self.<attribute>.<method>(...) in a module."""
+    return set(re.findall(rf"self\.{attribute}\.(\w+)\(", path.read_text(encoding="utf-8")))
+
+
+def _camel(method):
+    return "".join(part.capitalize() for part in method.split("_"))
+
+
+def _boundary_allows(action, resource=None):
+    doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
+    for stmt in doc["Statement"]:
+        if stmt["Effect"] == "Allow" and action in _actions(stmt):
+            if resource is None or any(fnmatch.fnmatchcase(resource, r) for r in _list(stmt["Resource"])):
+                return True
+    return False
+
+
+def test_task_role_and_boundary_allow_every_box_call(resources):
+    used = {f"ssm:{_camel(m)}" for m in _client_calls(BOX_PY, "_ssm")} | {f"ec2:{_camel(m)}" for m in _client_calls(BOX_PY, "_ec2")}
+    assert used == {"ssm:SendCommand", "ssm:GetCommandInvocation", "ssm:DescribeInstanceInformation",
+                    "ec2:DescribeInstances", "ec2:StartInstances"}   # the scan works
+    by_action = _by_action(_task_role_policy(resources))
+    for action in sorted(used):
+        assert by_action.get(action), action
+        assert _boundary_allows(action), action
+
+
+def test_task_role_and_boundary_allow_every_s3_call_of_the_adapter_and_load_builder(resources):
+    methods = _client_calls(MAIN_PY, "_s3")
+    assert set(S3_METHOD_ACTIONS) >= methods >= {"get_object", "put_object", "copy_object", "get_paginator"}
+    used = set().union(*(S3_METHOD_ACTIONS[m] for m in methods))
+    granted = _by_action(_task_role_policy(resources))
+    bucket = "slh-migration-files-366218099789-us-east-1"
+    reads = ("oregano/sync/x", "oregano/athena-loads/L001/x", "oregano/extracts/run_7/demographicsmatch.csv")
+    writes = ("oregano/athena-loads/L001/x",)
+
+    def allows(action, key):
+        arn = f"arn:aws:s3:::{bucket}/{key}"
+        role = any(fnmatch.fnmatchcase(arn, r.replace("${Bucket}", bucket).replace("${Client}", "oregano"))
+                   for effect, res, _cond in granted.get(action, []) for r in res)
+        return role and _boundary_allows(action, arn)
+
+    assert all(allows("s3:GetObject", k) for k in reads)
+    assert all(allows("s3:PutObject", k) for k in writes)
+    assert not allows("s3:PutObject", "oregano/extracts/run_7/demographicsmatch.csv")   # the ETL export stays read-only
+    assert "s3:ListBucket" in used and _boundary_allows("s3:ListBucket")
+    doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
+    (listing,) = [s for s in doc["Statement"] if "s3:ListBucket" in _actions(s)]
+    assert "*/extracts/*" in listing["Condition"]["StringLike"]["s3:prefix"]
+
+
+BOX_TEMPLATE = AWS_DIR / "client-migration-source-db-stack.yaml"
+
+
+def test_box_instance_role_reads_and_lists_the_sync_prefix_for_the_staging_load():
+    box = yaml.load(BOX_TEMPLATE.read_text(encoding="utf-8"), Loader=_CfnLoader)
+    (policy,) = box["Resources"]["InstanceRole"]["Properties"]["Policies"]
+    unconditional = [s for s in _statements(policy["PolicyDocument"]) if "Fn::If" not in s]   # optional grants: !If
+    by_action = _by_action({"Statement": unconditional})
+    ((effect, (resource,), _),) = by_action["s3:GetObject"]
+    key_pattern = resource[resource.index("/${ClientCode}/") + 1:].replace("${ClientCode}", "oregano")   # after the bucket
+    assert effect == "Allow" and fnmatch.fnmatchcase("oregano/sync/R1/batches/B0001/pm/x.csv.gz", key_pattern)
+    ((effect, _, condition),) = by_action["s3:ListBucket"]
+    prefixes = [_render(p).replace("${ClientCode}", "oregano") for p in condition["StringLike"]["s3:prefix"]]
+    assert effect == "Allow" and any(fnmatch.fnmatchcase("oregano/sync/R1/batches/B0001/", p) for p in prefixes)
 
 
 # ---------------------------------------------------------------- service rollout and tag propagation
