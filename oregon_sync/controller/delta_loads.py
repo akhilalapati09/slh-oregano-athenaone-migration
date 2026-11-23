@@ -53,7 +53,9 @@ DELTA_EXPORT = UPDATE_FILES + INSERT_FILES + APPOINTMENT_FILES
 CANCEL = "appointment_cancel"
 CANCEL_COLUMN, CANCEL_REASON = "Appointment Cancel Reason", "deleted in source"
 STATE_DIR = "_state"
-UNSAFE, KEY_CHANGED = "appointments: not diffed - unsafe key", "key changed since baseline"
+UNSAFE = ("appointments: not diffed - unsafe key (baseline carried forward; changes pending until Appointment Record "
+          "Number 1 carries the PM appointment id in both the baseline and the current export)")
+KEY_CHANGED = "key changed since baseline"
 NOTES = ("clientrecordnumber: import as insert (no update)", "clinical: additions and changes only",
          "provider_worksheet, EHR_S00 and lookup outputs: not part of a delta load")
 Line = tuple[str, str]
@@ -185,7 +187,8 @@ class _Delta:
         self.files: dict[str, int] = {}
         self.keys: dict[str, tuple[str, ...]] = {}
         self.duplicates: dict[str, int] = {}
-        self.refused = False
+        self.refused = False     # a file refused for a changed key: the load is not balanced
+        self.pending = False     # the appointments were not diffed (unsafe key): their changes wait for a later cycle
 
     def deliver(self, name: str, path: Path, rows: int) -> None:
         if rows:
@@ -220,6 +223,21 @@ class _Delta:
                     written += 1
         return written
 
+    def carry(self, spec_name: str, file_name: str, key: tuple[str, ...] | None = None) -> None:
+        """The baseline's manifest copied unchanged as this load's full state: a file not diffed in this cycle (or with no
+        rows in it) contributes no current state, so its changes stay pending for a later cycle - deferred, not lost."""
+        new_prefix = loads.load_prefix(self.ctx.client, self.run.load_id)
+        self.ctx.objects.copy(f"{self.base_prefix}{loads.HASHES_DIR}/{spec_name}.csv.gz",
+                              f"{new_prefix}{loads.HASHES_DIR}/{spec_name}.csv.gz")
+        self.keys[file_name] = key if key is not None else self.baseline.keys.get(file_name, ())
+        self.duplicates[file_name] = self.baseline.duplicate_keys.get(file_name, 0)
+
+    def carry_state(self, name: str) -> None:
+        """An appointment file's state copy carried from the baseline (its _state copy, else its full data file)."""
+        state = f"{self.base_prefix}{STATE_DIR}/{name}.csv"
+        source = state if state in self.base_keys else f"{self.base_prefix}{name}.csv"
+        self.ctx.objects.copy(source, f"{loads.load_prefix(self.ctx.client, self.run.load_id)}{STATE_DIR}/{name}.csv")
+
     # ---- PM files ----
 
     def pm_file(self, name: str, export: str) -> dict:
@@ -230,60 +248,64 @@ class _Delta:
         if base is None:
             raise LoadError("OBJECT_MISSING", f"{name}.csv.gz")
         with open_manifest(manifest) as (key, now), open_manifest(base) as (base_key, before):
-            if key != base_key:
-                self.refused = True
-                entry = {"note": KEY_CHANGED, "rows": stats.rows, "key": list(key)}
-                counts = None
-            else:
-                counts = diff(now, before, insert_only=name in INSERT_FILES)
-        if counts is not None:
-            sent = self.select(src, name, key, counts.send, self.tmp / f"out-{name}.csv") if counts.send else 0
-            self.deliver(f"{name}.csv", self.tmp / f"out-{name}.csv", sent)
-            entry = counts.entry(key, sent)
+            counts = diff(now, before, insert_only=name in INSERT_FILES) if key == base_key else None
+        if counts is None:
+            self.refused = True
+            self.carry(name, f"{name}.csv", base_key)
+            return {"note": KEY_CHANGED, "rows": stats.rows, "key": list(key)}
+        sent = self.select(src, name, key, counts.send, self.tmp / f"out-{name}.csv") if counts.send else 0
+        self.deliver(f"{name}.csv", self.tmp / f"out-{name}.csv", sent)
         self.manifest(name, f"{name}.csv", manifest, key, stats.duplicate_keys)
-        return entry
+        return counts.entry(key, sent)
 
     # ---- appointments ----
 
     def appointments(self, export: str) -> dict:
+        """Both files as a unit. Their key kind - 'id' when every file with rows is keyed by Appointment Record Number 1,
+        else 'composite' - must be the same in the baseline and now (else KEY_CHANGED: refused); a composite key or a
+        repeated key (either load) is unsafe (UNSAFE: pending). Either way the baseline is carried forward."""
         sources, manifests, stats = {}, {}, {}
         for name in APPOINTMENT_FILES:
             sources[name] = self.tmp / f"{name}.csv"
             loads.download(self.ctx.objects, f"{export}{name}.csv", sources[name], f"{name}.csv")
             manifests[name], stats[name] = self.current(name, sources[name])
-            self.artefacts.deliver(self.run.load_id, {f"{STATE_DIR}/{name}.csv": sources[name]})
         bases = {name: self.baseline_manifest(name) for name in APPOINTMENT_FILES}
-        safe = all(stats[n].key == APPOINTMENT_KEY and not stats[n].duplicate_keys
-                   and self.baseline.keys.get(f"{n}.csv") == APPOINTMENT_KEY and not self.baseline.duplicate_keys.get(f"{n}.csv")
-                   and bases[n] is not None for n in APPOINTMENT_FILES)
-        entry: dict
-        if not safe:
-            self.refused = True
-            entry = {"note": UNSAFE, "rows": {f"{n}.csv": stats[n].rows for n in APPOINTMENT_FILES}}
-        else:
-            with contextlib.ExitStack() as stack:
-                now = [stack.enter_context(open_manifest(manifests[n])) for n in APPOINTMENT_FILES]
-                before = [stack.enter_context(open_manifest(bases[n])) for n in APPOINTMENT_FILES]
-                if {k for k, _ in now} != {k for k, _ in before}:
-                    self.refused = True
-                    entry = {"note": KEY_CHANGED}
-                else:
-                    result = diff_appointments(
-                        heapq.merge(*(_tagged(lines, n) for n, (_, lines) in zip(APPOINTMENT_FILES, now, strict=True))),
-                        heapq.merge(*(_tagged(lines, n) for n, (_, lines) in zip(APPOINTMENT_FILES, before, strict=True))))
-                    entry = {"added": result.added, "changed": result.changed, "deleted": result.deleted,
-                             "unchanged": result.unchanged}
-            if "note" not in entry:
-                for name in APPOINTMENT_FILES:
-                    sent = self.select(sources[name], name, APPOINTMENT_KEY, result.send[name], self.tmp / f"out-{name}.csv") \
-                        if result.send[name] else 0
-                    self.deliver(f"{name}.csv", self.tmp / f"out-{name}.csv", sent)
-                    entry[f"to_send_{name}"], entry[f"sent_{name}"] = len(result.send[name]), sent
-                expected = sum(len(c) for c in result.cancel.values())
-                written = self.cancellations(result.cancel) if expected else 0
-                entry["to_cancel"], entry["cancellations"] = expected, written
+        if any(b is None for b in bases.values()):
+            raise LoadError("OBJECT_MISSING", "appointment manifests")
+        base_keys, base_rows = {}, {}
+        for name in APPOINTMENT_FILES:
+            with open_manifest(bases[name]) as (key, lines):
+                base_keys[name], base_rows[name] = key, sum(1 for _ in lines)
+        current_kind = _kind({n: (stats[n].key, stats[n].rows) for n in APPOINTMENT_FILES})
+        baseline_kind = _kind({n: (base_keys[n], base_rows[n]) for n in APPOINTMENT_FILES})
+        repeated = any(stats[n].duplicate_keys or self.baseline.duplicate_keys.get(f"{n}.csv") for n in APPOINTMENT_FILES)
+        rows = {f"{n}.csv": stats[n].rows for n in APPOINTMENT_FILES}
+        if current_kind != baseline_kind or current_kind == "composite" or repeated:
+            if current_kind != baseline_kind:
+                self.refused = True
+            else:
+                self.pending = True
+            for name in APPOINTMENT_FILES:
+                self.carry(name, f"{name}.csv", base_keys[name])
+                self.carry_state(name)
+            return {"note": KEY_CHANGED if current_kind != baseline_kind else UNSAFE, "rows": rows}
+        with contextlib.ExitStack() as stack:
+            now = [stack.enter_context(open_manifest(manifests[n]))[1] for n in APPOINTMENT_FILES]
+            before = [stack.enter_context(open_manifest(bases[n]))[1] for n in APPOINTMENT_FILES]
+            result = diff_appointments(
+                heapq.merge(*(_tagged(lines, n) for n, lines in zip(APPOINTMENT_FILES, now, strict=True))),
+                heapq.merge(*(_tagged(lines, n) for n, lines in zip(APPOINTMENT_FILES, before, strict=True))))
+        entry = {"added": result.added, "changed": result.changed, "deleted": result.deleted, "unchanged": result.unchanged}
+        for name in APPOINTMENT_FILES:
+            out = self.tmp / f"out-{name}.csv"
+            sent = self.select(sources[name], name, APPOINTMENT_KEY, result.send[name], out) if result.send[name] else 0
+            self.deliver(f"{name}.csv", out, sent)
+            entry[f"to_send_{name}"], entry[f"sent_{name}"] = len(result.send[name]), sent
+        expected = sum(len(c) for c in result.cancel.values())
+        entry["to_cancel"], entry["cancellations"] = expected, self.cancellations(result.cancel) if expected else 0
         for name in APPOINTMENT_FILES:
             self.manifest(name, f"{name}.csv", manifests[name], stats[name].key, stats[name].duplicate_keys)
+            self.artefacts.deliver(self.run.load_id, {f"{STATE_DIR}/{name}.csv": sources[name]})
         return entry
 
     def cancellations(self, cancel: dict[str, set[bytes]]) -> int:
@@ -328,36 +350,34 @@ class _Delta:
         counts = Counts()
         with open_manifest(run_manifest) as (key, now), contextlib.ExitStack() as stack:
             base_key, before = stack.enter_context(open_manifest(base)) if base is not None else (key, iter(()))
-            if base_key != key:
-                self.refused = True
-                _, duplicates = write_manifest(state, key, now)          # this run's rows only: no merge possible
-                entry = {"note": KEY_CHANGED, "rows_in": rows_in, "key": list(key)}
-            else:
-                _, duplicates = write_manifest(state, key, merged_state(now, before, counts))
-                entry = None
-        if entry is None:
-            sent = self.select(src, spec_name, key, counts.send, self.tmp / f"out-{spec_name}.csv") if counts.send else 0
-            self.deliver(file_name, self.tmp / f"out-{spec_name}.csv", sent)
-            entry = counts.entry(key, sent) | {"rows_in": rows_in}
-            del entry["removed"]
+            duplicates = write_manifest(state, key, merged_state(now, before, counts))[1] if base_key == key else None
+        if duplicates is None:
+            self.refused = True
+            self.carry(spec_name, file_name, base_key)
+            return {"note": KEY_CHANGED, "rows_in": rows_in, "key": list(key)}
+        sent = self.select(src, spec_name, key, counts.send, self.tmp / f"out-{spec_name}.csv") if counts.send else 0
+        self.deliver(file_name, self.tmp / f"out-{spec_name}.csv", sent)
         self.manifest(spec_name, file_name, state, key, duplicates)
+        entry = counts.entry(key, sent) | {"rows_in": rows_in}
+        del entry["removed"]
         return entry
 
-    def carry(self, spec_name: str, file_name: str) -> None:
-        """A clinical manifest of the baseline with no rows in this run: copied unchanged as this load's full state."""
-        source = f"{self.base_prefix}{loads.HASHES_DIR}/{spec_name}.csv.gz"
-        self.ctx.objects.copy(source, f"{loads.load_prefix(self.ctx.client, self.run.load_id)}{loads.HASHES_DIR}/"
-                                      f"{spec_name}.csv.gz")
-        self.keys[file_name] = self.baseline.keys.get(file_name, ())
-        self.duplicates[file_name] = self.baseline.duplicate_keys.get(file_name, 0)
+
+def _kind(files: dict[str, tuple[tuple[str, ...], int]]) -> str:
+    """'id' when every appointment file with rows is keyed by the PM appointment id, else 'composite'."""
+    return "id" if all(key == APPOINTMENT_KEY for key, rows in files.values() if rows) else "composite"
 
 
 def _balanced(recon: dict) -> bool:
+    """Every diffed file's rows accounted for; a file refused for a changed key is not balanced; appointments that were
+    not diffed for an unsafe key do not count either way (pending: their changes wait in the carried baseline)."""
     entries = [*recon["files"].values(), *recon["clinical"].values(), *([recon["documents"]] if recon["documents"] else [])]
     appointments = recon["appointments"]
-    if any("note" in e for e in [*entries, appointments]):
+    if any(e.get("note") == KEY_CHANGED for e in [*entries, appointments]):
         return False
     rows = all(e["sent"] == e["to_send"] for e in entries)
+    if appointments.get("note") == UNSAFE:
+        return rows and all(t["landed"] == t["loaded"] for t in recon["staging"].values())
     appointment_rows = all(appointments[f"sent_{n}"] == appointments[f"to_send_{n}"] for n in APPOINTMENT_FILES)
     staging = all(t["landed"] == t["loaded"] for t in recon["staging"].values())
     return rows and appointment_rows and appointments["cancellations"] == appointments["to_cancel"] and staging
@@ -410,13 +430,15 @@ def build_delta_load(ctx: StageContext, run: Run, sink: loads.AthenaSink | None 
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "phase": "delta",
                  "baseline": baseline.load_id, "touched": run.touched, "batches": len(batches), "files": files,
                  "appointments": appointments, "clinical": clinical, "documents": documents,
-                 "not_in_delta": skipped, "notes": list(NOTES), "staging": loads.staging_totals(batches), "empty": empty}
+                 "not_in_delta": skipped, "notes": list(NOTES), "staging": loads.staging_totals(batches), "empty": empty,
+                 "appointments_pending": delta.pending}
         recon["balanced"] = _balanced(recon)
         report = tmp / loads.RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")
         delta.artefacts.deliver(run.load_id, {loads.RECONCILIATION: report})
     built = Load(run.load_id, "empty" if empty else "awaiting_approval", delta.files, None, None,
-                 0 if existing is None else existing.version + 1, run.run_id, delta.keys, delta.duplicates, recon["balanced"])
+                 0 if existing is None else existing.version + 1, run.run_id, delta.keys, delta.duplicates, recon["balanced"],
+                 appointments_pending=delta.pending)
     ctx.state.put_load(built, None if existing is None else existing.version)
     ctx.log.info("delta_built run=%s load=%s baseline=%s files=%d rows=%d status=%s balanced=%s", run.run_id, run.load_id,
                  baseline.load_id, len(delta.files), sum(delta.files.values()), built.status, recon["balanced"])

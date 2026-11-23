@@ -117,6 +117,7 @@ class Load:
     rejected_by: str | None = None
     rejected_at: str | None = None
     rejected_reason: str | None = None
+    appointments_pending: bool = False   # a delta that carried its appointment baseline (unsafe key): changes still pending
 
 
 def bump(obj: _T) -> _T:
@@ -312,7 +313,7 @@ def load_to_item(load: Load) -> dict[str, Any]:
         "approved_at": load.approved_at, "version": load.version, "run_id": load.run_id,
         "keys": {name: list(columns) for name, columns in load.keys.items()}, "duplicate_keys": load.duplicate_keys,
         "balanced": load.balanced, "rejected_by": load.rejected_by, "rejected_at": load.rejected_at,
-        "rejected_reason": load.rejected_reason,
+        "rejected_reason": load.rejected_reason, "appointments_pending": load.appointments_pending,
     })
 
 
@@ -321,4 +322,5 @@ def item_to_load(item: dict[str, Any]) -> Load:
     a = _from_item(item)
     return Load(a["load_id"], a["status"], a["files"], a.get("approved_by"), a.get("approved_at"), a["version"],
                 a.get("run_id"), {name: tuple(cols) for name, cols in a.get("keys", {}).items()}, a.get("duplicate_keys", {}),
-                a.get("balanced"), a.get("rejected_by"), a.get("rejected_at"), a.get("rejected_reason"))
+                a.get("balanced"), a.get("rejected_by"), a.get("rejected_at"), a.get("rejected_reason"),
+                a.get("appointments_pending", False))

@@ -214,3 +214,8 @@ def test_delta_run_fields_round_trip_and_validate():
     with pytest.raises(StateError) as err:
         validate_run(dataclasses.replace(run, touched={"patient_ids": 1}))
     assert err.value.code == "BAD_TOUCHED"
+
+
+def test_load_appointments_pending_round_trip():
+    load = dataclasses.replace(LOAD, appointments_pending=True)
+    assert item_to_load(load_to_item(load)) == load and LOAD.appointments_pending is False

@@ -8,6 +8,7 @@ import dataclasses
 import pytest
 
 from oregon_sync.controller.items import Load, Run
+from oregon_sync.controller import operator as operator_module
 from oregon_sync.controller.operator import ControllerError
 from oregon_sync.controller.state import StaleState
 from oregon_sync.controller.tests.fakes import CLIENT, OLD_MARKS, bootstrap, run_of, silence
@@ -529,3 +530,25 @@ def test_etl_done_clears_a_refused_build_and_status_shows_it(env):
     env.objects.put(EXPORT + "demographicsmatch.csv", b"synthetic")
     assert env.operator().etl_done(7, None).build_refused is None
     assert not any(line.startswith("build_refused=") for line in env.operator().status(None))
+
+
+# ---- M6 fix round 1: file-less unbalanced loads, pending appointments ----------------------------------------------------
+
+def test_a_file_less_unbalanced_load_approves_only_with_allow_unbalanced(env):
+    run = migration_awaiting(env, phase="delta")
+    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], files={}, balanced=False)
+    for allow, code in ((False, "LOAD_UNBALANCED"),):
+        with pytest.raises(ControllerError) as err:
+            env.operator().approve_load("L001", "Ops Reviewer", allow_unbalanced=allow)
+        assert err.value.code == code
+    assert env.operator().approve_load("L001", "Ops Reviewer", allow_unbalanced=True) == 0
+    assert env.objects.copies == [] and env.state.runs[run.run_id].status == "delivered"
+    assert env.state.marks == {"pm": run.run_id, "last_load": "L001"}
+
+
+def test_status_warns_while_a_load_carries_pending_appointments(env):
+    run = migration_awaiting(env, phase="delta")
+    assert not any(line.startswith("warning:") for line in env.operator().status(run.run_id))
+    env.state.loads["L001"] = dataclasses.replace(env.state.loads["L001"], appointments_pending=True)
+    warnings = [line for line in env.operator().status(run.run_id) if line.startswith("warning:")]
+    assert warnings == [operator_module.PENDING_WARNING] and env.operator().appointments_pending("L001")

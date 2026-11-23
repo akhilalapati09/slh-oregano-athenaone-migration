@@ -62,14 +62,17 @@ def baseline(env, ctx):
     return load
 
 
-def delta_run(env, problems=None) -> Run:
-    """The delta run DELTA (load L002, ETL run 8): one batch whose EHR problems are `problems` (default: 5100 unchanged)."""
+def delta_run(env, problems=None, run_id: str = DELTA, load_id: str = "L002", etl_run: int = 8, parts=None) -> Run:
+    """A delta run (default DELTA, load L002, ETL run 8) with one batch whose EHR problems are `problems` (default: 5100
+    unchanged), or with `parts` (batch id -> raw EHR_S01_problems.csv.gz bytes)."""
     rows = problems if problems is not None else [full.problem_rows(1, 100)[0]]
-    batch = Batch(DELTA, "B0001", (900101,), {"pm": "verified", "ehr": "verified"}, {}, {"pm": "c1", "ehr": "c2"}, {}, 4,
-                  1700000000.0, 0, full.COUNTS)
-    env.state.batch_map[(DELTA, "B0001")] = batch
-    env.objects.put(keys.part_key(CLIENT, DELTA, "B0001", "ehr", "EHR_S01_problems.csv.gz"), full.gz(full.PROBLEMS, rows))
-    return Run(DELTA, "delta", "building", "L002", "2026-11-24T12:00:00Z", 6, etl_run=8, touched={"patients": 1})
+    parts = parts if parts is not None else {"B0001": full.gz(full.PROBLEMS, rows)}
+    for n, (batch_id, data) in enumerate(sorted(parts.items()), start=1):
+        batch = Batch(run_id, batch_id, (900100 + n,), {"pm": "verified", "ehr": "verified"}, {}, {"pm": "c1", "ehr": "c2"},
+                      {}, 4, 1700000000.0, 0, full.COUNTS)
+        env.state.batch_map[(run_id, batch_id)] = batch
+        env.objects.put(keys.part_key(CLIENT, run_id, batch_id, "ehr", "EHR_S01_problems.csv.gz"), data)
+    return Run(run_id, "delta", "building", load_id, "2026-11-24T12:00:00Z", 6, etl_run=etl_run, touched={"patients": 1})
 
 
 def recon(env) -> dict:
@@ -146,13 +149,17 @@ def test_new_and_changed_pm_rows_are_sent_and_a_removed_patient_is_only_counted(
     assert load.files["demographicsmatch.csv"] == 2
 
 
-def test_unsafe_composite_appointment_keys_are_not_diffed(env, ctx, baseline):
+def test_appointments_whose_key_fell_back_to_the_composite_are_refused_and_carried(env, ctx, baseline):
     blank = [r[:-1] + [""] for r in HISTORY]                                          # no PM appointment id any more
     export(env, 8, appointment_history=(APPT, blank))
     load = delta_loads.build_delta_load(ctx, delta_run(env))
     assert not any(n.startswith("appointment") for n in load.files)
-    assert recon(env)["appointments"]["note"] == "appointments: not diffed - unsafe key"
-    assert load.balanced is False and load.status == "awaiting_approval"
+    assert recon(env)["appointments"]["note"] == "key changed since baseline"
+    assert load.balanced is False and load.status == "awaiting_approval" and not load.appointments_pending
+    for name in ("appointment_future", "appointment_history"):                         # the baseline is carried unchanged
+        assert env.objects.data[L2 + f"_hashes/{name}.csv.gz"] == env.objects.data[L1 + f"_hashes/{name}.csv.gz"]
+        assert env.objects.data[L2 + f"_state/{name}.csv"] == env.objects.data[L1 + f"{name}.csv"]
+    assert load.keys["appointment_history.csv"] == ("Appointment Record Number 1",)
 
 
 def test_a_key_changed_since_the_baseline_is_never_compared(env, ctx, baseline):
@@ -164,6 +171,8 @@ def test_a_key_changed_since_the_baseline_is_never_compared(env, ctx, baseline):
     load = delta_loads.build_delta_load(ctx, delta_run(env))
     assert recon(env)["files"]["patientinsurance.csv"]["note"] == "key changed since baseline"
     assert "patientinsurance.csv" not in load.files and load.balanced is False
+    assert env.objects.data[L2 + "_hashes/patientinsurance.csv.gz"] == env.objects.data[manifest]   # carried unchanged
+    assert load.keys["patientinsurance.csv"] == ("Client Record Number 1",)
 
 
 def test_a_clinical_entry_reported_in_two_overlapping_cycles_is_sent_once(env, ctx, baseline):
@@ -268,3 +277,31 @@ def test_a_rejected_delta_leaves_the_marks_for_the_next_cycle(env, ctx, baseline
     env.controller(stages.registry(ctx)).tick()
     env.operator().reject_load("L002", "Ops Reviewer", "NOT_WANTED")
     assert env.state.runs[DELTA].failed_in == "approval" and env.state.marks == {"last_load": "L001"}
+
+
+def test_a_clinical_file_whose_key_changed_carries_its_baseline_manifest(env, ctx, baseline):
+    manifest = L1 + "_hashes/EHR_S01_problems.csv.gz"
+    lines = gzip.decompress(env.objects.data[manifest]).decode("ascii").splitlines()
+    env.objects.put(manifest, gzip.compress(("\n".join(['#key=["src_other_id"]'] + lines[1:]) + "\n").encode()))
+    export(env, 8)
+    load = delta_loads.build_delta_load(ctx, delta_run(env, full.problem_rows(2, 100)))
+    assert recon(env)["clinical"]["EHR_S01_problems"]["note"] == "key changed since baseline"
+    assert env.objects.data[L2 + "_hashes/EHR_S01_problems.csv.gz"] == env.objects.data[manifest]   # full state kept
+    assert "clinical/EHR_S01_problems.csv" not in load.files and load.balanced is False
+
+
+def test_a_crlf_ehr_artifact_with_quoted_fields_is_sent_once(env, ctx, baseline):
+    tricky = ["Legacy Patient ID", "PMX900101", "TEST, PATIENT", "01/15/1970", 'say "hi"\r\nnext', "5400"]
+    export(env, 8)
+    load = delta_loads.build_delta_load(ctx, delta_run(env, [tricky]))
+    assert read(env, L2 + "clinical/EHR_S01_problems.csv") == [full.PROBLEMS, tricky]
+    assert load.files["clinical/EHR_S01_problems.csv"] == 1
+
+
+def test_a_touched_set_spanning_two_batches(env, ctx, baseline):
+    edited = full.problem_rows(1, 200)[0][:4] + ["7777"] + full.problem_rows(1, 200)[0][5:]   # 5200 (baseline batch 2)
+    parts = {"B0001": full.gz(full.PROBLEMS, full.problem_rows(2, 100)), "B0002": full.gz(full.PROBLEMS, [edited])}
+    export(env, 8)
+    load = delta_loads.build_delta_load(ctx, delta_run(env, parts=parts))
+    assert read(env, L2 + "clinical/EHR_S01_problems.csv") == [full.PROBLEMS, edited]
+    assert recon(env)["clinical"]["EHR_S01_problems"]["rows_in"] == 3 and load.balanced is True

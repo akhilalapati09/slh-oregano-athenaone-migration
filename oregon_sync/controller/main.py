@@ -35,7 +35,7 @@ from typing import Any, BinaryIO
 from oregon_sync.common.protocol import Command, encode
 from oregon_sync.controller import scheduler, stages
 from oregon_sync.controller.box import Box
-from oregon_sync.controller.operator import ControllerError, Operator
+from oregon_sync.controller.operator import PENDING_WARNING, ControllerError, Operator
 from oregon_sync.controller.service import WAIT_S, Controller, Message
 from oregon_sync.controller.state import StateStore
 
@@ -218,6 +218,8 @@ def _sync_now(app: App, args: argparse.Namespace) -> int:
 def _approve_load(app: App, args: argparse.Namespace) -> int:
     files = app.operator.approve_load(args.load_id, args.by, args.allow_unbalanced)
     print(f"approved load={args.load_id} files={files}")
+    if app.operator.appointments_pending(args.load_id):
+        print(PENDING_WARNING)
     return 0
 
 

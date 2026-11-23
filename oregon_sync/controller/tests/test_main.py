@@ -331,3 +331,13 @@ def test_sync_now_cli_and_the_interval_setting(fakes, capsys):
         m.load_env(ENV | {"SYNC_INTERVAL_HOURS": "0"})
     assert err.value.variable == "SYNC_INTERVAL_HOURS"
     assert m.build_app(m.load_env(ENV | {"SYNC_INTERVAL_HOURS": "6"})).controller._schedule_hours == 6
+
+
+def test_approve_load_cli_warns_about_pending_appointments(fakes, capsys):
+    fakes.state.loads["L006"] = Load("L006", "awaiting_approval", {"patients.csv": 1}, None, None, 0, balanced=True,
+                                     appointments_pending=True)
+    fakes.objects.put(f"{CLIENT}/athena-loads/L006/patients.csv", b"synthetic")
+    assert cli(fakes, "approve-load", "L006", "--by", "Ops Reviewer") == 0
+    out = capsys.readouterr().out.strip().splitlines()
+    assert out == ["approved load=L006 files=1", "warning: appointments not diffed - changes pending until Appointment "
+                   "Record Number 1 carries the PM appointment id"]

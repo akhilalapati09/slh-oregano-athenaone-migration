@@ -30,6 +30,8 @@ _LOAD_ID = re.compile(r"L[0-9]{3,}")
 _APPROVER = re.compile(r"[A-Za-z0-9 ._@-]{1,64}")
 _REASON = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")  # an identifier-shaped code, never free text
 FINISHED = ("failed", "delivered", "empty")
+PENDING_WARNING = ("warning: appointments not diffed - changes pending until Appointment Record Number 1 carries the PM "
+                   "appointment id")
 
 
 class ControllerError(RuntimeError):
@@ -93,6 +95,8 @@ class Operator:
             lines.append("touched " + " ".join(f"{k}={v}" for k, v in run.touched.items()))
         if run.phase == "delta" and run.status not in scheduler.IN_PROGRESS:
             lines.append(f"outcome={run.status}")
+        if run.load_id is not None and self.appointments_pending(run.load_id):
+            lines.append(PENDING_WARNING)
         return lines
 
     def etl_done(self, etl_run: int, run_id: str | None) -> Run:
@@ -133,6 +137,8 @@ class Operator:
             run awaiting                                         APPROVAL_IN_PROGRESS; start-run --phase delta:
                                                                  APPROVAL_IN_PROGRESS
             run delivered                                     -> done: approve-load changes nothing
+        A load with no files (a delta that refused a file and has nothing else to send) is approved only with
+        allow_unbalanced: no copies, the marks move, the refused files' baselines stay carried.
         Refused before step 1: LOAD_UNBALANCED unless allow_unbalanced, RUN_FAILED / RUN_NOT_AWAITING_APPROVAL when its run
         is not awaiting approval, EMPTY_LOAD, LOAD_FILE_MISSING (a recorded file absent: nothing is copied). Returns the
         file count."""
@@ -147,8 +153,8 @@ class Operator:
                 raise ControllerError("RUN_FAILED")
             if run is not None and run.status != "awaiting_approval":
                 raise ControllerError("RUN_NOT_AWAITING_APPROVAL")
-            if not load.files:
-                raise ControllerError("EMPTY_LOAD")
+            if not load.files and not allow_unbalanced:
+                raise ControllerError("EMPTY_LOAD")   # an unbalanced load with nothing to send moves the marks only
             prefix = loads.load_prefix(self._client, load_id)
             present = set(self._objects.keys(prefix))
             missing = sorted(name for name in load.files if prefix + name not in present)
@@ -164,6 +170,11 @@ class Operator:
             self._state.put_run(bump(replace(run, status="delivered")), run.version)
             log.info("run_delivered run=%s load=%s", run.run_id, load_id)
         return len(load.files)
+
+    def appointments_pending(self, load_id: str) -> bool:
+        """True when the load carried its appointment baseline forward (unsafe key): its appointment changes still wait."""
+        load = self._state.get_load(load_id) if _LOAD_ID.fullmatch(load_id) else None
+        return load is not None and load.appointments_pending
 
     def reject_load(self, load_id: str, by: str, reason: str) -> Load:
         """The operator refuses a load: it becomes rejected (never approvable) and its run failed with failed_in="approval",
