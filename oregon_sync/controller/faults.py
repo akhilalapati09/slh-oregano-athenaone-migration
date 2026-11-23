@@ -12,7 +12,8 @@ TRANSIENT_CODES = frozenset({
     "RequestExpired", "Throttling", "ThrottlingException", "RequestThrottled", "RequestLimitExceeded",
     "ProvisionedThroughputExceededException", "TransactionConflictException",   # DynamoDB throttles
 })
-CONNECTION_ERRORS = (ConnectionError, TimeoutError, bexc.ConnectionError, bexc.HTTPClientError)
+CONNECTION_ERRORS = (ConnectionError, TimeoutError, bexc.ConnectionError, bexc.HTTPClientError,
+                     bexc.IncompleteReadError, bexc.ResponseStreamingError)   # a body cut short while streaming
 MISSING_CODES = ("NoSuchKey", "404", "NotFound")
 
 

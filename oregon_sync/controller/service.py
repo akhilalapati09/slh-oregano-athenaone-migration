@@ -124,6 +124,7 @@ class Controller:
         self._now, self._new_id = now, new_id
         self._stages = stages
         self._schedule_hours = schedule_hours   # None: the loop never starts a delta by itself
+        self._schedule_refused: str | None = None   # the last refused scheduled start (reason/code), logged once
         self._bootstrap = Bootstrap(state, objects, client, bucket, now, new_id)
         self._unstaged: tuple[str, str] | None = None  # (run_id, status) already logged as having no stage
 
@@ -229,8 +230,12 @@ class Controller:
         try:
             run = self.start_run(None, "delta", full_snapshot=full, request=request if reason == "requested" else None)
         except (ControllerError, StaleState) as exc:
-            log.warning("delta_not_started reason=%s code=%s", reason, getattr(exc, "code", type(exc).__name__))
+            refusal = f"{reason}/{getattr(exc, 'code', type(exc).__name__)}"
+            if refusal != self._schedule_refused:   # once per state change, not on every tick
+                log.warning("delta_not_started reason=%s code=%s", reason, refusal.split("/", 1)[1])
+                self._schedule_refused = refusal
             return
+        self._schedule_refused = None
         log.info("delta_scheduled run=%s reason=%s full_snapshot=%s", run.run_id, reason, full)
         if reason == "requested":
             self._clear_request(request, run.run_id)

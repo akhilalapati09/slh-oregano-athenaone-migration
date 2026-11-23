@@ -336,3 +336,21 @@ def test_building_retries_a_dynamodb_throttle(env, ctx, code):
     assert stage(run) == run                                 # retried later, not refused
     env.clock.t += stages.BUILD_RETRY_S[0]
     assert stage(run).status == "awaiting_approval"
+
+
+# ---- final review minor 7l -----------------------------------------------------------------------------------------------
+
+def test_loading_counts_an_unexpected_exception_as_a_failed_attempt_named_by_its_class(env, ctx, box, caplog):
+    run = loading_run(env, batches=1)
+    box.fail = [KeyError("synthetic")] * stages.MAX_LOAD_ATTEMPTS
+    stage = stages.LoadingStage(ctx)
+    with caplog.at_level("WARNING", logger="test.stages"):
+        assert stage(run) == run
+    batch = env.state.batches(RUN_ID)[0]
+    assert (batch.load_attempts, batch.load_failed_at, batch.loaded_at) == (1, env.clock.t, None)
+    text = " | ".join(caplog.messages)
+    assert "code=KeyError at=oregon_sync.controller.tests.fakes:" in text and "synthetic" not in text   # no message
+    for backoff in stages.LOAD_BACKOFF_S:
+        env.clock.t += backoff
+        run = stage(run)
+    assert (run.status, run.failed_in) == ("failed", "loading")

@@ -383,3 +383,10 @@ def test_excluded_document_rows_are_counted_in_a_delta(env, ctx, baseline):
                                            "uploaded", ""]]))
     delta_loads.build_delta_load(ctx, run)
     assert recon(env)["documents"]["excluded_rows"] == 1 and recon(env)["excluded"]["excluded_document_rows"] == 1
+
+
+def test_an_unbalanced_reconciliation_never_makes_an_empty_delta(env, ctx, baseline, monkeypatch):
+    export(env, 8)                                                                   # nothing changed ...
+    monkeypatch.setattr(delta_loads, "_balanced", lambda recon: False)               # ... but the counts do not add up
+    load = delta_loads.build_delta_load(ctx, delta_run(env))
+    assert (load.status, load.balanced) == ("awaiting_approval", False) and recon(env)["empty"] is False

@@ -439,15 +439,16 @@ def build_delta_load(ctx: StageContext, run: Run, sink: loads.AthenaSink | None 
                 delta.carry(name, file_name)
         staging = loads.staging_totals(batches)
         staging_balanced = all(t["landed"] == t["loaded"] for t in staging.values())
-        empty = not delta.files and not delta.refused and staging_balanced   # a staging gap is never an empty cycle
+        no_change = not delta.files and not delta.refused and staging_balanced   # a staging gap is never an empty cycle
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "phase": "delta",
                  "baseline": baseline.load_id, "touched": run.touched, "batches": len(batches), "files": files,
                  "appointments": appointments, "clinical": clinical, "documents": documents,
-                 "not_in_delta": skipped, "notes": list(NOTES), "staging": staging, "empty": empty,
+                 "not_in_delta": skipped, "notes": list(NOTES), "staging": staging, "empty": False,
                  "appointments_pending": delta.pending,
                  "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows,
                               "excluded_document_rows": documents.get("excluded_rows", 0)}}
         recon["balanced"] = _balanced(recon)
+        empty = recon["empty"] = no_change and recon["balanced"]   # counts that do not add up are never an empty cycle
         report = tmp / loads.RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")
         delta.artefacts.deliver(run.load_id, {loads.RECONCILIATION: report})

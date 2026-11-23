@@ -58,11 +58,20 @@ def _counts(counts: dict[str, LoadCount]) -> dict[str, dict[str, int]]:
     return {table: dict(zip(LOAD_COUNT_FIELDS, (c.landed, c.loaded, c.nulled), strict=True)) for table, c in counts.items()}
 
 
+def _raised_at(exc: BaseException) -> str:
+    """module:line where an exception was raised - visible in the log without its message (which may carry data)."""
+    tb = exc.__traceback__
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    return f"{tb.tb_frame.f_globals.get('__name__', '?')}:{tb.tb_lineno}" if tb is not None else "?"
+
+
 class LoadingStage:
     """One batch per call, in the planner's batch order, so a tick stays one box load long and progress is stored between
     batches. The reference tables travel with the lowest batch (as the planner asked the agent); EHR files are expected
-    only from a batch whose EHR step was sent (no PM PatientId in a batch: nothing extracted). A BoxError or an AWS /
-    network error is a failed attempt, counted on the batch with its time; the next attempt waits LOAD_BACKOFF_S; the
+    only from a batch whose EHR step was sent (no PM PatientId in a batch: nothing extracted). A BoxError, an AWS /
+    network error or any unexpected exception (coded with its class name, logged with where it was raised) is a failed
+    attempt, counted on the batch with its time; the next attempt waits LOAD_BACKOFF_S; the
     MAX_LOAD_ATTEMPTS-th consecutive failure fails the run (failed_in="loading": `resume` can send it back)."""
 
     def __init__(self, ctx: StageContext):
@@ -84,8 +93,12 @@ class LoadingStage:
             counts = ctx.box.load_batch(ctx.client, run.run_id, batch.batch_id, batch.patient_profile_ids,
                                         include_reference=batch.batch_id == batches[0].batch_id,
                                         expect_ehr="ehr" in batch.command_ids)
-        except LOAD_FAULTS as exc:
+        except Exception as exc:   # LOAD_FAULTS by their code; anything else (a bug) by its class name, with where it was raised
             attempts, code = batch.load_attempts + 1, fault_code(exc)
+            if not isinstance(exc, LOAD_FAULTS):
+                code = type(exc).__name__
+                ctx.log.error("stage_load_unexpected run=%s batch=%s code=%s at=%s", run.run_id, batch.batch_id, code,
+                              _raised_at(exc))
             ctx.state.put_batch(bump(replace(batch, load_attempts=attempts, load_failed_at=ctx.now())), batch.version)
             if attempts >= MAX_LOAD_ATTEMPTS:
                 ctx.log.error("stage_load_failed run=%s batch=%s code=%s attempts=%d", run.run_id, batch.batch_id, code,

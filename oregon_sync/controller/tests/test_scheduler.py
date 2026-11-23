@@ -223,3 +223,25 @@ def test_a_request_already_served_by_the_active_run_is_cleared_not_run_again(env
     env.state.runs[served.run_id] = dataclasses.replace(served, status="empty")
     ctl.tick()
     assert env.state.active == served.run_id and env.state.marks["sync_request"].startswith("done:")
+
+
+def test_a_refused_scheduled_start_is_logged_once_per_state_change(env, caplog):
+    migration_delivered(env)
+    ehr = env.state.marks.pop("ehr")                                   # start_run refuses NO_MIGRATION on every tick
+    ctl = scheduled(env)
+    with caplog.at_level("WARNING", logger="oregon_sync.controller.service"):
+        for _ in range(3):
+            ctl.tick()
+            env.clock.t += 20
+    assert caplog.text.count("delta_not_started") == 1 and env.state.active == OLD_RUN
+    env.state.marks["ehr"] = ehr
+    ctl.tick()
+    assert run_of(env).phase == "delta"                                # started: a later refusal is logged again
+    caplog.clear()
+    env.state.marks.pop("ehr")
+    env.state.runs[env.state.active] = dataclasses.replace(run_of(env), status="empty")
+    env.clock.t += 25 * H
+    with caplog.at_level("WARNING", logger="oregon_sync.controller.service"):
+        ctl.tick()
+        ctl.tick()
+    assert caplog.text.count("delta_not_started") == 1
