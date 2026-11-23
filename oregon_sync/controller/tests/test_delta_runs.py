@@ -107,7 +107,7 @@ def test_a_delta_without_changes_ends_empty_and_moves_its_marks(env):
     run = run_of(env)
     assert run.status == "empty" and env.state.batches(DELTA) == []
     assert run.touched == {"patients": 0, "from_pm": 0, "from_ehr": 0, "both": 0, "new": 0, "unknown_ehr_ids": 0,
-                           "invalid_ehr_ids": 0}
+                           "invalid_ehr_ids": 0, "excluded_ehr_ids": 0}
     assert env.state.marks == {"pm": DELTA, "ehr": WATERMARK, "last_load": "L001", "migration_done": OLD_RUN}
 
 
@@ -131,7 +131,7 @@ def test_a_delta_plans_batches_over_the_touched_patients(env, artifact, caplog):
     assert run.status == "extracting"
     assert [b.patient_profile_ids for b in env.state.batches(DELTA)] == [(900001, 900002, 900005)]
     assert run.touched == {"patients": 3, "from_pm": 2, "from_ehr": 1, "both": 0, "new": 1, "unknown_ehr_ids": 1,
-                           "invalid_ehr_ids": 1}
+                           "invalid_ehr_ids": 1, "excluded_ehr_ids": 0}
     assert run.pending_marks == {"pm": DELTA, "ehr": "2026-11-23T11:00:00"}
     assert run.snapshot_tables == ("PatientProfile",)
     extracts = [c for c in env.queue.sent if c.kind.startswith("extract_")]
@@ -237,3 +237,12 @@ def test_a_full_snapshot_delta_touches_every_listed_patient_and_ignores_the_old_
     assert stored.status == "extracting" and stored.touched["patients"] == len(PATIENTS)
     assert [b.patient_profile_ids for b in env.state.batches(DELTA)] == [tuple(p for p, _, _ in PATIENTS)]
     assert "full_snapshot=true" in env.operator().status(None)
+
+
+
+def test_an_ehr_change_of_an_excluded_patient_does_not_touch_them(env):
+    migration_delivered(env)
+    env.agent.changed_ehr = ["PMX900004"]                    # 900004 is listed but not included
+    delta(env)
+    run = run_of(env)
+    assert run.status == "empty" and run.touched["excluded_ehr_ids"] == 1 and run.touched["unknown_ehr_ids"] == 0

@@ -84,7 +84,8 @@ def attach_key(batch_id: str) -> str:
 
 
 def problem_rows(n: int, start: int) -> list[list[str]]:
-    return [["Legacy Patient ID", f"PMX9{start + i:05d}", "TESTPATIENT", "01/15/1970", "1234", str(5000 + start + i)]
+    """n problems of the batch's two patients (PMX9<start+1> / PMX9<start+2>, alternating), ids 5000+start+i."""
+    return [["Legacy Patient ID", f"PMX9{start + 1 + i % 2:05d}", "TESTPATIENT", "01/15/1970", "1234", str(5000 + start + i)]
             for i in range(n)]
 
 
@@ -167,9 +168,10 @@ def test_reconciliation_counts_balance(env, ctx, ready):
     assert (recon["load_id"], recon["run_id"], recon["etl_run"], recon["batches"], recon["patients"]) == (
         "L001", RUN_ID, 7, 2, 4)
     assert recon["balanced"] is True
-    assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 5, "rows_out": 5, "batches": 2}
-    assert recon["clinical"]["EHR_S05_vitals_B"] == {"rows_in": 2, "rows_out": 2, "batches": 1}
-    assert recon["documents"] == {"rows_in": 5, "uploaded": 2, "rows_out": 2,
+    assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 5, "rows_out": 5, "batches": 2, "excluded_rows": 0}
+    assert recon["clinical"]["EHR_S05_vitals_B"] == {"rows_in": 2, "rows_out": 2, "batches": 1, "excluded_rows": 0}
+    assert recon["excluded"] == {"excluded_patients": 0, "excluded_clinical_rows": 0}
+    assert recon["documents"] == {"rows_in": 5, "uploaded": 2, "rows_out": 2, "excluded_rows": 0,
                                   "not_uploaded": {"failed/FILE_LOCKED": 1, "rejected/FILE_MISSING": 2}}
     assert recon["staging"] == {"PatientProfile": {"landed": 4, "loaded": 4, "nulled": 0},
                                 "ehr_s01_problems": {"landed": 2, "loaded": 2, "nulled": 2}}
@@ -230,7 +232,8 @@ def test_a_run_without_attachments_has_no_documents_file(env, ctx):
     put_batches(env)
     load = loads.build_full_load(ctx, building())
     assert LOAD + "documents.csv" not in env.objects.data and "documents.csv" not in load.files
-    assert reconciliation(env)["documents"] == {"rows_in": 0, "uploaded": 0, "rows_out": 0, "not_uploaded": {}}
+    assert reconciliation(env)["documents"] == {"rows_in": 0, "uploaded": 0, "rows_out": 0, "excluded_rows": 0,
+                                                "not_uploaded": {}}
 
 
 def test_load_item_awaits_approval_with_rows_per_file(env, ctx, ready):
@@ -465,7 +468,8 @@ def test_a_header_only_segment_is_delivered_with_zero_rows(env, ctx, ready):
         env.objects.put(ehr_key(batch_id, "EHR_S08_surgical_history"), gz(["Client Record Number 1", "src_problem_id"], []))
     load = loads.build_full_load(ctx, ready)
     assert load.files["clinical/EHR_S08_surgical_history.csv"] == 0
-    assert reconciliation(env)["clinical"]["EHR_S08_surgical_history"] == {"rows_in": 0, "rows_out": 0, "batches": 2}
+    assert reconciliation(env)["clinical"]["EHR_S08_surgical_history"] == {"rows_in": 0, "rows_out": 0, "batches": 2,
+                                                                                 "excluded_rows": 0}
     assert manifest(env, "EHR_S08_surgical_history") == []
 
 
@@ -486,3 +490,17 @@ def test_a_full_load_exporting_no_patient_is_not_balanced(env, ctx):
     put_export(env, pids=[])
     loads.build_full_load(ctx, building())
     assert reconciliation(env)["population"]["exported"] == 0 and reconciliation(env)["balanced"] is False
+
+
+# ---- M6 fix round 1: clinical rows of patients the ETL excluded are not delivered (I4) ----------------------------------
+
+def test_clinical_rows_and_documents_of_excluded_patients_are_not_delivered(env, ctx, ready):
+    demo = read_csv(env.objects.data[EXPORT + "demographicsmatch.csv"])
+    env.objects.put(EXPORT + "demographicsmatch.csv", csv_bytes(demo[0], [r for r in demo[1:] if r[3] != "PMX900102"]))
+    loads.build_full_load(ctx, ready)                         # PMX900102 excluded by the ETL (e.g. obsolete / merged)
+    problems = read_csv(env.objects.data[LOAD + "clinical/EHR_S01_problems.csv"])[1:]
+    assert all(r[1] != "PMX900102" for r in problems) and len(problems) == 4
+    recon = reconciliation(env)
+    assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 5, "rows_out": 4, "batches": 2, "excluded_rows": 1}
+    assert recon["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1}
+    assert recon["balanced"] is True

@@ -172,7 +172,7 @@ class DeltaRuns:
         if run.full_snapshot:
             everyone = frozenset(r.patient_profile_id for r in current)
             return everyone, {"patients": len(everyone), "from_pm": 0, "from_ehr": 0, "both": 0, "new": 0,
-                              "unknown_ehr_ids": 0, "invalid_ehr_ids": 0}
+                              "unknown_ehr_ids": 0, "invalid_ehr_ids": 0, "excluded_ehr_ids": 0}
         previous = self._state.get_mark("pm")
         pairs = self._snapshot_pairs(run, previous, table_seen)
         try:
@@ -183,10 +183,14 @@ class DeltaRuns:
         with self._opened(changed_key(self._client, run.run_id), "CHANGED_IDS_MISSING") as fh:
             ids = deltas.read_changed_ids(fh)
         before = self._patients(previous)
-        index = {r.patient_id: r.patient_profile_id for r in current if r.patient_id}
-        touched = deltas.touched_patients(pm_diff, ids.ids, index)
+        # an EHR change of a patient flagged not included does not touch them (a PM-side change still re-extracts them,
+        # so the ETL can explain the exclusion)
+        index = {r.patient_id: r.patient_profile_id for r in current if r.patient_id and r.included}
+        not_included = {r.patient_id for r in current if r.patient_id and not r.included}
+        excluded_ids = {i for i in ids.ids if i in not_included}
+        touched = deltas.touched_patients(pm_diff, [i for i in ids.ids if i not in not_included], index)
         new = deltas.new_patients([r.patient_profile_id for r in before], [r.patient_profile_id for r in current])
         patients = touched.patients | new
         return patients, {"patients": len(patients), "from_pm": touched.from_pm, "from_ehr": touched.from_ehr,
                           "both": touched.both, "new": len(new), "unknown_ehr_ids": touched.unknown_ehr_ids,
-                          "invalid_ehr_ids": ids.invalid}
+                          "invalid_ehr_ids": ids.invalid, "excluded_ehr_ids": len(excluded_ids)}

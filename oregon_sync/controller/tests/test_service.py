@@ -577,7 +577,7 @@ def test_end_to_end_in_memory_phase1_to_an_approved_load(env):
     prefix = f"{CLIENT}/athena-loads/L001/"
     recon = json.loads(env.objects.data[prefix + "reconciliation.json"])
     assert recon["balanced"] is True and recon["batches"] == 3 and recon["patients"] == 1300
-    assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 1300, "rows_out": 1300, "batches": 3}
+    assert recon["clinical"]["EHR_S01_problems"] == {"rows_in": 1300, "rows_out": 1300, "batches": 3, "excluded_rows": 0}
     assert recon["staging"]["PatientProfile"] == {"landed": 1300, "loaded": 1300, "nulled": 0}
     status = "\n".join(env.operator().status(None))
     assert "load_id=L001" in status and "PMX" not in status

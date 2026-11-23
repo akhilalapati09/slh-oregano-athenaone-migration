@@ -113,7 +113,8 @@ def test_status_of_a_delta_shows_its_touched_counts_and_outcome(env):
     env.agent.answer()
     env.controller().tick()
     lines = env.operator().status(None)
-    assert "touched patients=0 from_pm=0 from_ehr=0 both=0 new=0 unknown_ehr_ids=0 invalid_ehr_ids=0" in lines
+    assert "touched patients=0 from_pm=0 from_ehr=0 both=0 new=0 unknown_ehr_ids=0 invalid_ehr_ids=0 excluded_ehr_ids=0" \
+        in lines
     assert "outcome=empty" in lines and not any("PMX" in line for line in lines)
 
 

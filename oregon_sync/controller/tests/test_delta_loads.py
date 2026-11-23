@@ -305,3 +305,16 @@ def test_a_touched_set_spanning_two_batches(env, ctx, baseline):
     load = delta_loads.build_delta_load(ctx, delta_run(env, parts=parts))
     assert read(env, L2 + "clinical/EHR_S01_problems.csv") == [full.PROBLEMS, edited]
     assert recon(env)["clinical"]["EHR_S01_problems"]["rows_in"] == 3 and load.balanced is True
+
+
+
+def test_obsolete_patient_not_resent_as_new(env, ctx, baseline):
+    header, demo = table(env, "demographicsmatch")
+    export(env, 8, demographicsmatch=(header, [r for r in demo if r[3] != "PMX900102"]))   # obsolete: excluded now
+    edited = full.problem_rows(2, 100)                                                  # 5101 belongs to PMX900102
+    edited[1] = edited[1][:4] + ["9999"] + edited[1][5:]
+    load = delta_loads.build_delta_load(ctx, delta_run(env, edited))
+    assert "clinical/EHR_S01_problems.csv" not in load.files                           # nothing sent for them
+    assert recon(env)["files"]["demographicsmatch.csv"]["removed"] == 1
+    assert recon(env)["excluded"] == {"excluded_patients": 1, "excluded_clinical_rows": 1}
+    assert recon(env)["clinical"]["EHR_S01_problems"]["excluded_rows"] == 1

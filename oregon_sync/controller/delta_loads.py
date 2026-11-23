@@ -13,7 +13,8 @@ baseline load's manifest (never when the two #key= lines differ: `key changed si
         with Appointment Cancel Reason = 'deleted in source' - never silently dropped. Not diffed at all (`appointments: not
         diffed - unsafe key`, unbalanced) when either load's appointment key is the composite fallback or not unique.
     clinical/<EHR output>, documents                           this run's rows (touched patients only) whose digest pair is
-        not in the baseline manifest. LIMITATION: deleted clinical entries are not detected - the run does not say which
+        not in the baseline manifest, of patients still in demographicsmatch (an excluded patient's rows are only
+        counted, `excluded`). LIMITATION: deleted clinical entries are not detected - the run does not say which
         baseline keys belonged to the touched patients (`clinical: additions and changes only`).
     provider_worksheet, EHR_S00 and the lookup outputs         not part of a delta.
 The selected rows are read back from the current file by a second streaming pass (only the set of changed digests is held
@@ -407,18 +408,23 @@ def build_delta_load(ctx: StageContext, run: Run, sink: loads.AthenaSink | None 
         files = {f"{name}.csv": delta.pm_file(name, export) for name in UPDATE_FILES + INSERT_FILES}
         appointments = delta.appointments(export)
         clinical, skipped = {}, {}
+        exported = loads.column_values(tmp / "demographicsmatch.csv", "demographicsmatch", loads.EHR_PATIENT)
+        excluded = loads.Excluded()
         sources = loads.ehr_sources(ctx.objects, ctx.client, run.run_id, batches)
         for segment, parts in sources.items():
             if not ATHENA_FILES[segment].hashed:
                 skipped[segment] = len(parts)
                 continue
-            rows_in = loads.concat_parts(ctx.objects, parts, tmp / f"{segment}.csv", tmp, segment)
+            rows_in, dropped = loads.concat_parts(ctx.objects, parts, tmp / f"{segment}.csv", tmp, segment, exported)
+            excluded.rows += dropped.rows
+            excluded.patients |= dropped.patients
             clinical[segment] = delta.run_file(segment, f"{loads.CLINICAL_DIR}/{segment}.csv", tmp / f"{segment}.csv",
-                                               rows_in)
+                                               rows_in) | {"excluded_rows": dropped.rows}
         documents: dict = {}
         attachments = loads.attachment_sources(ctx.objects, ctx.client, run.run_id, batches)
         if attachments:
-            counts = loads.documents_file(ctx.objects, attachments, tmp / f"{loads.DOCUMENTS}.csv", tmp)
+            counts = loads.documents_file(ctx.objects, attachments, tmp / f"{loads.DOCUMENTS}.csv", tmp, exported)
+            excluded.patients |= counts.excluded.patients
             documents = delta.run_file(loads.DOCUMENTS, f"{loads.DOCUMENTS}.csv", tmp / f"{loads.DOCUMENTS}.csv",
                                        counts.uploaded)
         for name, spec in ATHENA_FILES.items():
@@ -431,7 +437,8 @@ def build_delta_load(ctx: StageContext, run: Run, sink: loads.AthenaSink | None 
                  "baseline": baseline.load_id, "touched": run.touched, "batches": len(batches), "files": files,
                  "appointments": appointments, "clinical": clinical, "documents": documents,
                  "not_in_delta": skipped, "notes": list(NOTES), "staging": loads.staging_totals(batches), "empty": empty,
-                 "appointments_pending": delta.pending}
+                 "appointments_pending": delta.pending,
+                 "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows}}
         recon["balanced"] = _balanced(recon)
         report = tmp / loads.RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")

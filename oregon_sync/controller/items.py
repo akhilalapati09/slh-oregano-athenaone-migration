@@ -33,7 +33,7 @@ PHASE_BOOTSTRAP = {  # the bootstrap commands a run of each phase sends (changed
     "delta": ("ping", "list_patients", "snapshot_pm", "changed_ehr"),
 }
 BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark", "changed_ehr")
-TOUCHED_COUNTS = ("patients", "from_pm", "from_ehr", "both", "new", "unknown_ehr_ids", "invalid_ehr_ids")
+TOUCHED_COUNTS = ("patients", "from_pm", "from_ehr", "both", "new", "unknown_ehr_ids", "invalid_ehr_ids", "excluded_ehr_ids")
 
 _ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SER = TypeSerializer()

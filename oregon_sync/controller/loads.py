@@ -8,7 +8,9 @@ Inputs -> outputs (every file streamed S3 -> temp file -> S3, one file at a time
     batches' ehr/EHR_Sxx_<query>.csv.gz        -> clinical/EHR_Sxx_<query>.csv  concatenated in batch order, one header
     batches' attachments/attachments.csv.gz    -> documents.csv               uploaded rows only, without status/reason
 plus the operator artefacts (never copied to approved/): _hashes/<name>.csv.gz (row_hash.hash_csv) and reconciliation.json
-(counts, keys and codes only). Athena files go through an AthenaSink (Strategy: FileSink now). Idempotent: a re-run after a
+(counts, keys and codes only). Clinical rows and documents of a patient the ETL excluded (not in demographicsmatch:
+not included, obsolete, merged) are not delivered, only counted (`excluded`). Athena files go through an AthenaSink
+(Strategy: FileSink now). Idempotent: a re-run after a
 crash rewrites the same keys under the same load id and ends in the same state; an approved load is never rebuilt.
 
 Population check: the run's PM PatientIds (the control patients.csv.gz, held in memory, never logged) against the patient
@@ -64,6 +66,7 @@ PATIENT_LIST = "patients.csv.gz"
 PATIENT_KEYS = {"demographicsmatch": "Client Record Number 1", "patientinsurance": "Client Record Number 1",
                 "clientrecordnumber": "Client Record Number"}   # the PM PatientId column of each patient file
 DEMOGRAPHICS_CATEGORY, CRN_CATEGORY = "Record Number Category 1", "Record Number Category"
+EHR_PATIENT, DOCUMENT_PATIENT = "Client Record Number 1", "PM_PATIENT_ID"   # the PM patient of a clinical / document row
 MISSING_CODES = ("NoSuchKey", "404", "NotFound")
 _LOAD_ID = re.compile(r"L[0-9]{3,}")
 _CODE = re.compile(r"[A-Za-z_]{1,40}")
@@ -163,10 +166,29 @@ def csv_writer(fh):
     return csv.writer(fh, lineterminator="\r\n")   # the ETL export's dialect (etl/run_etl.py TO_CSV)
 
 
-def concat_parts(objects: ObjectStore, sources: list[str], out: Path, tmp: Path, name: str) -> int:
-    """The batches' files of one EHR output, header once (every later header must be identical); returns rows in."""
+@dataclass
+class Excluded:
+    """Rows of patients the ETL excluded (not in demographicsmatch): never delivered, only counted."""
+    rows: int = 0
+    patients: set[str] = field(default_factory=set)   # their PM PatientIds, in memory only (never logged or written)
+
+
+def _kept(rows: Iterable[list[str]], column: int | None, keep: set[str] | None, excluded: Excluded) -> Iterator[list[str]]:
+    for row in rows:
+        if keep is not None and column is not None and len(row) > column and row[column] not in keep:
+            excluded.rows += 1
+            excluded.patients.add(row[column])
+        else:
+            yield row
+
+
+def concat_parts(objects: ObjectStore, sources: list[str], out: Path, tmp: Path, name: str,
+                 keep: set[str] | None = None) -> tuple[int, Excluded]:
+    """The batches' files of one EHR output, header once (every later header must be identical), without the rows whose
+    PM patient (Client Record Number 1) is not in `keep`; returns (rows in, the excluded rows)."""
     header: list[str] | None = None
     rows_in = 0
+    excluded = Excluded()
     with csv_out(out) as fh:
         writer = csv_writer(fh)
         for key in sources:
@@ -176,10 +198,24 @@ def concat_parts(objects: ObjectStore, sources: list[str], out: Path, tmp: Path,
                     writer.writerow(header)
                 elif part_header != header:
                     raise LoadError("EHR_HEADER_MISMATCH", name)
+                column = header.index(EHR_PATIENT) if EHR_PATIENT in header else None
                 counted = _Counted(rows)
-                _write_rows(writer, counted)
+                _write_rows(writer, _kept(counted, column, keep, excluded))
                 rows_in += counted.n
-    return rows_in
+    return rows_in, excluded
+
+
+def column_values(path: Path, name: str, column: str) -> set[str]:
+    """The distinct values of one column (the PM PatientIds of demographicsmatch), streamed; held in memory only."""
+    rows = csv_rows(path, name)
+    try:
+        header = next(rows)
+        if column not in header:
+            raise LoadError("KEY_COLUMN_MISSING", name)
+        index = header.index(column)
+        return {row[index] for row in rows}
+    finally:
+        rows.close()
 
 
 def _code(value: str) -> str:
@@ -191,25 +227,33 @@ class _DocumentCounts:
     rows_in: int = 0
     uploaded: int = 0
     other: Counter[str] = field(default_factory=Counter)   # rows not uploaded, by status/reason code
+    excluded: Excluded = field(default_factory=Excluded)   # rows of patients the ETL excluded
 
 
-def _uploaded(rows: Iterable[list[str]], header: list[str], counts: _DocumentCounts) -> Iterator[list[str]]:
-    """The uploaded rows without status/reason; every row counted."""
+def _uploaded(rows: Iterable[list[str]], header: list[str], counts: _DocumentCounts,
+              patients: set[str] | None) -> Iterator[list[str]]:
+    """The uploaded rows of patients in `patients` without status/reason; every row counted."""
     status, reason = header.index(ATTACHMENT_STATUS), header.index(ATTACHMENT_REASON)
     keep = [i for i in range(len(header)) if i not in (status, reason)]
+    patient = header.index(DOCUMENT_PATIENT) if DOCUMENT_PATIENT in header else None
     for row in rows:
         counts.rows_in += 1
         if len(row) != len(header):
             raise LoadError("CSV_ROW_WIDTH", DOCUMENTS)
-        if row[status] == UPLOADED:
+        if patients is not None and patient is not None and row[patient] not in patients:
+            counts.excluded.rows += 1
+            counts.excluded.patients.add(row[patient])
+        elif row[status] == UPLOADED:
             counts.uploaded += 1
             yield [row[i] for i in keep]
         else:
             counts.other[f"{_code(row[status])}/{_code(row[reason])}"] += 1
 
 
-def documents_file(objects: ObjectStore, sources: list[str], out: Path, tmp: Path) -> _DocumentCounts:
-    """The attachments metadata of every batch, uploaded rows only, without status/reason (identical headers required)."""
+def documents_file(objects: ObjectStore, sources: list[str], out: Path, tmp: Path,
+                   keep: set[str] | None = None) -> _DocumentCounts:
+    """The attachments metadata of every batch, uploaded rows of patients in `keep` only, without status/reason (identical
+    headers required)."""
     header: list[str] | None = None
     counts = _DocumentCounts()
     with csv_out(out) as fh:
@@ -223,7 +267,7 @@ def documents_file(objects: ObjectStore, sources: list[str], out: Path, tmp: Pat
                     writer.writerow([c for c in header if c not in (ATTACHMENT_STATUS, ATTACHMENT_REASON)])
                 elif part_header != header:
                     raise LoadError("ATTACHMENT_HEADER_MISMATCH", DOCUMENTS)
-                _write_rows(writer, _uploaded(rows, header, counts))
+                _write_rows(writer, _uploaded(rows, header, counts, keep))
     return counts
 
 
@@ -368,9 +412,9 @@ def staging_totals(batches: list[Batch]) -> dict[str, dict[str, int]]:
 
 def _balanced(recon: dict) -> bool:
     files = all(e["rows"] == e.get("manifest_rows", e["rows"]) for e in recon["files"].values())
-    clinical = all(c["rows_in"] == c["rows_out"] for c in recon["clinical"].values())
+    clinical = all(c["rows_in"] == c["rows_out"] + c["excluded_rows"] for c in recon["clinical"].values())
     docs = recon["documents"]
-    documents = (docs["rows_in"] == docs["uploaded"] + sum(docs["not_uploaded"].values())
+    documents = (docs["rows_in"] == docs["uploaded"] + sum(docs["not_uploaded"].values()) + docs["excluded_rows"]
                  and docs["uploaded"] == docs["rows_out"])
     staging = all(t["landed"] == t["loaded"] for t in recon["staging"].values())
     people = recon["population"]
@@ -397,6 +441,7 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
     population = _Population(_patient_list(ctx.objects, ctx.client, run.run_id),
                              [p for b in batches for p in b.patient_profile_ids])
     clinical: dict[str, dict[str, int]] = {}
+    excluded = Excluded()
     with tempfile.TemporaryDirectory(prefix="oregon-load-") as folder:
         tmp = Path(folder)
         load = _Load(ctx, run.load_id, sink or FileSink(ctx.objects, ctx.client), tmp)
@@ -406,19 +451,25 @@ def build_full_load(ctx: StageContext, run: Run, sink: AthenaSink | None = None)
                 population.scan(name, tmp / f"{name}.csv")
             load.finish(f"{name}.csv", name, tmp / f"{name}.csv")
         for segment, sources in ehr_sources(ctx.objects, ctx.client, run.run_id, batches).items():
-            rows_in = concat_parts(ctx.objects, sources, tmp / f"{segment}.csv", tmp, segment)
+            rows_in, dropped = concat_parts(ctx.objects, sources, tmp / f"{segment}.csv", tmp, segment, population.exported)
+            excluded.rows += dropped.rows
+            excluded.patients |= dropped.patients
             rows_out = load.finish(f"{CLINICAL_DIR}/{segment}.csv", segment, tmp / f"{segment}.csv")
-            clinical[segment] = {"rows_in": rows_in, "rows_out": rows_out, "batches": len(sources)}
-        documents = {"rows_in": 0, "uploaded": 0, "rows_out": 0, "not_uploaded": {}}
+            clinical[segment] = {"rows_in": rows_in, "rows_out": rows_out, "batches": len(sources),
+                                 "excluded_rows": dropped.rows}
+        documents = {"rows_in": 0, "uploaded": 0, "rows_out": 0, "excluded_rows": 0, "not_uploaded": {}}
         attachments = attachment_sources(ctx.objects, ctx.client, run.run_id, batches)
         if attachments:
-            counts = documents_file(ctx.objects, attachments, tmp / f"{DOCUMENTS}.csv", tmp)
+            counts = documents_file(ctx.objects, attachments, tmp / f"{DOCUMENTS}.csv", tmp, population.exported)
+            excluded.patients |= counts.excluded.patients
             rows_out = load.finish(f"{DOCUMENTS}.csv", DOCUMENTS, tmp / f"{DOCUMENTS}.csv")
             documents = {"rows_in": counts.rows_in, "uploaded": counts.uploaded, "rows_out": rows_out,
+                         "excluded_rows": counts.excluded.rows,
                          "not_uploaded": dict(sorted(counts.other.items()))}
         recon = {"load_id": run.load_id, "run_id": run.run_id, "etl_run": run.etl_run, "batches": len(batches),
                  "patients": sum(len(b.patient_profile_ids) for b in batches), "files": load.entries, "clinical": clinical,
-                 "documents": documents, "staging": staging_totals(batches), "population": population.summary()}
+                 "documents": documents, "staging": staging_totals(batches), "population": population.summary(),
+                 "excluded": {"excluded_patients": len(excluded.patients), "excluded_clinical_rows": excluded.rows}}
         recon["balanced"] = _balanced(recon)
         report = tmp / RECONCILIATION
         report.write_text(json.dumps(recon, indent=1, sort_keys=True), encoding="utf-8")
