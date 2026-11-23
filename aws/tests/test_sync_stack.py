@@ -377,7 +377,7 @@ def test_container_environment_has_references_only_no_secret_values(resources):
     assert env == {
         "SYNC_CLIENT": "${Client}", "SYNC_BUCKET": "${Bucket}", "SYNC_COMMAND_QUEUE_URL": "${CommandsQueue}",
         "SYNC_RESULT_QUEUE_URL": "${ResultsQueue}", "SYNC_STATE_TABLE": "${StateTable}",
-        "SYNC_BOX_INSTANCE_ID": "${BoxInstanceId}", "AWS_REGION": "${AWS::Region}",
+        "SYNC_BOX_INSTANCE_ID": "${BoxInstanceId}", "SYNC_INTERVAL_HOURS": "${SyncIntervalHours}", "AWS_REGION": "${AWS::Region}",
     }
     assert "Secrets" not in container
 
@@ -797,3 +797,41 @@ def test_readme_documents_logs_image_push_and_one_off_commands_as_never_run():
     section = text[text.index("### Operating the controller"):]
     for needed in ("aws logs tail", "ecr get-login-password", "docker push", "-Action sync-run", "never run"):
         assert needed in section, needed
+
+
+# ---------------------------------------------------------------- final review minors 7c, 7d, 7f, 7k
+
+def _sync_run_body():
+    text = (AWS_DIR / "deploy.ps1").read_text(encoding="utf-8")
+    return text[text.index("  'sync-run' {"):text.index("  'teardown-sync' {")]
+
+
+def test_sync_run_fails_loudly_waits_for_the_task_and_prints_its_exit_code():
+    body = _sync_run_body()
+    assert "$run.failures" in body and "throw" in body            # a non-empty failures array or no task throws
+    assert "ecs wait tasks-stopped" in body                         # bounded by the waiter (100 polls x 6 s)
+    assert "ecs describe-tasks" in body and "exitCode" in body
+
+
+def test_sync_run_refuses_a_second_controller_loop_and_confirms_decisions():
+    body = _sync_run_body()
+    assert re.search(r"\$tokens\[0\] -eq 'run'", body)             # the service already runs the loop
+    assert "'approve-load', 'reject-load', 'fail-run'" in body
+    assert "Read-Host \"Type the stack name '$SyncStack' to confirm\"" in body   # same typed confirmation as teardown-sync
+
+
+def test_sync_interval_hours_is_a_stack_parameter_wired_to_the_container_and_deploy_ps1(template):
+    param = template["Parameters"]["SyncIntervalHours"]
+    assert (param["Type"], param["Default"], param["MinValue"], param["MaxValue"]) == ("Number", 24, 1, 168)
+    text = (AWS_DIR / "deploy.ps1").read_text(encoding="utf-8")
+    assert "[ValidateRange(1, 168)] [int]$SyncIntervalHours" in text and "SyncIntervalHours = " in text
+
+
+def test_readme_counts_the_three_unscopable_task_role_actions_and_has_no_stale_push_sentence():
+    text = (AWS_DIR / "README.md").read_text(encoding="utf-8")
+    assert "Three task-role actions cannot be resource-scoped" in text and "ssm:DescribeInstanceInformation" in text
+    assert "which are not in these statements" not in text
+
+
+def test_gitignore_keeps_client_machine_preflight_output_out():
+    assert "ehr_bridge/ona0067_*" in (AWS_DIR.parent / ".gitignore").read_text(encoding="utf-8").splitlines()

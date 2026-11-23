@@ -112,8 +112,9 @@ The task is 1 vCPU / 2 GB, read-only root filesystem, non-root. The service runs
 controller before starting the new one (`MaximumPercent 100`, `MinimumHealthyPercent 0`, circuit breaker with rollback).
 
 **Not created**: the agent's IAM user and access key (an admin does that by hand), the controller image, and a running
-service (`DesiredCount: 0`). Two task-role actions cannot be resource-scoped and use `*` (commented in the template):
-`ssm:GetCommandInvocation`, `ec2:DescribeInstances`. The execution role also uses `*` for `ecr:GetAuthorizationToken`.
+service (`DesiredCount: 0`). Three task-role actions cannot be resource-scoped and use `*` (commented in the template):
+`ssm:GetCommandInvocation`, `ssm:DescribeInstanceInformation`, `ec2:DescribeInstances`. The execution role also uses `*`
+for `ecr:GetAuthorizationToken`.
 
 **Permissions boundary.** Both roles carry the boundary `slh-migration-sync-boundary` (`sync-boundary-policy.json`). It
 is account-wide for `slh-migration-*` resources (every client's sync prefixes, any `Workload=data-migration` instance;
@@ -171,7 +172,6 @@ those roles with `iam:PassedToService = ecs-tasks.amazonaws.com`. ECS actions th
 `DeregisterTaskDefinition` and `DescribeTaskDefinition` do not support resource-level permissions, so they use `*`, as does
 `logs:DescribeLogGroups` (a list call, own statement `SyncLogGroupsDescribe`). `kms:CreateGrant|DescribeKey` is allowed on
 `*` only via `dynamodb.us-east-1.amazonaws.com` (the table uses the AWS-managed key).
-Pushing the controller image needs ECR push permissions and `ecr:GetAuthorizationToken`, which are not in these statements.
 
 ### Known limitation (pre-existing)
 The older EC2 statements of the deployer policy (`IamRoleAndProfileByNamePattern` with `iam:PassRole` to EC2,
@@ -184,7 +184,9 @@ The deployer profile may read the controller's logs, push its image and run one-
 
 ```
 # controller sub-commands (status, start-run, etl-done, sync-now, approve-load, ...) run as one-off tasks of the
-# service's task definition with a command override; prints the task ARN and the log command
+# service's task definition with a command override; prints the task ARN and the log command, waits (bounded,
+# ~10 min) for the task to stop and prints its exit code (non-zero throws). `run` is refused (the service runs the
+# loop); approve-load / reject-load / fail-run ask to type the stack name first, as teardown-sync does
 .\deploy.ps1 -Action sync-run -Client oregano -Command "status"
 .\deploy.ps1 -Action sync-run -Client oregano -Command 'approve-load L001 --by "Ops Reviewer"'
 # read the service's log (and a one-off task's: --log-stream-names controller/controller/<task id>)

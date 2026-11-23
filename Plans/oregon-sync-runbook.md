@@ -189,13 +189,16 @@ aws ecs update-service --cluster <cluster-arn> --service slh-migration-oregano-s
 ```
 Use an explicit, never reused `<tag>` (the stack default is `latest` on a mutable repository - ledger minor). The
 `SYNC_*` environment (`SYNC_CLIENT`, `SYNC_BUCKET`, `SYNC_COMMAND_QUEUE_URL`, `SYNC_RESULT_QUEUE_URL`, `SYNC_STATE_TABLE`,
-`SYNC_BOX_INSTANCE_ID`, `AWS_REGION`) comes from the task definition; nothing is configured by hand. `SYNC_INTERVAL_HOURS`
-is not in the task definition, so the default 24 applies (G-5); `pause-schedule` stops interval cycles (section 8).
+`SYNC_BOX_INSTANCE_ID`, `SYNC_INTERVAL_HOURS`, `AWS_REGION`) comes from the task definition; nothing is configured by hand.
+`SYNC_INTERVAL_HOURS` is the stack parameter `SyncIntervalHours` (default 24, 1..168; `deploy-sync -SyncIntervalHours N`);
+`pause-schedule` stops interval cycles (section 8).
 
 **Running a controller sub-command** (`start-run`, `status`, `etl-done`, `approve-load`, ...): `deploy.ps1 -Action
 sync-run` starts a one-off Fargate task of the service's task definition with a command override (cluster from the stack,
-task definition and network from the service) and prints the task ARN and the log command. **Never executed.** Written
-below as `controller <sub-command>`:
+task definition and network from the service), prints the task ARN and the log command, waits (bounded, about 10 min)
+for the task to stop and prints its exit code (a non-zero exit, a `run-task` failure or no task throws). The sub-command
+`run` is refused (the service already runs the loop); `approve-load`, `reject-load` and `fail-run` ask to type the stack
+name first, as `teardown-sync` does. **Never executed.** Written below as `controller <sub-command>`:
 ```powershell
 .\deploy.ps1 -Action sync-run -Client oregano -Command "status"
 .\deploy.ps1 -Action sync-run -Client oregano -Command 'approve-load L001 --by "Ops Reviewer"'
@@ -742,8 +745,7 @@ Found while writing or updating this runbook (the code does not support what an 
   (`MIGRATION_DONE`). Tested and documented by the controller work; a business decision, not a bug.
 - **G-3** `deploy.ps1 -Action sync-run`, `aws logs tail` and the ECR push are written but never executed; the
   network-configuration JSON and the one-off log stream name follow the AWS CLI documentation only.
-- **G-5** `SYNC_INTERVAL_HOURS` is not in the task definition: only the default 24 hours, a template change to alter
-  (pause/resume exist since commit `1892e14`).
+- **G-5** Closed: `SYNC_INTERVAL_HOURS` is set from the stack parameter `SyncIntervalHours` (default 24, 1..168).
 - **G-6** A dry run cannot be isolated: staging database fixed to `oregano_stage`, one client code, one state table; the
   deployer has no `s3:DeleteObject` for clean-up; the load counter is not reset.
 - **G-7** One command longer than 7,200 s while others are queued marks the run `agent_unavailable` (exit 3, ECS

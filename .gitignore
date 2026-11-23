@@ -21,3 +21,5 @@ Exports/
 !etl/meta/**/*.csv
 !etl/meta/*.csv
 !etl/ref/**/*.csv
+# client-machine preflight output (may name tables and hosts): never committed
+ehr_bridge/ona0067_*

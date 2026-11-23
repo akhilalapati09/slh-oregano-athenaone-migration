@@ -63,6 +63,7 @@ param(
   [ValidatePattern('^(i-[0-9a-f]{8,17})?$')] [string]$BoxInstanceId,          # deploy-sync; default: migration box stack
   [ValidatePattern('^[A-Za-z0-9 ._@"=-]*$')] [string]$Command,                 # sync-run: controller sub-command and args
   [ValidatePattern('^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$')] [string]$ImageTag,                         # deploy-sync
+  [ValidateRange(1, 168)] [int]$SyncIntervalHours,   # deploy-sync: delta cycle interval (template default 24)
   [ValidateRange(1024, 65535)] [int]$LocalPort = 14333   # tunnel: localhost port for IntelliJ / DBeaver / SSMS
 )
 
@@ -327,6 +328,7 @@ switch ($Action) {
     Invoke-Deploy $SyncStack 'sync-stack.yaml' @{
       Client = $Client; ClusterArn = $ClusterArn; SubnetIds = ($SubnetIds -join ','); SecurityGroupId = $SecurityGroupId
       BoxInstanceId = $BoxInstanceId; ImageTag = $ImageTag
+      SyncIntervalHours = $(if ($SyncIntervalHours) { $SyncIntervalHours } else { '' })   # unset: keep the previous value
       Owner = $Owner; ExpiresOn = $ExpiresOn } $tags
     Get-StackOutputs $SyncStack | Format-Table -AutoSize
     Write-Host 'Next: an AWS admin creates the agent IAM user and attaches AgentPolicyArn (README, Sync stack).'
@@ -345,9 +347,16 @@ switch ($Action) {
 
   'sync-run' {
     # A controller sub-command (status, etl-done, approve-load, ...) as a one-off task of the service's task definition,
-    # in the service's network configuration, with a command override. Prints the task ARN and how to read its log.
+    # in the service's network configuration, with a command override. Waits (bounded) for the task to stop, prints its
+    # exit code and how to read its log.
     if (-not $Command) { throw '-Command "<sub-command and arguments>" is required, e.g. -Command "status"' }
     $tokens = @([regex]::Matches($Command, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
+    if ($tokens[0] -eq 'run') { throw "Refused: 'run' would start a second controller loop beside the service" }
+    if ($tokens[0] -in 'approve-load', 'reject-load', 'fail-run') {
+      Write-Warning "$($tokens[0]) changes the state of the $Client sync: $Command"
+      $answer = Read-Host "Type the stack name '$SyncStack' to confirm"
+      if ($answer -ne $SyncStack) { throw 'Confirmation did not match - nothing run' }
+    }
     $o = Get-StackOutputs $SyncStack
     $cluster = ((Invoke-Aws cloudformation describe-stacks --stack-name $SyncStack).Stacks[0].Parameters |
                 Where-Object ParameterKey -eq 'ClusterArn').ParameterValue
@@ -360,16 +369,27 @@ switch ($Action) {
       $svc.networkConfiguration | ConvertTo-Json -Depth 5 | Set-Content -Encoding ascii $net
       @{ containerOverrides = @(@{ name = 'controller'; command = $tokens }) } | ConvertTo-Json -Depth 5 |
         Set-Content -Encoding ascii $over
-      $task = (Invoke-Aws ecs run-task --cluster $cluster --task-definition $svc.taskDefinition --launch-type FARGATE `
-               --network-configuration "file://$net" --overrides "file://$over").tasks[0]
+      $run = Invoke-Aws ecs run-task --cluster $cluster --task-definition $svc.taskDefinition --launch-type FARGATE `
+               --network-configuration "file://$net" --overrides "file://$over"
     } finally {
       Remove-Item -Recurse -Force $work
     }
+    if (@($run.failures).Count -gt 0) {
+      throw "run-task failed: $(@($run.failures | ForEach-Object { "$($_.arn) $($_.reason)" }) -join '; ')"
+    }
+    $task = @($run.tasks)[0]
+    if (-not $task) { throw 'run-task started no task' }
     $taskId = ($task.taskArn -split '/')[-1]
     "task $($task.taskArn)"
     "log (the sub-command's output; counts and codes only):"
     "  aws logs tail $($o.LogGroupName) --log-stream-names controller/controller/$taskId --follow " +
       "--profile $AwsProfile --region $Region"
+    & aws ecs wait tasks-stopped --cluster $cluster --tasks $task.taskArn @common   # the waiter gives up after ~10 min
+    if ($LASTEXITCODE -ne 0) { throw "task $taskId did not stop within the wait; check it with sync-status and the log" }
+    $stopped = @((Invoke-Aws ecs describe-tasks --cluster $cluster --tasks $task.taskArn).tasks)[0]
+    $exit = @($stopped.containers | Where-Object name -eq 'controller')[0].exitCode
+    "exit code $exit ($($stopped.stoppedReason))"
+    if ($exit -ne 0) { throw "controller $($tokens[0]) exited $exit - read the log above" }
   }
 
   'teardown-sync' {

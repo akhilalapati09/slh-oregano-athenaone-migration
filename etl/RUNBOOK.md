@@ -58,7 +58,7 @@ documents themselves to athena is a separate manual step. Nothing reaches athena
 
 ## Delta cycle (Phase 2)
 After the migration load is approved, the controller's service loop starts a delta run by itself every
-`SYNC_INTERVAL_HOURS` (task environment, default 24) when no run is in progress, or as soon as possible after
+`SYNC_INTERVAL_HOURS` (stack parameter `SyncIntervalHours`, default 24) when no run is in progress, or as soon as possible after
 `controller sync-now`. The FIRST delta starts at the next tick after the migration load is approved: import L001 into
 athena before you approve L002. A run `awaiting_approval` or `agent_unavailable` blocks the next cycle until it is
 approved, rejected, resumed or failed. The delta re-extracts only the touched patients (changed in PM, changed in the
