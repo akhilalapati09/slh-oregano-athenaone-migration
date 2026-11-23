@@ -18,7 +18,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
-from oregon_sync.controller import loads, marks, planner
+from oregon_sync.controller import loads, marks, planner, scheduler
 from oregon_sync.controller.items import STEP_STATUSES, STEPS, Load, Run, bump, resumed, utc_iso
 
 if TYPE_CHECKING:
@@ -60,7 +60,7 @@ class Operator:
         pairs) so a stuck command is visible, bootstrap progress and marks; while loading / building the staged batches, the
         ETL run (or the wait for etl-done) and the load id."""
         run = self._run(run_id)
-        marks = " ".join(f"mark_{name}={self._state.get_mark(name)}" for name in ("pm", "ehr", "migration_done"))
+        marks = " ".join(f"mark_{name}={self._state.get_mark(name)}" for name in ("pm", "ehr", "migration_done", "last_load"))
         if run is None:
             return ["run=none", marks]
         batches = self._state.batches(run.run_id)
@@ -89,6 +89,10 @@ class Operator:
             lines.append(f"failed_in={run.failed_in}")   # loading: `resume` sends the run back to loading
         if run.build_refused is not None:
             lines.append(f"build_refused={run.build_refused}")   # fix the cause, then etl-done again
+        if run.phase == "delta" and run.touched:
+            lines.append("touched " + " ".join(f"{k}={v}" for k, v in run.touched.items()))
+        if run.phase == "delta" and run.status not in scheduler.IN_PROGRESS:
+            lines.append(f"outcome={run.status}")
         return lines
 
     def etl_done(self, etl_run: int, run_id: str | None) -> Run:
@@ -213,6 +217,17 @@ class Operator:
         self._state.put_run(stored, run.version)
         log.info("run_resumed run=%s status=%s reason=operator", run.run_id, stored.status)
         return stored
+
+    def sync_now(self) -> str:
+        """Asks the service loop for a delta cycle now (the sync_request mark, consumed once by the loop when no run is in
+        progress). Refused with NO_MIGRATION before the migration was approved. Returns the stored request."""
+        if self._state.get_mark("migration_done") is None:
+            raise ControllerError("NO_MIGRATION")
+        current = self._state.get_mark("sync_request")
+        request = scheduler.PENDING + utc_iso(self._now())
+        self._state.set_mark("sync_request", request, current)
+        log.info("sync_requested")
+        return request
 
     def fail_run(self, run_id: str | None, reason: str) -> Run:
         """Marks a run failed (conditional put), e.g. for a command the agent can never finish; the reason code is logged with

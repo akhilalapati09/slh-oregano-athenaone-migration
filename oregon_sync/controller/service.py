@@ -19,7 +19,8 @@ from pathlib import Path
 from typing import Any, BinaryIO, Protocol
 
 from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_result
-from oregon_sync.controller import marks, planner, results
+from oregon_sync.controller import marks, planner, results, scheduler
+from oregon_sync.controller.scheduler import IN_PROGRESS
 from oregon_sync.controller.bootstrap import Bootstrap, Outcome
 from oregon_sync.controller.items import PHASE_BOOTSTRAP, Batch, Load, PatientState, Run, bump, resumed, utc_iso
 from oregon_sync.controller.operator import ControllerError
@@ -32,10 +33,9 @@ MAX_MESSAGES = 10
 WAIT_S = 20
 AGENT_SILENT_S = 7200
 WORKING = ("planning", "extracting")
-# A run in progress owns the agent and the staging database: no other run may start. agent_unavailable is in progress (it
-# waits for the agent or the operator's resume / fail-run); awaiting_approval too (the next delta's baseline would be
-# ambiguous until the load is approved or rejected). Finished: delivered, empty, failed.
-IN_PROGRESS = ("planning", "extracting", "agent_unavailable", "loading", "building", "awaiting_approval")
+# scheduler.IN_PROGRESS: a run in progress owns the agent and the staging database, no other run may start. agent_unavailable
+# is in progress (it waits for the agent or the operator's resume / fail-run); awaiting_approval too (the next delta's
+# baseline would be ambiguous until the load is approved or rejected). Finished: delivered, empty, failed.
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
@@ -114,11 +114,13 @@ def _merge(batches: list[Batch], changed: Iterable[Batch]) -> list[Batch]:
 
 class Controller:
     def __init__(self, state: StateStorePort, queue: Queue, objects: ObjectStore, client: str, bucket: str,
-                 now: Callable[[], float], new_id: Callable[[], str], stages: Mapping[str, Callable[[Run], Run]]):
+                 now: Callable[[], float], new_id: Callable[[], str], stages: Mapping[str, Callable[[Run], Run]],
+                 schedule_hours: int | None = None):
         self._state, self._queue, self._objects = state, queue, objects
         self._bucket = bucket
         self._now, self._new_id = now, new_id
         self._stages = stages
+        self._schedule_hours = schedule_hours   # None: the loop never starts a delta by itself
         self._bootstrap = Bootstrap(state, objects, client, bucket, now, new_id)
         self._unstaged: tuple[str, str] | None = None  # (run_id, status) already logged as having no stage
 
@@ -193,11 +195,34 @@ class Controller:
         return 0
 
     def tick(self) -> int | None:
-        """One iteration: apply the waiting results, then move the active run on. Returns an exit code to stop with, else None."""
+        """One iteration: apply the waiting results, move the active run on, then start the next delta when it is due.
+        Returns an exit code to stop with, else None."""
         ctx = self._load()
         for message in self._queue.receive(MAX_MESSAGES, WAIT_S):
             ctx = self._handle(message, ctx)
-        return self._advance(*ctx) if ctx is not None else None
+        code = self._advance(*ctx) if ctx is not None else None
+        if code is None and self._schedule_hours is not None:
+            self._schedule()
+        return code
+
+    def _schedule(self) -> None:
+        """scheduler.due on the stored marks and the active run; a sync-now request is consumed (compare-and-set) before the
+        delta starts, so it starts at most one run."""
+        active = self._active_run()
+        request = self._state.get_mark("sync_request")
+        reason = scheduler.due(self._now(), self._state.get_mark("migration_done") is not None,
+                               active.status if active is not None else None, self._state.get_mark("delta_started"),
+                               self._schedule_hours, request)
+        if reason is None:
+            return
+        try:
+            if reason == "requested":
+                self._state.set_mark("sync_request", scheduler.DONE + utc_iso(self._now()), request)
+            run = self.start_run(None, "delta")
+        except (ControllerError, StaleState) as exc:
+            log.warning("delta_not_started reason=%s code=%s", reason, getattr(exc, "code", type(exc).__name__))
+            return
+        log.info("delta_scheduled run=%s reason=%s", run.run_id, reason)
 
     def _handle(self, message: Message, ctx: tuple[Run, list[Batch]] | None) -> tuple[Run, list[Batch]] | None:
         try:

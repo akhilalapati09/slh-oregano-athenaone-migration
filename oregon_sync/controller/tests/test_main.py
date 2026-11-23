@@ -317,3 +317,17 @@ def test_build_app_uses_timeouts_and_region_and_registers_the_stages():
 def test_a_bad_box_instance_id_is_a_wiring_failure(capsys):
     assert m.main(["status"], environ=ENV | {"SYNC_BOX_INSTANCE_ID": "not-an-instance"}) == 2
     assert "controller_not_wired code=BoxError" in capsys.readouterr().err
+
+
+def test_sync_now_cli_and_the_interval_setting(fakes, capsys):
+    assert cli(fakes, "sync-now") == 2
+    assert capsys.readouterr().err.strip() == "sync-now refused: NO_MIGRATION"
+    fakes.state.marks["migration_done"] = "R20261101000000"
+    assert cli(fakes, "sync-now") == 0
+    assert capsys.readouterr().out.strip() == "sync requested pending:2026-11-23T12:00:00Z"
+    assert m.load_env(ENV).sync_interval_hours == 24
+    assert m.load_env(ENV | {"SYNC_INTERVAL_HOURS": "6"}).sync_interval_hours == 6
+    with pytest.raises(m.SettingsError) as err:
+        m.load_env(ENV | {"SYNC_INTERVAL_HOURS": "0"})
+    assert err.value.variable == "SYNC_INTERVAL_HOURS"
+    assert m.build_app(m.load_env(ENV | {"SYNC_INTERVAL_HOURS": "6"})).controller._schedule_hours == 6

@@ -4,12 +4,14 @@
     python -m oregon_sync.controller.main run                                                  # the service loop
     python -m oregon_sync.controller.main status [--run R]                                     # counts only
     python -m oregon_sync.controller.main etl-done --etl-run 7 [--run R]                      # the ETL export is in S3
+    python -m oregon_sync.controller.main sync-now                                             # a delta cycle now
     python -m oregon_sync.controller.main approve-load L001 --by "Ops Reviewer" [--allow-unbalanced]   # copy to approved/
     python -m oregon_sync.controller.main reject-load L001 --by "Ops Reviewer" --reason WRONG_ETL_RUN  # refuse a load
     python -m oregon_sync.controller.main resume [--run R]                                     # an agent_unavailable run again
     python -m oregon_sync.controller.main fail-run [--run R] --reason POISON_EHR_BATCH         # give up on a run
 Configuration comes from the task definition's environment: SYNC_CLIENT, SYNC_BUCKET, SYNC_COMMAND_QUEUE_URL,
-SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE, SYNC_BOX_INSTANCE_ID and AWS_REGION. Command output goes to stdout, logs to
+SYNC_RESULT_QUEUE_URL, SYNC_STATE_TABLE, SYNC_BOX_INSTANCE_ID and AWS_REGION; optional SYNC_INTERVAL_HOURS (delta cycle,
+default 24, 1..168). Command output goes to stdout, logs to
 stderr (ids, counts, codes and exception class names only). Exit codes: 0 done / stopped, 1 unexpected error, 2 refused
 request or configuration error, 3 agent judged silent (the run is now agent_unavailable; the restarted `run` idles until
 the agent answers an outstanding command or the operator runs `resume`).
@@ -31,7 +33,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from oregon_sync.common.protocol import Command, encode
-from oregon_sync.controller import stages
+from oregon_sync.controller import scheduler, stages
 from oregon_sync.controller.box import Box
 from oregon_sync.controller.operator import ControllerError, Operator
 from oregon_sync.controller.service import WAIT_S, Controller, Message
@@ -66,6 +68,7 @@ class Settings:
     state_table: str
     region: str
     box_instance_id: str
+    sync_interval_hours: int = scheduler.DEFAULT_HOURS
 
 
 def load_env(environ: Mapping[str, str]) -> Settings:
@@ -75,7 +78,11 @@ def load_env(environ: Mapping[str, str]) -> Settings:
         if not value:
             raise SettingsError(variable)
         values[name] = value
-    return Settings(**values)
+    try:
+        hours = scheduler.interval_hours(environ.get("SYNC_INTERVAL_HOURS"))
+    except ValueError:
+        raise SettingsError("SYNC_INTERVAL_HOURS") from None
+    return Settings(**values, sync_interval_hours=hours)
 
 
 # ---- boto3 adapters -----------------------------------------------------------------------------------------------------------
@@ -168,7 +175,7 @@ def build_app(settings: Settings) -> App:
     ctx = stages.StageContext(state, objects, box, time.time, settings.client, settings.bucket,
                               logging.getLogger("oregon_sync.controller.stages"))
     controller = Controller(state, queue, objects, settings.client, settings.bucket, time.time, lambda: uuid.uuid4().hex,
-                            stages.registry(ctx))
+                            stages.registry(ctx), schedule_hours=settings.sync_interval_hours)
     return App(controller, Operator(state, objects, settings.client, time.time))
 
 
@@ -203,6 +210,11 @@ def _etl_done(app: App, args: argparse.Namespace) -> int:
     return 0
 
 
+def _sync_now(app: App, args: argparse.Namespace) -> int:
+    print(f"sync requested {app.operator.sync_now()}")
+    return 0
+
+
 def _approve_load(app: App, args: argparse.Namespace) -> int:
     files = app.operator.approve_load(args.load_id, args.by, args.allow_unbalanced)
     print(f"approved load={args.load_id} files={files}")
@@ -229,7 +241,7 @@ def _fail_run(app: App, args: argparse.Namespace) -> int:
 
 COMMANDS: dict[str, Callable[[App, argparse.Namespace], int]] = {
     "run": _run, "start-run": _start_run, "status": _status, "etl-done": _etl_done, "approve-load": _approve_load,
-    "reject-load": _reject_load, "resume": _resume, "fail-run": _fail_run,
+    "reject-load": _reject_load, "resume": _resume, "fail-run": _fail_run, "sync-now": _sync_now,
 }
 
 
@@ -246,6 +258,7 @@ def _parser() -> argparse.ArgumentParser:
     etl = commands.add_parser("etl-done", help="the ETL run (etl/run_etl.py --src-db <staging>) is exported: build the load")
     etl.add_argument("--etl-run", type=int, required=True, help="the ETL run id N (its files are in <client>/extracts/run_N/)")
     etl.add_argument("--run", help="run id (default: the active run)")
+    commands.add_parser("sync-now", help="ask the service loop for a delta cycle as soon as no run is in progress")
     approve = commands.add_parser("approve-load", help="copy a load to its approved/ folder and mark it approved")
     approve.add_argument("load_id", help="e.g. L001")
     approve.add_argument("--by", required=True, help="approver: 1-64 characters [A-Za-z0-9 ._@-]")
