@@ -63,3 +63,61 @@ def test_parse_db_output_ignores_noise():
 def test_render_counts_statuses():
     out = pf.render([pf.Result("A", "x", pf.PASS), pf.Result("A", "y", pf.FAIL), pf.Result("B", "z", pf.WARN)])
     assert "Summary: 1 pass, 1 warn, 1 fail" in out and "== B" in out
+
+
+READ_ONLY_ROWS = [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0)]
+
+
+def test_pm_write_perm_status_read_only_when_every_permission_is_zero():
+    assert pf.pm_write_perm_status(READ_ONLY_ROWS) == "READ_ONLY"
+
+
+@pytest.mark.parametrize("rows,expected", [
+    ([("INSERT", 1), ("UPDATE", 0), ("DELETE", 0)], "CAN_WRITE(INSERT)"),
+    ([("INSERT", 0), ("UPDATE", 1), ("DELETE", 1)], "CAN_WRITE(UPDATE,DELETE)"),
+    ([("INSERT", 1), ("UPDATE", 1), ("DELETE", 1)], "CAN_WRITE(INSERT,UPDATE,DELETE)"),
+    ([("INSERT", 1), ("UPDATE", None), ("DELETE", 0)], "CAN_WRITE(INSERT)"),
+])
+def test_pm_write_perm_status_names_every_granted_permission(rows, expected):
+    assert pf.pm_write_perm_status(rows) == expected
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    None,
+    [("INSERT", 0)],
+    [("INSERT", 0), ("UPDATE", 0)],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", None)],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", "0")],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", False)],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 2)],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0), ("DELETE", 0)],
+    [("INSERT", 0), ("UPDATE", 0), ("DELETE", 0), ("ALTER", 0)],
+    [("INSERT", 0), ("UPDATE", 0), ("TRUNCATE", 0)],
+    [None, None, None],
+])
+def test_pm_write_perm_status_never_reports_read_only_for_incomplete_or_odd_rows(rows):
+    assert pf.pm_write_perm_status(rows) == "UNVERIFIED"
+
+
+def test_pm_perm_sql_asks_for_insert_update_and_delete_on_the_database():
+    sql = pf.PM_PERM_SQL.upper()
+    for perm in ("INSERT", "UPDATE", "DELETE"):
+        assert f"HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{perm}')" in sql
+    assert sql.lstrip().startswith("SELECT")
+
+
+def test_pm_tables_are_the_eleven_etl_source_tables():
+    assert len(pf.PM_TABLES) == 11 and len(set(pf.PM_TABLES)) == 11
+    assert {"PatientProfile", "Appointments", "PatientVisitProcs"} <= set(pf.PM_TABLES)
+
+
+def test_pm_read_statements_are_one_row_selects_one_per_table():
+    stmts = pf.pm_read_statements(("PatientProfile", "Appointments"))
+    assert stmts == [("PatientProfile", "SELECT TOP (1) 1 FROM dbo.[PatientProfile]"),
+                     ("Appointments", "SELECT TOP (1) 1 FROM dbo.[Appointments]")]
+
+
+def test_pm_read_statements_reject_names_that_are_not_plain_identifiers():
+    with pytest.raises(ValueError):
+        pf.pm_read_statements(("PatientProfile]; DROP TABLE x;--",))

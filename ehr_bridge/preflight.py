@@ -8,11 +8,15 @@ Proves each link the outbound worker needs, so it can be shown to the client bef
   5. Oracle      tnsping of the EHR alias, sqlplus present
   6. Database    connects with the read-only login and tries a 1-row read of each table we need (Y/N per table)
                  and counts the login's write privileges. Prints NO patient data - only Y/N, counts and codes.
+  7. PM database (only with --pm) TCP to the athenaPractice SQL Server, login, INSERT/UPDATE/DELETE permission on the
+                 database must all be 0, 1-row read of each of the 11 PM tables the ETL reads (Y/N). Needs python-tds
+                 (py -m pip install --user -r requirements.txt). Prints no row data.
 
 Run on ONA0067 (password is prompted, never on the command line):
     python \\\\tsclient\\C\\Users\\lovin\\Akhil\\Jobs\\Oregano\\ehr_bridge\\preflight.py
     python preflight.py --skip-db                 # everything except the database part
     python preflight.py --out \\\\tsclient\\C\\Users\\lovin\\Akhil\\Jobs\\Oregano\\Exports
+    python preflight.py --skip-db --pm --pm-server <server> --pm-database <database> --pm-user <read-only login> [--pm-port 1433]
 The report (same text as the screen) is written to %TEMP% or --out. Exit code 1 if any check FAILs.
 """
 from __future__ import annotations
@@ -24,6 +28,7 @@ import getpass
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import ssl
@@ -38,6 +43,13 @@ TNS_ALIAS = "cpoemr.world"
 DB_USER = "ONASMARTLINKS"
 TABLES = ("PERSON", "EXTID", "EXTIDSPACE", "DOCUMENT", "DOCDATA", "DOCTYPES", "USR", "LOCREG", "PROBLEM", "MEDICATE",
           "PRESCRIB", "ALLERGY", "OBS", "OBSHEAD", "ORDERS", "IMMUNIZATION", "APPT", "APPTDEF")
+PM_TABLES = ("PatientProfile", "PatientRace", "Guarantor", "Employer", "PatientContacts", "PatientRelationship",
+             "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
+PM_PORT = 1433
+PM_LOGIN_TIMEOUT = 15
+PM_WRITE_PERMS = ("INSERT", "UPDATE", "DELETE")
+PM_PERM_SQL = " UNION ALL ".join(f"SELECT '{p}', HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{p}')" for p in PM_WRITE_PERMS)
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 HOSTS = ("sqs.us-east-1.amazonaws.com", "s3.us-east-1.amazonaws.com", "pypi.org", "files.pythonhosted.org")
 API_URLS = {"SQS": "https://sqs.us-east-1.amazonaws.com/", "S3": "https://s3.us-east-1.amazonaws.com/"}
 PACKAGES = ("boto3", "oracledb")
@@ -141,6 +153,27 @@ def parse_db_output(text: str) -> list[Result]:
     return out
 
 
+def pm_write_perm_status(rows) -> str:
+    """READ_ONLY only when INSERT, UPDATE and DELETE each came back exactly once as the integer 0.
+    CAN_WRITE(<perms>) when any came back 1; anything else (missing, NULL, duplicate, unexpected) is UNVERIFIED."""
+    rows = list(rows or ())
+    if not all(isinstance(r, tuple) and len(r) == 2 for r in rows):
+        return "UNVERIFIED"
+    found = dict(rows)
+    granted = [p for p in PM_WRITE_PERMS if type(found.get(p)) is int and found[p] == 1]
+    if granted:
+        return f"CAN_WRITE({','.join(granted)})"
+    clean = len(rows) == len(PM_WRITE_PERMS) and all(type(found.get(p)) is int and found[p] == 0 for p in PM_WRITE_PERMS)
+    return "READ_ONLY" if clean else "UNVERIFIED"
+
+
+def pm_read_statements(tables: tuple[str, ...]) -> list[tuple[str, str]]:
+    """(table, 1-row SELECT) per PM table. Names are spliced into SQL, so only plain identifiers are accepted."""
+    if not all(IDENTIFIER.fullmatch(t) for t in tables):
+        raise ValueError("table name is not a plain identifier")
+    return [(t, f"SELECT TOP (1) 1 FROM dbo.[{t}]") for t in tables]
+
+
 # ---------- checks (talk to the machine / network) ----------
 
 def check_python() -> list[Result]:
@@ -232,6 +265,42 @@ def check_database(user: str) -> list[Result]:
     return results
 
 
+def check_pm(server: str, port: int, database: str, user: str) -> list[Result]:
+    """PM SQL Server: TCP, login, write permissions, 1-row read of each table. Y/N and codes only - never row data."""
+    try:
+        socket.create_connection((server, port), timeout=TIMEOUT).close()
+    except OSError as e:
+        return [Result("PM database", f"TCP {port}", FAIL, str(e))]
+    res = [Result("PM database", f"TCP {port}", PASS, "reachable")]
+    try:
+        import pytds  # pure-Python SQL Server driver, only needed for --pm
+    except ImportError:
+        return res + [Result("PM database", "login", FAIL, "python-tds missing - py -m pip install --user -r requirements.txt")]
+    password = getpass.getpass(f"Read-only password for {user}@{database} (not shown, not saved): ")
+    try:
+        conn = pytds.connect(server, database, user, password, port=port, login_timeout=PM_LOGIN_TIMEOUT, timeout=TIMEOUT,
+                             autocommit=True)
+    except Exception as e:  # driver raises several error types; report the class and a scrubbed short message
+        return res + [Result("PM database", "login", FAIL, scrub(f"{type(e).__name__}: {str(e)[:120]}", password))]
+    with conn, conn.cursor() as cur:
+        res.append(Result("PM database", "login", PASS, f"connected to {database}"))
+        try:
+            cur.execute(PM_PERM_SQL)
+            status = pm_write_perm_status([tuple(r) for r in cur.fetchall()])
+        except Exception as e:
+            status = f"UNVERIFIED ({type(e).__name__})"
+        res.append(Result("PM database", "login has no write permission", PASS if status == "READ_ONLY" else FAIL, status))
+        for table, sql in pm_read_statements(PM_TABLES):
+            try:
+                cur.execute(sql)
+                cur.fetchall()
+                res.append(Result("PM database", f"read dbo.{table}", PASS, "Y"))
+            except Exception as e:
+                res.append(Result("PM database", f"read dbo.{table}", FAIL,
+                                  scrub(f"N - {type(e).__name__}: {str(e)[:100]}", password)))
+    return res
+
+
 # ---------- report ----------
 
 def render(results: list[Result]) -> str:
@@ -251,8 +320,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Read-only readiness check for the EHR extract worker.")
     ap.add_argument("--skip-db", action="store_true", help="skip the database part (no password prompt)")
     ap.add_argument("--user", default=DB_USER, help=f"read-only database login (default {DB_USER})")
+    ap.add_argument("--pm", action="store_true", help="also check the PM SQL Server (needs --pm-server/-database/-user)")
+    ap.add_argument("--pm-server", help="PM SQL Server host name or IP, as seen from this machine")
+    ap.add_argument("--pm-port", type=int, default=PM_PORT, help=f"PM SQL Server TCP port (default {PM_PORT})")
+    ap.add_argument("--pm-database", help="PM database name")
+    ap.add_argument("--pm-user", help="PM read-only login name (the password is prompted)")
     ap.add_argument("--out", default=tempfile.gettempdir(), help="folder for the report file")
     args = ap.parse_args(argv)
+    if args.pm and not (args.pm_server and args.pm_database and args.pm_user):
+        ap.error("--pm needs --pm-server, --pm-database and --pm-user")
 
     results = check_python()
     for host in HOSTS:
@@ -262,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
     results += check_oracle_tools()
     if not args.skip_db:
         results += check_database(args.user)
+    if args.pm:
+        results += check_pm(args.pm_server, args.pm_port, args.pm_database, args.pm_user)
 
     report = render(results)
     print("\n" + report)

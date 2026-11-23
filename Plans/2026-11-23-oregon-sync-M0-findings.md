@@ -1,0 +1,71 @@
+# Oregon Sync - M0 findings (prerequisites and recon)
+
+Status as of 2026-11-23. Nothing below contains secrets or patient data. `PENDING` = needs the user or a live run on the
+client machine; each row says who runs what, where, and what to paste back (counts/metadata only).
+
+## 1. Access and decisions (Task 0.1 Step 1)
+
+| Item | Status | Detail |
+|---|---|---|
+| (a) Read-only access to the live PM database | CONFIRMED 2026-11-23 | Granted by the user. M2 may proceed on this. |
+| (b) PM and EHR passwords in Windows Credential Manager on ONA0067 for unattended runs | CONFIRMED 2026-11-23 | Approved by the user. |
+| (c) AWS permissions (deployer-policy additions in Task 3.1 + IAM user `slh-migration-oregano-sync-agent`) | CONFIRMED 2026-11-23 | The user applies them as AWS admin. Not done by this project. |
+| PM server name, port, database name, read-only login name, as seen from ONA0067 | PENDING | User reads them from the PM connection on ONA0067 and tells us. Never the password. Port default 1433. Run `preflight.py --pm` (section 4) to prove they work. |
+| Extraction window | DEFAULT, PENDING CONFIRMATION | `19:00-06:00` local (plan default `EXTRACT_WINDOW`). User confirms or gives the window the client allows. |
+
+## 2. PM change-detection columns (Step 2) - script ready, run PENDING
+
+Script: `sql/tools/pm_change_columns.sql` (T-SQL, SELECT only, counts and metadata only).
+The 11 tables were checked against `etl/sql/10_src_views.sql` and match the plan: PatientProfile, PatientRace, Guarantor,
+Employer, PatientContacts, PatientRelationship, PatientInsurance, Appointments, PatientVisit, PatientVisitDiags, PatientVisitProcs
+(the other tables in that file - MedLists, DoctorFacility, InsuranceCarriers, ApptType, Language - are lookups, not in scope).
+
+| PENDING | Who / where | Paste back |
+|---|---|---|
+| Run `pm_change_columns.sql` against `athenapm_oregano` (restored copy) | User, monitor app SQL tab on the box | The 4 result sets as text or screenshot: database name, table presence (Y/N), candidate columns (table, column, type, nullable), row_count and null_count per candidate |
+
+Decision rule to apply to the result: a column is a trustworthy change column only if it is a date/time or rowversion type and
+has 0 NULLs (or an explained NULL count). Tables without one, or with unreliable ones, use the row-fingerprint diff (plan D4).
+
+Trustworthy change column per table: PENDING (no table decided yet).
+
+## 3. EHR appointment link (Step 3) - script ready, run PENDING
+
+Script: `sql/tools/ehr_appt_link_probe.sql` (Oracle 11g, counts and format masks only).
+
+Known now, from the data dictionary (`etl/meta/emr_dictionary/columns.csv`):
+- `ML.APPT` has **no column named like a PM appointment id**. Its columns relevant to linking are `PID`, `APPTDATE`,
+  `APPTSTATUS`, `EXTAPPTID`, `DOCID`, `VISITID`.
+- `EXTAPPTID` (VARCHAR2(75)) is the only candidate: "a unique ID assigned by the EMR application and used by LinkLogic to match
+  on external appointment identifiers". It may be empty, or an EMR-generated value rather than the PM `AppointmentsId`. The probe
+  shows its fill rate and format mask; the user compares the mask with the PM `Appointments` key.
+- `APPT.DOCID` holds the `DOCUMENT.SDID` of the note created when the patient arrived (0 = none). It is a direct appointment-to-note
+  key inside the EHR, independent of the PM. The probe counts how many signed notes are reachable this way.
+
+| PENDING | Who / where | Paste back |
+|---|---|---|
+| Run `ehr_appt_link_probe.sql` (F5) | User, SQL Developer on ONA0067, connection `cpoemr` | Result grids A1, A2, B1, B2 (all counts, shares and masks - no patient rows) |
+| Choose and record the link rule for M5 | Us, after the results | Rule below, to be filled in |
+
+Link rule M5 will use: PENDING. Candidate order once results are in: (1) `EXTAPPTID` equals the PM appointment key, if A1/A2 show
+it is filled and the same shape; (2) otherwise same patient + same day with exactly one live appointment (B1 `live_exactly_1_pct`,
+by document type in B2), with `APPT.DOCID` as the direct EHR-side tie; (3) otherwise the entry stays patient-level (plan rule).
+
+## 4. Preflight `--pm` (Step 4) - built and unit-tested, live run PENDING
+
+`ehr_bridge/preflight.py --pm` checks, on ONA0067: TCP to the PM server (10 s timeout), login (15 s timeout, password prompted
+with `getpass`, never on the command line or in the report), that INSERT, UPDATE and DELETE on the database are each 0
+(`HAS_PERMS_BY_NAME`), and a 1-row read of each of the 11 tables (Y/N). Output is PASS/FAIL lines only. Anything other than a clean
+0/0/0 (missing, NULL, unexpected result) is reported as a FAIL, never as read-only. Driver: `python-tds==1.17.1`
+(pure Python, `py3-none-any` wheel, no dependencies), pinned in `ehr_bridge/requirements.txt`.
+
+| PENDING | Who / where | Paste back |
+|---|---|---|
+| `py -m pip install --user -r requirements.txt` then `python preflight.py --skip-db --pm --pm-server <server> --pm-database <database> --pm-user <login>` | User, ONA0067 (needs the PM server details from section 1) | The saved report text (it contains no patient data) |
+
+## 5. Gates
+
+- M2 depends on 1(a): satisfied.
+- M2 also needs the PM connection details (section 1) and a green `--pm` run.
+- M5 depends on Step 3 results (section 3).
+- Step 5: stop here and show this note to the user.

@@ -1,8 +1,11 @@
 # ONA0067 runtime (Windows, Python 3.15, win_amd64). Every package below has a ready-made wheel for cp315 - nothing is
-# compiled. oracledb is the only direct dependency; the rest are its dependencies, pinned so every install is identical.
+# compiled. oracledb is the direct dependency (python-tds, last line, is for preflight --pm); the rest are its
+# dependencies, pinned so every install is identical.
 # Install (no admin needed):  py -m pip install --user -r requirements.txt     (or run setup.cmd in the package)
 oracledb==26.1.0
 cryptography==50.0.2
 cffi==2.1.1
 pycparser==3.12
 typing_extensions==4.16.0
+# PM database check (preflight.py --pm): pure-Python SQL Server driver, py3-none-any wheel, no dependencies
+python-tds==1.17.1
