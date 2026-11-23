@@ -7,7 +7,7 @@ Errors carry ids, counts and codes only."""
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, TypeVar
 
@@ -21,6 +21,7 @@ STEPS = ("pm", "ehr", "attachments")
 STEP_STATUSES = ("planned", "sent", "uploaded", "verified", "failed")
 PATIENT_STATUSES = ("pending", "extracted", "loaded", "excluded")
 MARK_ATTRIBUTES = {"ehr": "watermark", "pm": "snapshot_run_id"}
+BOOTSTRAP_KINDS = ("ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark")
 
 _ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 _SER = TypeSerializer()
@@ -36,12 +37,21 @@ class StateError(ValueError):
 
 @dataclass(frozen=True)
 class Run:
+    """bootstrap: command id -> kind of each bootstrap command still outstanding; bootstrap_attempts: new-id sends per kind;
+    bootstrap_sent_at / last_result_at: epoch seconds; pending_marks: mark name -> value committed when the run's load is done."""
     run_id: str
     phase: str
     status: str
     load_id: str | None
     started_at: str
     version: int
+    manifest_sha256: str | None = None
+    bootstrap: dict[str, str] = field(default_factory=dict)
+    bootstrap_attempts: dict[str, int] = field(default_factory=dict)
+    bootstrap_done: tuple[str, ...] = ()
+    bootstrap_sent_at: float = 0.0
+    pending_marks: dict[str, str] = field(default_factory=dict)
+    last_result_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -123,6 +133,12 @@ def _check_in(value: str, allowed: tuple[str, ...], what: str) -> None:
 def validate_run(run: Run) -> None:
     _check_in(run.phase, PHASES, "phase")
     _check_in(run.status, RUN_STATUSES, "run status")
+    for command_id in run.bootstrap:
+        _check_id(command_id)
+    if not {*run.bootstrap.values(), *run.bootstrap_attempts, *run.bootstrap_done} <= set(BOOTSTRAP_KINDS):
+        raise StateError("BAD_KIND", f"bootstrap kinds must be in {list(BOOTSTRAP_KINDS)}")
+    if not set(run.pending_marks) <= set(MARK_ATTRIBUTES):
+        raise StateError("BAD_MARK", f"pending marks must be in {sorted(MARK_ATTRIBUTES)}")
 
 
 def validate_batch(batch: Batch) -> None:
@@ -176,13 +192,20 @@ def _from_item(item: dict[str, Any]) -> dict[str, Any]:
 def run_to_item(run: Run) -> dict[str, Any]:
     return _to_item(run_key(run.run_id), {
         "run_id": run.run_id, "phase": run.phase, "status": run.status, "load_id": run.load_id,
-        "started_at": run.started_at, "version": run.version,
+        "started_at": run.started_at, "version": run.version, "manifest_sha256": run.manifest_sha256,
+        "bootstrap": run.bootstrap, "bootstrap_attempts": run.bootstrap_attempts, "bootstrap_done": list(run.bootstrap_done),
+        "bootstrap_sent_at": run.bootstrap_sent_at, "pending_marks": run.pending_marks, "last_result_at": run.last_result_at,
     })
 
 
 def item_to_run(item: dict[str, Any]) -> Run:
+    """Items written before the controller fields existed load with their defaults."""
     a = _from_item(item)
-    return Run(a["run_id"], a["phase"], a["status"], a.get("load_id"), a["started_at"], a["version"])
+    return Run(
+        a["run_id"], a["phase"], a["status"], a.get("load_id"), a["started_at"], a["version"], a.get("manifest_sha256"),
+        a.get("bootstrap", {}), a.get("bootstrap_attempts", {}), tuple(a.get("bootstrap_done", ())),
+        float(a.get("bootstrap_sent_at", 0.0)), a.get("pending_marks", {}), float(a.get("last_result_at", 0.0)),
+    )
 
 
 def batch_to_item(batch: Batch) -> dict[str, Any]:

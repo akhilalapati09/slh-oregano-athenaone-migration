@@ -24,6 +24,7 @@ BATCH_WRITE_LIMIT = 25
 MAX_WRITE_ROUNDS = 5
 BACKOFF_BASE_SECONDS = 0.05
 _COUNTER_KEY = ("COUNTER#load", "STATE")
+_ACTIVE_KEY = ("ACTIVE#run", "STATE")
 
 
 class StaleState(RuntimeError):
@@ -157,6 +158,25 @@ class StateStore:
                 "ExpressionAttributeValues": {":expected": {"S": expected}},
             }
         self._put_guarded(item, key, condition)
+
+    def get_active_run_id(self) -> str | None:
+        item = self._get(_ACTIVE_KEY)
+        return item.get("run_id", {}).get("S") if item else None
+
+    def set_active_run_id(self, run_id: str | None, expected: str | None) -> None:
+        """Compare-and-set of the run that owns the agent: succeeds only if the stored id equals `expected` (or none is stored
+        when expected is None); run_id None clears the pointer."""
+        item: dict[str, Any] = {"pk": {"S": _ACTIVE_KEY[0]}, "sk": {"S": _ACTIVE_KEY[1]}}
+        if run_id is not None:
+            run_key(run_id)  # validates the id: StateError(BAD_KEY) before any call
+            item["run_id"] = {"S": run_id}
+        condition: dict[str, Any] = {"ExpressionAttributeNames": {"#a": "run_id"}}
+        if expected is None:
+            condition["ConditionExpression"] = "attribute_not_exists(#a)"
+        else:
+            condition["ConditionExpression"] = "#a = :expected"
+            condition["ExpressionAttributeValues"] = {":expected": {"S": expected}}
+        self._put_guarded(item, _ACTIVE_KEY, condition)
 
     def next_load_id(self) -> str:
         """Atomic counter: L001, L002, ... (L1000 and beyond are not truncated)."""

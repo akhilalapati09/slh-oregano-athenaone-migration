@@ -205,6 +205,59 @@ def test_set_mark_rejects_unknown_name(ddb, stub):
     assert err.value.code == "BAD_MARK"
 
 
+# ---- active run pointer -------------------------------------------------------------------------------------------------------
+
+ACTIVE = {"pk": s("ACTIVE#run"), "sk": s("STATE")}
+
+
+def test_get_active_run_id(ddb, stub):
+    stub.add_response("get_item", {"Item": {**ACTIVE, "run_id": s("R1")}},
+                      {"TableName": TABLE, "Key": ACTIVE, "ConsistentRead": True})
+    stub.add_response("get_item", {}, {"TableName": TABLE, "Key": ACTIVE, "ConsistentRead": True})
+    stub.add_response("get_item", {"Item": ACTIVE}, {"TableName": TABLE, "Key": ACTIVE, "ConsistentRead": True})
+    store = make_store(ddb)
+    assert store.get_active_run_id() == "R1"
+    assert store.get_active_run_id() is None
+    assert store.get_active_run_id() is None
+
+
+def test_set_active_run_id_is_compare_and_set(ddb, stub):
+    stub.add_response("put_item", {}, {
+        "TableName": TABLE, "Item": {**ACTIVE, "run_id": s("R2")}, "ConditionExpression": "attribute_not_exists(#a)",
+        "ExpressionAttributeNames": {"#a": "run_id"}})
+    stub.add_response("put_item", {}, {
+        "TableName": TABLE, "Item": {**ACTIVE, "run_id": s("R3")}, "ConditionExpression": "#a = :expected",
+        "ExpressionAttributeNames": {"#a": "run_id"}, "ExpressionAttributeValues": {":expected": s("R2")}})
+    stub.add_response("put_item", {}, {
+        "TableName": TABLE, "Item": ACTIVE, "ConditionExpression": "#a = :expected",
+        "ExpressionAttributeNames": {"#a": "run_id"}, "ExpressionAttributeValues": {":expected": s("R3")}})
+    store = make_store(ddb)
+    store.set_active_run_id("R2", None)
+    store.set_active_run_id("R3", "R2")
+    store.set_active_run_id(None, "R3")
+
+
+def test_set_active_run_id_conflict_raises_stale(ddb, stub):
+    stub.add_client_error("put_item", "ConditionalCheckFailedException")
+    with pytest.raises(StaleState) as err:
+        make_store(ddb).set_active_run_id("R2", "R1")
+    assert err.value.key == ("ACTIVE#run", "STATE")
+
+
+def test_set_active_run_id_rejects_bad_id_before_any_call(ddb, stub):
+    with pytest.raises(StateError) as err:
+        make_store(ddb).set_active_run_id("R 2", None)
+    assert err.value.code == "BAD_KEY"
+
+
+def test_put_run_writes_controller_fields(ddb, stub):
+    run = dataclasses.replace(RUN, version=0, bootstrap={"c-1": "ping"}, bootstrap_attempts={"ping": 1}, last_result_at=5.5)
+    stub.add_response("put_item", {}, {
+        "TableName": TABLE, "Item": run_to_item(run), "ConditionExpression": "attribute_not_exists(pk)"})
+    make_store(ddb).put_run(run, None)
+    assert run_to_item(run)["bootstrap"] == {"M": {"c-1": s("ping")}}
+
+
 # ---- batch write --------------------------------------------------------------------------------------------------------------
 
 def patients(count):

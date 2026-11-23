@@ -8,7 +8,7 @@ import pytest
 
 from oregon_sync.controller.items import (
     Batch, Load, PatientState, Run, StateError, batch_key, batch_to_item, bump, item_to_batch, item_to_load, item_to_patient,
-    item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item,
+    item_to_run, load_key, load_to_item, mark_key, patient_key, patient_to_item, run_key, run_to_item, validate_run,
 )
 
 
@@ -39,6 +39,48 @@ LOAD = Load("L001", "building", {"a.csv": 10}, None, None, 1)
 ])
 def test_round_trip(obj, to_item, from_item):
     assert from_item(to_item(obj)) == obj
+
+
+FULL_RUN = dataclasses.replace(
+    RUN, manifest_sha256="a" * 64, bootstrap={"c-2": "ping", "c-3": "snapshot_pm"},
+    bootstrap_attempts={"ping": 2, "snapshot_pm": 1}, bootstrap_done=("list_patients", "snapshot_ehr_mark"), bootstrap_sent_at=1700000000.25,
+    pending_marks={"ehr": "2026-01-01T00:00:00", "pm": "r1"}, last_result_at=1700000100.5,
+)
+
+
+def test_run_round_trip_with_controller_fields():
+    assert item_to_run(run_to_item(FULL_RUN)) == FULL_RUN
+
+
+def test_run_item_written_before_controller_fields_loads_with_defaults():
+    old = {k: v for k, v in run_to_item(RUN).items() if k in {"pk", "sk", "run_id", "phase", "status", "started_at", "version"}}
+    run = item_to_run(old)
+    assert run == RUN
+    assert (run.bootstrap, run.bootstrap_attempts, run.bootstrap_done, run.pending_marks) == ({}, {}, (), {})
+    assert (run.manifest_sha256, run.bootstrap_sent_at, run.last_result_at) == (None, 0.0, 0.0)
+
+
+def test_run_whole_second_times_come_back_as_float():
+    run = item_to_run(run_to_item(dataclasses.replace(RUN, bootstrap_sent_at=1700000000.0, last_result_at=1700000001.0)))
+    assert isinstance(run.bootstrap_sent_at, float) and isinstance(run.last_result_at, float)
+    assert isinstance(run.bootstrap_done, tuple)
+
+
+@pytest.mark.parametrize("change,code", [
+    ({"bootstrap": {"c-1": "extract_pm"}}, "BAD_KIND"),
+    ({"bootstrap": {"c 1": "ping"}}, "BAD_KEY"),
+    ({"bootstrap_attempts": {"mail": 1}}, "BAD_KIND"),
+    ({"bootstrap_done": ("ping", "changed_ehr")}, "BAD_KIND"),
+    ({"pending_marks": {"box": "x"}}, "BAD_MARK"),
+])
+def test_validate_run_rejects_bad_controller_fields(change, code):
+    with pytest.raises(StateError) as err:
+        validate_run(dataclasses.replace(RUN, **change))
+    assert err.value.code == code
+
+
+def test_validate_run_accepts_full_run():
+    validate_run(FULL_RUN)
 
 
 def test_item_keys_follow_design():
