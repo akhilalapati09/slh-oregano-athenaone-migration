@@ -77,7 +77,7 @@ SELECT
   COALESCE(NULLIF(LTRIM(RTRIM(COALESCE(rc.r1, rm.Description))), ''), 'Patient Declined') AS [Race],   -- default
   rc.r2                                                                  AS [Race2],
   rc.r3                                                                  AS [Race3],
-  COALESCE(NULLIF(LTRIM(RTRIM(em.Description)), ''), 'Patient Declined')         AS [Ethnicity 1],   -- default
+  COALESCE(NULLIF(LTRIM(RTRIM(COALESCE(et.e1, em.Description))), ''), 'Patient Declined') AS [Ethnicity 1],   -- default
   COALESCE(NULLIF(LTRIM(RTRIM(COALESCE(lg.ShortDescription, pl.Description))), ''),
            'Patient Declined')                                            AS [Primary Language],   -- default
   CASE WHEN ms.Description LIKE 'Div%'      THEN 'D'
@@ -184,6 +184,9 @@ OUTER APPLY (SELECT MAX(CASE WHEN x.rn = 1 THEN x.d END) AS r1,
                FROM (SELECT m.Description AS d, ROW_NUMBER() OVER (ORDER BY pr.PatientRaceId) AS rn
                        FROM dbo.PatientRace pr JOIN dbo.MedLists m ON m.MedListsId = pr.PatientRaceMid
                       WHERE pr.PatientProfileId = pp.PatientProfileId) x) rc
+OUTER APPLY (SELECT TOP 1 m.Description AS e1
+               FROM dbo.PatientEthnicity pe JOIN dbo.MedLists m ON m.MedListsId = pe.PatientEthnicityMid
+              WHERE pe.PatientProfileId = pp.PatientProfileId ORDER BY pe.PatientEthnicityId) et
 OUTER APPLY (SELECT TOP 1 pc.* FROM dbo.PatientRelationship r
                JOIN dbo.PatientContacts pc ON pc.PatientContactsId = r.RelatedPartyId
               WHERE r.PatientProfileId = pp.PatientProfileId AND r.Type = 5 AND r.IsGuardian = 'Y'
@@ -227,4 +230,7 @@ OUTER APPLY (SELECT MAX(CASE WHEN ISNULL(v.t, '') NOT LIKE 'Fax%' THEN c.d END) 
               CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c) eph
 WHERE ISNULL(st.Description, '') NOT LIKE 'Obsolete%'
   AND ISNULL(pp.pstatus, 'A') <> 'O'
+  -- athena requires last name, first name and DOB: patients without them are not migrated
+  AND NULLIF(LTRIM(RTRIM(pp.Last)), '') IS NOT NULL AND NULLIF(LTRIM(RTRIM(pp.First)), '') IS NOT NULL
+  AND pp.Birthdate IS NOT NULL
 ORDER BY pp.PatientProfileId;

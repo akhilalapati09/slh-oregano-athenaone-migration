@@ -436,6 +436,7 @@ TABLE_COLUMNS = {  # synthetic source schema: (name, type, length, precision, sc
     "PatientProfile": [("PatientProfileId", "int"), ("PatientId", "varchar", 20), ("Last", "varchar", 60),
                        ("Birthdate", "datetime")],
     "PatientRace": [("PatientRaceId", "int"), ("PatientProfileId", "int")],
+    "PatientEthnicity": [("PatientEthnicityId", "numeric", None, 19, 0), ("PatientProfileId", "int")],
     "Guarantor": [("GuarantorId", "int"), ("Last", "varchar", 60)],
     "Employer": [("EmployerId", "int"), ("Name", "varchar", 60)],
     "PatientContacts": [("PatientContactsId", "int"), ("Last", "varchar", 60)],
@@ -513,7 +514,7 @@ def test_load_sql_is_one_transaction_with_xact_abort():
         positions = [m.start() for m in re.finditer(re.escape(statement), sql)]
         assert positions and all(begin < p < commit for p in positions), statement
     assert commit < sql.index("SELECT CONCAT(N'@@TABLE=', table_name") < sql.index("SELECT N'@@DONE';")
-    assert sql.startswith("-- load of run r1 batch b0001: 2 patients, 16 PM and 2 EHR files\n:on error exit\n")
+    assert sql.startswith("-- load of run r1 batch b0001: 2 patients, 17 PM and 2 EHR files\n:on error exit\n")
 
 
 def test_every_batch_after_the_first_checks_the_transaction_is_still_open():
@@ -535,7 +536,7 @@ def test_each_landing_table_must_hold_exactly_the_records_counted_in_its_file():
     assert bulk < check < sql.index("DELETE t FROM dbo.[PatientVisitDiags] t\n WHERE")
     assert "IF (SELECT COUNT_BIG(*) FROM land.[ehr_s01_problems]) <> 2 THROW 50003, " \
            "N'@@ERROR=LOAD_FILE_ROWS TABLE=ehr_s01_problems', 1;" in sql
-    assert sql.count("THROW 50003") == 18  # every file
+    assert sql.count("THROW 50003") == 19  # every file
     assert "@loaded <> @landed" not in sql  # the old tautology is gone
 
 
@@ -572,8 +573,8 @@ def test_ownership_columns_are_indexed_when_the_staging_table_is_created():
     sql = load()
     for table, column in (("PatientVisitDiags", "PatientVisitId"), ("PatientVisitProcs", "PatientVisitId"),
                           ("PatientVisit", "PatientProfileId"), ("Appointments", "OwnerId"),
-                          ("PatientRace", "PatientProfileId"), ("PatientInsurance", "PatientProfileId"),
-                          ("PatientRelationship", "PatientProfileId")):
+                          ("PatientRace", "PatientProfileId"), ("PatientEthnicity", "PatientProfileId"),
+                          ("PatientInsurance", "PatientProfileId"), ("PatientRelationship", "PatientProfileId")):
         assert f"    CREATE INDEX [ix_{column}] ON dbo.[{table}] ([{column}]);" in sql, table
     assert "CREATE INDEX [ix_PatientProfileId] ON dbo.[PatientProfile]" not in sql
 

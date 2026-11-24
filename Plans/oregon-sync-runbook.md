@@ -260,7 +260,7 @@ restarts from its start (restart-safe, but slow).
 | `config` | `agent_config.json` valid | `CONFIG_MISSING`, `CONFIG_UNREADABLE`, `CONFIG_INVALID_JSON`, `CONFIG_SECRET_KEY <key>`, `CONFIG_UNKNOWN_KEY <key>`, `CONFIG_MISSING_KEY <key>`, `CONFIG_BAD_VALUE <key>`, `PM_ENCRYPTION_NOT_CONFIGURED` |
 | `secrets` | `.env.config` has the four values | `SECRETS_FILE_MISSING`, `SECRETS_UNREADABLE`, `SECRETS_BAD_LINE line <n>`, `SECRETS_UNKNOWN_KEY line <n>`, `SECRETS_DUPLICATE_KEY <name>`, `SECRETS_MISSING_KEY <name>`, `SECRETS_EMPTY_VALUE <name>` |
 | `command_queue`, `result_queue` | the key may read the queue attributes | an exception class name, e.g. `ClientError` (wrong URL, key or policy - the AWS error code is not shown, G-9), `EndpointConnectionError` (network/proxy) |
-| `pm_read_only` | the PM login has no INSERT/UPDATE/DELETE on the 11 tables | `PM_WRITE_PERMISSION` (ask the DBA to remove the grant), `PM_PERMISSION_UNVERIFIED`, `PM_PERMISSION_CHECK_FAILED` (connection/login) |
+| `pm_read_only` | the PM login has no INSERT/UPDATE/DELETE on the 12 tables | `PM_WRITE_PERMISSION` (ask the DBA to remove the grant), `PM_PERMISSION_UNVERIFIED`, `PM_PERMISSION_CHECK_FAILED` (connection/login) |
 | `ehr_read` | the EHR answers `SYSTIMESTAMP` | `EHR_SERVER_TIME_FAILED` (login, TNS, thick-mode client), `EHR_SERVER_TIME_INVALID` |
 | `work_dir` | the work folder is writable | an OS error class name |
 

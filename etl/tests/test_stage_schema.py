@@ -33,7 +33,7 @@ def table_columns(sql: str, table: str) -> list[str]:
 
 def test_stage_schema_has_every_table_10_src_views_reads():
     tables = src_tables()
-    assert len(tables) == 16, sorted(tables)
+    assert len(tables) == 17, sorted(tables)
     shipped = set(pm.PM_TABLES) | set(pm.PM_REFERENCE)
     assert tables <= shipped, sorted(tables - shipped)
     assert tables <= {s.table for s in stage_schema.TABLES}, sorted(tables - {s.table for s in stage_schema.TABLES})

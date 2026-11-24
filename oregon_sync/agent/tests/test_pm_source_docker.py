@@ -35,6 +35,8 @@ DDL = {
     "PatientProfile": "PatientProfileId int PRIMARY KEY, PatientId varchar(20), PatientStatusMId int, pstatus varchar(2), "
                       "First varchar(35), Last varchar(60), Birthdate datetime, GuarantorId int, EmployerId int",
     "PatientRace": "PatientRaceId int PRIMARY KEY, PatientProfileId int NOT NULL, PatientRaceMid int",
+    "PatientEthnicity": "PatientEthnicityId numeric(19, 0) PRIMARY KEY, PatientProfileId int NOT NULL, "
+                        "PatientEthnicityMid int",
     "Guarantor": "GuarantorId int PRIMARY KEY, PatientProfileId int, Last varchar(60), EmployerId int",
     "Employer": "EmployerId int PRIMARY KEY, Name varchar(60)",
     "PatientContacts": "PatientContactsId int PRIMARY KEY, Last varchar(60), First varchar(35)",
@@ -61,6 +63,8 @@ ROWS = [
     "(1003, 'T1003', 2, 'A', 'CAT', 'TESTPATIENT', '1970-01-15', 503, 603), "
     "(1004, 'T1004', 1, 'O', 'DAN', 'TESTPATIENT', '1970-01-15', NULL, NULL)",
     "INSERT PatientRace (PatientRaceId, PatientProfileId, PatientRaceMid) VALUES (1, 1001, 1), (2, 1002, 1), (3, 1003, 1)",
+    "INSERT PatientEthnicity (PatientEthnicityId, PatientProfileId, PatientEthnicityMid) VALUES (1, 1001, 1), (2, 1002, 1), "
+    "(3, 1003, 1)",
     "INSERT Guarantor (GuarantorId, PatientProfileId, Last, EmployerId) VALUES (501, 1001, 'TESTPATIENT', 602), "
     "(503, 1003, 'TESTPATIENT', NULL)",
     "INSERT Employer (EmployerId, Name) VALUES (601, 'TEST EMPLOYER A'), (602, 'TEST EMPLOYER B'), (603, 'TEST EMPLOYER C')",
@@ -128,7 +132,8 @@ def test_extract_returns_only_given_patients(source, tmp_path, monkeypatch):
     counts = source.extract([1001, 1002], tmp_path)
     ids = {t: sorted(r[pm.PRIMARY_KEY[t]] for r in _read(tmp_path / f"{t}.csv.gz")) for t in pm.PM_TABLES}
     assert ids == {
-        "PatientProfile": ["1001", "1002"], "PatientRace": ["1", "2"], "Guarantor": ["501"], "Employer": ["601", "602"],
+        "PatientProfile": ["1001", "1002"], "PatientRace": ["1", "2"], "PatientEthnicity": ["1", "2"],
+        "Guarantor": ["501"], "Employer": ["601", "602"],
         "PatientContacts": ["701"], "PatientRelationship": ["1", "2", "3"], "PatientInsurance": ["1"],
         "Appointments": ["1"], "PatientVisit": ["11", "12"], "PatientVisitDiags": ["1"], "PatientVisitProcs": ["1", "2"],
     }

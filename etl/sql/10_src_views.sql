@@ -46,6 +46,12 @@ SELECT pr.PatientProfileId AS patient_profile_id, m.Description AS race_desc,
        ROW_NUMBER() OVER (PARTITION BY pr.PatientProfileId ORDER BY pr.PatientRaceId) AS seq
   FROM $(SRC_DB).dbo.PatientRace pr JOIN $(SRC_DB).dbo.MedLists m ON m.MedListsId = pr.PatientRaceMid;
 GO
+-- ethnicity lives in PatientEthnicity (like race in PatientRace); PatientProfile.EthnicityMId is not maintained
+CREATE OR ALTER VIEW src.patient_ethnicity AS
+SELECT pe.PatientProfileId AS patient_profile_id, m.Description AS ethnicity_desc,
+       ROW_NUMBER() OVER (PARTITION BY pe.PatientProfileId ORDER BY pe.PatientEthnicityId) AS seq
+  FROM $(SRC_DB).dbo.PatientEthnicity pe JOIN $(SRC_DB).dbo.MedLists m ON m.MedListsId = pe.PatientEthnicityMid;
+GO
 CREATE OR ALTER VIEW src.guarantor AS
 SELECT g.GuarantorId AS guarantor_id, g.Last AS last_name, g.First AS first_name, g.Middle AS middle_name,
        g.Suffix AS suffix, g.Sex AS sex, g.Birthdate AS birthdate, g.SSN AS ssn, g.Address1 AS address1,

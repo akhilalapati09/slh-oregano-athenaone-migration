@@ -9,7 +9,7 @@ Proves each link the outbound worker needs, so it can be shown to the client bef
   6. Database    connects with the read-only login and tries a 1-row read of each table we need (Y/N per table)
                  and counts the login's write privileges. Prints NO patient data - only Y/N, counts and codes.
   7. PM database (only with --pm) TCP to the athenaPractice SQL Server, login, INSERT/UPDATE/DELETE permission on the
-                 database must all be 0, 1-row read of each of the 11 PM tables the ETL reads (Y/N). Needs python-tds
+                 database must all be 0, 1-row read of each of the 12 PM tables the ETL reads (Y/N). Needs python-tds
                  (py -m pip install --user -r requirements.txt). Prints no row data.
 
 Run on ONA0067 (password is prompted, never on the command line):
@@ -45,8 +45,8 @@ TNS_ALIAS = "cpoemr.world"
 DB_USER = "ONASMARTLINKS"
 TABLES = ("PERSON", "EXTID", "EXTIDSPACE", "DOCUMENT", "DOCDATA", "DOCTYPES", "USR", "LOCREG", "PROBLEM", "MEDICATE",
           "PRESCRIB", "ALLERGY", "OBS", "OBSHEAD", "ORDERS", "IMMUNIZATION", "APPT", "APPTDEF")
-PM_TABLES = ("PatientProfile", "PatientRace", "Guarantor", "Employer", "PatientContacts", "PatientRelationship",
-             "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
+PM_TABLES = ("PatientProfile", "PatientRace", "PatientEthnicity", "Guarantor", "Employer", "PatientContacts",
+             "PatientRelationship", "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
 PM_PORT = 1433
 PM_LOGIN_TIMEOUT = 15
 PM_LOCK_TIMEOUT_MS = 30000  # a blocked read gives up with SQL error 1222 after 30 s ...
@@ -340,7 +340,7 @@ def check_pm(server: str, port: int, database: str, user: str, cafile: str | Non
             status = pm_write_perm_status([tuple(r) for r in cur.fetchall()])
         except Exception as e:
             status = f"UNVERIFIED ({type(e).__name__})"
-        res.append(Result("PM database", "login has no write permission (database + 11 tables)",
+        res.append(Result("PM database", "login has no write permission (database + 12 tables)",
                           PASS if status == "READ_ONLY" else FAIL, status))
         for table, sql in pm_read_statements(PM_TABLES):
             try:

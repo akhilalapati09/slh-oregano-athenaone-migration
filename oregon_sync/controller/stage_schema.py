@@ -95,6 +95,7 @@ TABLES = (
     TableSpec("PatientInsurance", "PatientInsuranceId", PATIENT, owner="PatientProfileId"),
     TableSpec("PatientRelationship", "PatientRelationshipId", PATIENT, owner="PatientProfileId"),
     TableSpec("PatientRace", "PatientRaceId", PATIENT, owner="PatientProfileId"),
+    TableSpec("PatientEthnicity", "PatientEthnicityId", PATIENT, owner="PatientProfileId"),
     TableSpec("PatientProfile", "PatientProfileId", PATIENT, owner="PatientProfileId"),
     TableSpec("Guarantor", "GuarantorId", SHARED),
     TableSpec("Employer", "EmployerId", SHARED),
@@ -414,7 +415,7 @@ def _pm_stems(include_reference: bool) -> dict[str, str]:
 
 
 def check_file_set(pm_stems: Iterable[str], ehr_stems: Iterable[str], include_reference: bool, expect_ehr: bool) -> None:
-    """pm/ holds exactly the 11 patient-owned tables (plus the 5 reference tables and _columns with include_reference),
+    """pm/ holds exactly the 12 patient-owned tables (plus the 5 reference tables and _columns with include_reference),
     and ehr/ at least one file when expect_ehr; else LOAD_FILE_SET naming the missing / unexpected file (or 'ehr')."""
     expected = set(_pm_stems(include_reference)) | ({"ref__columns"} if include_reference else set())
     pm_stems = set(pm_stems)

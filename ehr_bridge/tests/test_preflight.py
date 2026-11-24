@@ -171,9 +171,9 @@ def test_pm_may_login_only_unencrypted_with_explicit_flag(status, allow, expecte
     assert pf.pm_may_login(status, allow) is expected
 
 
-def test_pm_tables_are_the_eleven_etl_source_tables():
-    assert len(pf.PM_TABLES) == 11 and len(set(pf.PM_TABLES)) == 11
-    assert {"PatientProfile", "Appointments", "PatientVisitProcs"} <= set(pf.PM_TABLES)
+def test_pm_tables_are_the_twelve_etl_source_tables():
+    assert len(pf.PM_TABLES) == 12 and len(set(pf.PM_TABLES)) == 12
+    assert {"PatientProfile", "PatientEthnicity", "Appointments", "PatientVisitProcs"} <= set(pf.PM_TABLES)
 
 
 def test_pm_read_statements_are_one_row_selects_one_per_table():

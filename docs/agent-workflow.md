@@ -128,7 +128,7 @@ flowchart LR
   REG --> SP["snapshot_pm<br/>row fingerprints per table -> S3"]
   REG --> SE["snapshot_ehr_mark<br/>EHR server time (watermark)"]
   REG --> CE["changed_ehr<br/>patients changed since watermark"]
-  REG --> XP["extract_pm<br/>11 tables for <= 500 patients -> S3"]
+  REG --> XP["extract_pm<br/>12 tables for <= 500 patients -> S3"]
   REG --> XE["extract_ehr<br/>segments S00-S09 for <= 500 patients -> S3"]
   REG --> XA["extract_attachments<br/>documents + attachments.csv.gz -> S3"]
 

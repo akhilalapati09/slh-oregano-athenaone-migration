@@ -1,1 +1,9 @@
 pm_value,athena_value,notes
+White,White,same name in the athena list
+American Indian or Alaska Native,American Indian or Alaska Native,same name in the athena list
+Asian,Asian,same name in the athena list
+Black or African American,Black or African American,same name in the athena list
+Native Hawaiian or Other Pacific Islander,Native Hawaiian or Other Pacific Islander,same name in the athena list
+Patient Declined,Patient Declined,same name in the athena list
+Unspecified,Patient Declined,not an athena value - sent as Patient Declined (2026-11-24)
+State Prohibited,Patient Declined,not an athena value - sent as Patient Declined (2026-11-24)

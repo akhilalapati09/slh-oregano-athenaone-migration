@@ -31,7 +31,7 @@ value that PM had, or a crosswalk has no athena value, a row is written to `xfor
 | R-XW-APPT-TYPE | `xform.fn_xw('appt_type', …)` | PM appointment type → athena type | | no athena value |
 | R-XW-CARRIER | `xform.fn_xw('carrier_package', …)` | PM carrier name → athena Insurance Package ID | | no athena value (left blank) |
 | R-XW-RACE / ETHNICITY / LANGUAGE / REFERRAL | `xform.fn_xw(...)` | PM description → athena value; PM value kept if not mapped; Race / Ethnicity 1 / Primary Language blank in PM → `Patient Declined` | | — (review with PM_E00_profile P2) |
-| R-INCLUDE | 30/31/32 | record included or excluded with a reason | `obsolete chart`, `canceled`, `before cut-off date`, `tertiary or unknown order`, `older duplicate` | summarised in `etl.rule_stat` |
+| R-INCLUDE | 30/31/32 | record included or excluded with a reason | `obsolete chart`, `missing last name, first name or DOB`, `canceled`, `before cut-off date`, `tertiary or unknown order`, `older duplicate` | summarised in `etl.rule_stat` |
 
 ## Deliberate differences from the first version (sql/oregon_migration_queries/1_pm_extract PM_E01-E03)
 | Change | Before | Now | Why |

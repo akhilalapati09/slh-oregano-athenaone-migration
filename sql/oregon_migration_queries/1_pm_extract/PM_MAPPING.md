@@ -60,7 +60,7 @@ Only columns with a source or a rule are listed; every other athena column is em
 | Registration Date | `PatientProfile.Created` | MM/DD/YYYY |
 | Usual Provider | `DoctorId` (Resp Provider) → `DoctorFacility.ListName` | **PM name; needs crosswalk** |
 | Race, Race2, Race3 | `PatientRace` → MedLists (first 3 in entry order); Race falls back to `RaceMId` | **PM descriptions; check against athena race list**. Race blank in PM → `Patient Declined` (Race2/3 stay blank) |
-| Ethnicity 1 | `EthnicityMId` → MedLists | **PM description; check against athena list**. Blank in PM → `Patient Declined` |
+| Ethnicity 1 | first `PatientEthnicity` row → MedLists (fallback `PatientProfile.EthnicityMId`) | **PM description; check against athena list**. Blank in PM → `Patient Declined` |
 | Primary Language | `LanguageId` → `Language.ShortDescription`, else `PrefLanguageMId` → MedLists | **PM description; check against athena list**. Blank in PM → `Patient Declined` |
 | Marital Status | `MaritalStatusMId` → MedLists | Div→`D`, Mar→`M`, Sing→`S`, Wid→`W`, Sep→`X`, *Partner*→`P`, Unk→`U`; blank or any other text → `U` (Unknown) |
 | Referral Source | `ReferenceSourceMId` → MedLists | **PM description; needs crosswalk** |

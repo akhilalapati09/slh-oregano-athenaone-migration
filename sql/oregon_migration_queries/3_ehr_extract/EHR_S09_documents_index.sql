@@ -19,6 +19,8 @@
    Audit columns : src_signed_by / src_final_signature, src_origin (I internal / E external) + src_external_source /
                    src_external_doc_id (interface or C-CDA sender), src_confidentiality, src_visible_doc_id (the ID users
                    see in athenaFlow), src_db_created / src_db_updated, location_owned.
+   NOTE          : no ampersand character anywhere in this file (SQL Developer / SQL*Plus read it as a substitution
+                   variable and prompt for a value): it is written as CHR(38).
    HOW TO RUN    : F5 on ONA0067, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only. */
 WITH own AS (  -- practice locations (+ their child locations). -1 = not signed off yet: replace with the LOCIDs from EHR_A2.
   SELECT LOCID FROM ML.LOCREG START WITH LOCID IN (-1) CONNECT BY NOCYCLE PRIOR LOCID = PARENTID),
@@ -42,7 +44,7 @@ dmap AS (
              THEN 'Clinical Document - Consult Note'
            WHEN dt.DESCRIPTION IN ('Operative Report', 'Hospital Procedure Report')
              THEN 'Clinical Document - Operative Note'
-           WHEN dt.DESCRIPTION IN ('Hospital Discharge Summary', 'Hospital Admission', 'Hospital History & Physical')
+           WHEN dt.DESCRIPTION IN ('Hospital Discharge Summary', 'Hospital Admission', 'Hospital History ' || CHR(38) || ' Physical')
              THEN 'Clinical Document - Admission/Discharge Summary'
            WHEN dt.DESCRIPTION IN ('Emergency Report')
              THEN 'Clinical Document - Emergency/Urgent Care'
@@ -69,7 +71,7 @@ dmap AS (
            WHEN dt.DESCRIPTION IN ('Letter', 'Medical Letters', 'Clinic Letter', 'Internal Correspondence',
                                    'External Correspondence', 'Patient Education Correspondence', 'Patient Portal Eform',
                                    'Disability', 'Workers Comp')
-             THEN 'Admin - Signed Forms & Letters'
+             THEN 'Admin - Signed Forms ' || CHR(38) || ' Letters'
            WHEN dt.DESCRIPTION IN ('Append')
              THEN 'APPEND'
            WHEN dt.DESCRIPTION IN ('Clinical Lists Update', 'Replaced Document', 'Filed in Error', 'Registration Update',

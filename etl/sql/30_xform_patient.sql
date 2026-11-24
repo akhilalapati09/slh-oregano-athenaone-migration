@@ -4,11 +4,13 @@
 DROP TABLE IF EXISTS xform.patient;
 
 -- Pre-stage the one-to-many lookups once (set-based), instead of a lookup per patient: much faster on 100k patients.
-DROP TABLE IF EXISTS #race, #contact;
+DROP TABLE IF EXISTS #race, #eth, #contact;
 SELECT patient_profile_id, MAX(CASE WHEN seq = 1 THEN race_desc END) AS r1, MAX(CASE WHEN seq = 2 THEN race_desc END) AS r2,
        MAX(CASE WHEN seq = 3 THEN race_desc END) AS r3
   INTO #race FROM src.patient_race WHERE seq <= 3 GROUP BY patient_profile_id;
 CREATE CLUSTERED INDEX cx ON #race (patient_profile_id);
+SELECT patient_profile_id, ethnicity_desc AS e1 INTO #eth FROM src.patient_ethnicity WHERE seq = 1;
+CREATE CLUSTERED INDEX cx ON #eth (patient_profile_id);
 SELECT c.*, ROW_NUMBER() OVER (PARTITION BY c.patient_profile_id, c.role ORDER BY c.list_order, c.relationship_id DESC) AS rn
   INTO #contact
   FROM (SELECT pc.*, 'guardian' AS role FROM src.patient_contact pc WHERE pc.is_guardian = 'Y'
@@ -18,8 +20,7 @@ CREATE CLUSTERED INDEX cx ON #contact (patient_profile_id, role);
 
 SELECT
   p.patient_profile_id,
-  CAST(CASE WHEN ISNULL(p.status_desc, '') LIKE 'Obsolete%' OR ISNULL(p.pstatus, 'A') = 'O' THEN 0 ELSE 1 END AS bit) AS include_flag,
-  CASE WHEN ISNULL(p.status_desc, '') LIKE 'Obsolete%' OR ISNULL(p.pstatus, 'A') = 'O' THEN 'obsolete chart' END AS exclude_reason,
+  CAST(CASE WHEN inc.reason IS NULL THEN 1 ELSE 0 END AS bit) AS include_flag, inc.reason AS exclude_reason,
   -- identity
   xform.fn_text(p.last_name, 60) AS last_name, xform.fn_text(p.first_name, 35) AS first_name,
   xform.fn_text(p.middle_name, 25) AS middle_name, xform.fn_text(p.suffix, 10) AS name_suffix,
@@ -67,8 +68,8 @@ SELECT
   COALESCE(xr1.athena_value, NULLIF(LTRIM(RTRIM(COALESCE(rc.r1, p.race_desc))), ''), 'Patient Declined') AS race,
   rc.r2 AS race2_src, COALESCE(xr2.athena_value, rc.r2) AS race2,
   rc.r3 AS race3_src, COALESCE(xr3.athena_value, rc.r3) AS race3,
-  p.ethnicity_desc AS ethnicity_1_src,
-  COALESCE(xe.athena_value, NULLIF(LTRIM(RTRIM(p.ethnicity_desc)), ''), 'Patient Declined') AS ethnicity_1,
+  COALESCE(et.e1, p.ethnicity_desc) AS ethnicity_1_src,
+  COALESCE(xe.athena_value, NULLIF(LTRIM(RTRIM(COALESCE(et.e1, p.ethnicity_desc))), ''), 'Patient Declined') AS ethnicity_1,
   COALESCE(p.language_desc, p.pref_language_desc) AS primary_language_src,
   COALESCE(xl.athena_value, NULLIF(LTRIM(RTRIM(COALESCE(p.language_desc, p.pref_language_desc))), ''),
            'Patient Declined') AS primary_language,
@@ -132,10 +133,15 @@ SELECT
   '$(RECORD_CATEGORY)' AS record_number_category, p.patient_id AS client_record_number
 INTO xform.patient
 FROM src.patient p
+-- not migrated: obsolete charts, and patients athena would reject anyway (last name, first name and DOB are required)
+CROSS APPLY (SELECT CASE WHEN ISNULL(p.status_desc, '') LIKE 'Obsolete%' OR ISNULL(p.pstatus, 'A') = 'O' THEN 'obsolete chart'
+                         WHEN xform.fn_text(p.last_name, 60) IS NULL OR xform.fn_text(p.first_name, 35) IS NULL
+                           OR xform.fn_mdy(p.birthdate) IS NULL THEN 'missing last name, first name or DOB' END AS reason) inc
 LEFT JOIN src.employer  emp  ON emp.employer_id  = p.employer_id
 LEFT JOIN src.guarantor g    ON g.guarantor_id   = p.guarantor_id
 LEFT JOIN src.employer  gemp ON gemp.employer_id = g.employer_id
 LEFT JOIN #race rc    ON rc.patient_profile_id = p.patient_profile_id
+LEFT JOIN #eth et     ON et.patient_profile_id = p.patient_profile_id
 LEFT JOIN #contact gd ON gd.patient_profile_id = p.patient_profile_id AND gd.role = 'guardian'
 LEFT JOIN #contact ec ON ec.patient_profile_id = p.patient_profile_id AND ec.role = 'emergency'
 LEFT JOIN ref.crosswalk xd  ON xd.xw  = 'department'      AND xd.pm_value  = LTRIM(RTRIM(p.facility_name))
@@ -143,7 +149,7 @@ LEFT JOIN ref.crosswalk xp  ON xp.xw  = 'provider'        AND xp.pm_value  = LTR
 LEFT JOIN ref.crosswalk xr1 ON xr1.xw = 'race'            AND xr1.pm_value = LTRIM(RTRIM(COALESCE(rc.r1, p.race_desc)))
 LEFT JOIN ref.crosswalk xr2 ON xr2.xw = 'race'            AND xr2.pm_value = LTRIM(RTRIM(rc.r2))
 LEFT JOIN ref.crosswalk xr3 ON xr3.xw = 'race'            AND xr3.pm_value = LTRIM(RTRIM(rc.r3))
-LEFT JOIN ref.crosswalk xe  ON xe.xw  = 'ethnicity'       AND xe.pm_value  = LTRIM(RTRIM(p.ethnicity_desc))
+LEFT JOIN ref.crosswalk xe  ON xe.xw  = 'ethnicity'       AND xe.pm_value  = LTRIM(RTRIM(COALESCE(et.e1, p.ethnicity_desc)))
 LEFT JOIN ref.crosswalk xl  ON xl.xw  = 'language'        AND xl.pm_value  = LTRIM(RTRIM(COALESCE(p.language_desc, p.pref_language_desc)))
 LEFT JOIN ref.crosswalk xs  ON xs.xw  = 'referral_source' AND xs.pm_value  = LTRIM(RTRIM(p.referral_source_desc))
 OUTER APPLY (SELECT MAX(CASE WHEN k = 'home' THEN v END) AS home, MAX(CASE WHEN k = 'home' THEN raw END) AS home_src,

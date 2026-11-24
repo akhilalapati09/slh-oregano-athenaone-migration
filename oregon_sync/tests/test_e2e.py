@@ -72,8 +72,8 @@ EXPECTED_REJECTS = {"rejected/DUPLICATE_DOCUMENT_ID": 1, "rejected/FILE_MISSING"
 EXPECTED_DELTA = {"demographicsmatch.csv": 1, "clientrecordnumber.csv": 1, "appointment_future.csv": 1,
                   "appointment_cancel.csv": 1, "clinical/EHR_S01_problems.csv": 1}
 DIRECT_OWNER = {"PatientProfile": "PatientProfileId", "PatientRace": "PatientProfileId",
-                "PatientRelationship": "PatientProfileId", "PatientInsurance": "PatientProfileId", "Appointments": "OwnerId",
-                "PatientVisit": "PatientProfileId"}
+                "PatientEthnicity": "PatientProfileId", "PatientRelationship": "PatientProfileId",
+                "PatientInsurance": "PatientProfileId", "Appointments": "OwnerId", "PatientVisit": "PatientProfileId"}
 CHILD_OF_VISIT = ("PatientVisitDiags", "PatientVisitProcs")
 APPT_HEADER = ["Last Name", "DOB", "Department", "Provider Name", "Appointment Date", "Start Time",
                "Appointment Cancel Reason", "Client Record Number", "Appointment Record Number 1", "Appointment Note"]

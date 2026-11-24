@@ -44,7 +44,7 @@ Demographicsmatch,42,Usual Provider,PatientProfile -> DoctorFacility,DoctorId (R
 Demographicsmatch,43,Race,PatientRace -> MedLists,1st PatientRaceMid -> Description (fallback PatientProfile.RaceMId),PM description - check vs athena list; blank -> Patient Declined,mapped
 Demographicsmatch,44,Race2,PatientRace -> MedLists,2nd PatientRaceMid -> Description,PM description - check vs athena list,mapped
 Demographicsmatch,45,Race3,PatientRace -> MedLists,3rd PatientRaceMid -> Description,PM description - check vs athena list,mapped
-Demographicsmatch,46,Ethnicity 1,PatientProfile -> MedLists,EthnicityMId -> Description,PM description - check vs athena list; blank -> Patient Declined,mapped
+Demographicsmatch,46,Ethnicity 1,PatientEthnicity -> MedLists,1st PatientEthnicityMid -> Description (fallback PatientProfile.EthnicityMId),PM description - check vs athena list; blank -> Patient Declined,mapped
 Demographicsmatch,47,Primary Language,PatientProfile -> Language / MedLists,LanguageId -> ShortDescription (fallback PrefLanguageMId),PM description - check vs athena list; blank -> Patient Declined,mapped
 Demographicsmatch,48,Marital Status,PatientProfile -> MedLists,MaritalStatusMId -> Description,"Div->D, Mar->M, Sing->S, Wid->W, Sep->X, Partner->P, Unk->U; blank / other -> U",mapped
 Demographicsmatch,49,Referral Source,PatientProfile -> MedLists,ReferenceSourceMId -> Description,PM description - NEEDS CROSSWALK,needs crosswalk

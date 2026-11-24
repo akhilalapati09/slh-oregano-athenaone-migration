@@ -59,3 +59,19 @@ def test_validator_accepts_the_default_values_without_a_crosswalk_row(tmp_path, 
     for col in ("Race", "Ethnicity 1", "Primary Language"):
         assert "Patient Declined" in lookups[col], col
     assert "Patient Declined" not in lookups["Race2"] and "Patient Declined" not in lookups["Usual Provider"]
+
+
+def test_patients_without_last_name_first_name_or_dob_are_excluded_with_a_reason():
+    xform = sql("30_xform_patient.sql")
+    assert "CAST(CASE WHEN inc.reason IS NULL THEN 1 ELSE 0 END AS bit) AS include_flag, inc.reason AS exclude_reason," in xform
+    assert ("CROSS APPLY (SELECT CASE WHEN ISNULL(p.status_desc, '') LIKE 'Obsolete%' OR ISNULL(p.pstatus, 'A') = 'O' "
+            "THEN 'obsolete chart'\n"
+            "                         WHEN xform.fn_text(p.last_name, 60) IS NULL OR xform.fn_text(p.first_name, 35) IS NULL\n"
+            "                           OR xform.fn_mdy(p.birthdate) IS NULL THEN 'missing last name, first name or DOB' "
+            "END AS reason) inc\n") in xform
+
+
+def test_first_version_pm_query_leaves_out_patients_without_name_or_dob():
+    text = PM_E01.read_text(encoding="utf-8")
+    assert "AND NULLIF(LTRIM(RTRIM(pp.Last)), '') IS NOT NULL AND NULLIF(LTRIM(RTRIM(pp.First)), '') IS NOT NULL" in text
+    assert "AND pp.Birthdate IS NOT NULL" in text

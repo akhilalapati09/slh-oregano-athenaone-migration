@@ -60,6 +60,8 @@ PM_COLUMNS: dict[str, tuple[tuple[str, str], ...]] = {
                        ("EmployerId", "int")) + AUDIT,
     "PatientRace": (("PatientRaceId", "int NOT NULL"), ("PatientProfileId", "int NOT NULL"), ("PatientRaceMid", "int"))
                    + AUDIT,
+    "PatientEthnicity": (("PatientEthnicityId", "numeric(19, 0) NOT NULL"), ("PatientProfileId", "int NOT NULL"),
+                         ("PatientEthnicityMid", "int")) + AUDIT,
     "Guarantor": (("GuarantorId", "int NOT NULL"), ("PatientProfileId", "int"), ("First", "nvarchar(35)"),
                   ("Last", "nvarchar(60)"), ("EmployerId", "int")) + AUDIT,
     "Employer": (("EmployerId", "int NOT NULL"), ("Name", "nvarchar(60)")) + AUDIT,
@@ -322,6 +324,8 @@ def _pm_rows(seed: int, today: date) -> tuple[dict[str, tuple[dict, ...]], dict[
         "PatientProfile": profiles,
         "PatientRace": tuple(_pm("PatientRace", PatientRaceId=base + 50 + n, PatientProfileId=pid[n], PatientRaceMid=1)
                              for n in (1, 2, 3)),
+        "PatientEthnicity": tuple(_pm("PatientEthnicity", PatientEthnicityId=Decimal(base + 60 + n), PatientProfileId=pid[n],
+                                      PatientEthnicityMid=3) for n in (1, 2, 3)),
         "Guarantor": (_pm("Guarantor", GuarantorId=guarantor, PatientProfileId=pid[1], First="ANN", Last="TESTPATIENT",
                           EmployerId=employer + 1),),
         "Employer": (_pm("Employer", EmployerId=employer, Name="TEST EMPLOYER, INC."),
@@ -356,7 +360,8 @@ def _pm_rows(seed: int, today: date) -> tuple[dict[str, tuple[dict, ...]], dict[
         "DoctorFacility": (_pm("DoctorFacility", DoctorFacilityId=1, ListName="TESTDOC, ALEX", Type=1),
                            _pm("DoctorFacility", DoctorFacilityId=2, ListName="TEST NEURO CLINIC", Type=2)),
         "MedLists": (_pm("MedLists", MedListsId=1, TableName="PatientProfileStatus", Description="Active"),
-                     _pm("MedLists", MedListsId=2, TableName="PatientProfileStatus", Description="Obsolete - duplicate")),
+                     _pm("MedLists", MedListsId=2, TableName="PatientProfileStatus", Description="Obsolete - duplicate"),
+                     _pm("MedLists", MedListsId=3, TableName="Ethnicity", Description="Not Hispanic or Latino")),
         "InsuranceCarriers": (_pm("InsuranceCarriers", InsuranceCarriersId=1, Name="TEST CARRIER"),),
         "ApptType": (_pm("ApptType", ApptTypeId=1, Name="TEST FOLLOW UP"),),
         "Language": (_pm("Language", LanguageId=1, ShortDescription="English"),),

@@ -1,1 +1,6 @@
 pm_value,athena_value,notes
+Hispanic or Latino,Hispanic or Latino,same name in the athena list
+Not Hispanic or Latino,Not Hispanic or Latino,same name in the athena list
+Patient Declined,Patient Declined,same name in the athena list
+Unspecified,Patient Declined,not an athena value - sent as Patient Declined (2026-11-24)
+State Prohibited,Patient Declined,not an athena value - sent as Patient Declined (2026-11-24)

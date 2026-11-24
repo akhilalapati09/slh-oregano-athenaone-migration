@@ -1,6 +1,6 @@
 """Reads the client's practice-management database (athenaPractice, SQL Server) strictly read-only into local gzip CSV files:
-the patient list, the rows of a batch of patients from the 11 patient-owned tables, whole reference tables plus the source
-schema (INFORMATION_SCHEMA.COLUMNS) of all 16 shipped tables, and per-table row-fingerprint snapshots for change detection.
+the patient list, the rows of a batch of patients from the 12 patient-owned tables, whole reference tables plus the source
+schema (INFORMATION_SCHEMA.COLUMNS) of all 17 shipped tables, and per-table row-fingerprint snapshots for change detection.
 Nothing is created or changed on the source: the only statements sent are the three SET session options and plain SELECTs;
 patient ids (at most 1,000 per statement) and table names travel only as bind parameters.
 
@@ -40,14 +40,15 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-PM_TABLES = ("PatientProfile", "PatientRace", "Guarantor", "Employer", "PatientContacts", "PatientRelationship",
-             "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
+PM_TABLES = ("PatientProfile", "PatientRace", "PatientEthnicity", "Guarantor", "Employer", "PatientContacts",
+             "PatientRelationship", "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
 PM_REFERENCE = ("DoctorFacility", "MedLists", "InsuranceCarriers", "ApptType", "Language")
 PRIMARY_KEY = {
-    "PatientProfile": "PatientProfileId", "PatientRace": "PatientRaceId", "Guarantor": "GuarantorId",
-    "Employer": "EmployerId", "PatientContacts": "PatientContactsId", "PatientRelationship": "PatientRelationshipId",
-    "PatientInsurance": "PatientInsuranceId", "Appointments": "AppointmentsId", "PatientVisit": "PatientVisitId",
-    "PatientVisitDiags": "PatientVisitDiagsId", "PatientVisitProcs": "PatientVisitProcsId",
+    "PatientProfile": "PatientProfileId", "PatientRace": "PatientRaceId", "PatientEthnicity": "PatientEthnicityId",
+    "Guarantor": "GuarantorId", "Employer": "EmployerId", "PatientContacts": "PatientContactsId",
+    "PatientRelationship": "PatientRelationshipId", "PatientInsurance": "PatientInsuranceId",
+    "Appointments": "AppointmentsId", "PatientVisit": "PatientVisitId", "PatientVisitDiags": "PatientVisitDiagsId",
+    "PatientVisitProcs": "PatientVisitProcsId",
 }
 REFERENCE_KEY = {  # athenaPractice 25.0 data dictionary; used only to give reference files a stable row order
     "DoctorFacility": "DoctorFacilityId", "MedLists": "MedListsId", "InsuranceCarriers": "InsuranceCarriersId",
@@ -58,6 +59,7 @@ REFERENCE_KEY = {  # athenaPractice 25.0 data dictionary; used only to give refe
 PATIENT_KEY = {
     "PatientProfile": "SELECT [PatientProfileId], [PatientProfileId] FROM [dbo].[PatientProfile]",
     "PatientRace": "SELECT [PatientRaceId], [PatientProfileId] FROM [dbo].[PatientRace]",
+    "PatientEthnicity": "SELECT [PatientEthnicityId], [PatientProfileId] FROM [dbo].[PatientEthnicity]",
     "Guarantor": "SELECT [GuarantorId], [PatientProfileId] FROM [dbo].[PatientProfile] WHERE [GuarantorId] IS NOT NULL",
     "Employer": "SELECT [EmployerId], [PatientProfileId] FROM [dbo].[PatientProfile] WHERE [EmployerId] IS NOT NULL\n"
                 "UNION\n"  # the guarantor's employer too: the ETL reads it (guarantor_employer_name)
