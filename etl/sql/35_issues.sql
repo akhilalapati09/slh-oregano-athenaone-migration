@@ -25,7 +25,8 @@ SELECT 'patient', p.patient_profile_id, v.field, v.rule_id, 'blanked', LEFT(v.sr
                      ('sexual_orientation', 'R-SEX-ORIENT', p.sexual_orientation_src, p.sexual_orientation),
                      ('gender_identity', 'R-GENDER-ID', p.gender_identity_src, p.gender_identity),
                      ('preferred_pronouns', 'R-PRONOUN', p.preferred_pronouns_src, p.preferred_pronouns),
-                     ('marital_status', 'R-MARITAL', p.marital_status_src, p.marital_status),
+                     ('marital_status', 'R-MARITAL', p.marital_status_src,
+                      CASE WHEN p.marital_status <> 'U' OR p.marital_status_src LIKE 'Unk%' THEN p.marital_status END),
                      ('patient_status', 'R-PAT-STATUS', p.patient_status_src, p.patient_status),
                      ('guarantor_ssn', 'R-SSN', p.guarantor_ssn_src, p.guarantor_ssn)) v(field, rule_id, src, val)
  WHERE p.include_flag = 1 AND NULLIF(LTRIM(RTRIM(v.src)), '') IS NOT NULL AND v.val IS NULL;

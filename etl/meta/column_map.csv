@@ -40,13 +40,13 @@ Demographicsmatch,38,Unconfirmed income declined,,,Blank - no PM source / set in
 Demographicsmatch,39,Registration Department,,,Blank - no PM source / set in athena,blank
 Demographicsmatch,40,Primary Department,PatientProfile -> DoctorFacility,FacilityId -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
 Demographicsmatch,41,Registration Date,PatientProfile,Created,Date -> MM/DD/YYYY,mapped
-Demographicsmatch,42,Usual Provider,PatientProfile -> DoctorFacility,PrimaryCareDoctorId (else DoctorId) -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
-Demographicsmatch,43,Race,PatientRace -> MedLists,1st PatientRaceMid -> Description (fallback PatientProfile.RaceMId),PM description - check vs athena list,mapped
+Demographicsmatch,42,Usual Provider,PatientProfile -> DoctorFacility,DoctorId (Resp Provider) -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
+Demographicsmatch,43,Race,PatientRace -> MedLists,1st PatientRaceMid -> Description (fallback PatientProfile.RaceMId),PM description - check vs athena list; blank -> Patient Declined,mapped
 Demographicsmatch,44,Race2,PatientRace -> MedLists,2nd PatientRaceMid -> Description,PM description - check vs athena list,mapped
 Demographicsmatch,45,Race3,PatientRace -> MedLists,3rd PatientRaceMid -> Description,PM description - check vs athena list,mapped
-Demographicsmatch,46,Ethnicity 1,PatientProfile -> MedLists,EthnicityMId -> Description,PM description - check vs athena list,mapped
-Demographicsmatch,47,Primary Language,PatientProfile -> Language / MedLists,LanguageId -> ShortDescription (fallback PrefLanguageMId),PM description - check vs athena list,mapped
-Demographicsmatch,48,Marital Status,PatientProfile -> MedLists,MaritalStatusMId -> Description,"Div->D, Mar->M, Sing->S, Wid->W, Sep->X, Partner->P, Unk->U",mapped
+Demographicsmatch,46,Ethnicity 1,PatientProfile -> MedLists,EthnicityMId -> Description,PM description - check vs athena list; blank -> Patient Declined,mapped
+Demographicsmatch,47,Primary Language,PatientProfile -> Language / MedLists,LanguageId -> ShortDescription (fallback PrefLanguageMId),PM description - check vs athena list; blank -> Patient Declined,mapped
+Demographicsmatch,48,Marital Status,PatientProfile -> MedLists,MaritalStatusMId -> Description,"Div->D, Mar->M, Sing->S, Wid->W, Sep->X, Partner->P, Unk->U; blank / other -> U",mapped
 Demographicsmatch,49,Referral Source,PatientProfile -> MedLists,ReferenceSourceMId -> Description,PM description - NEEDS CROSSWALK,needs crosswalk
 Demographicsmatch,50,Patient Status,PatientProfile -> MedLists,PatientStatusMId -> Description (fallback pstatus),"Active->active; Inactive/Deceased->inactive; pstatus A->active, I/X->inactive",mapped
 Demographicsmatch,51,Employer name,Employer,Name (via PatientProfile.EmployerId),"Trim, cut to athena length (100)",mapped
@@ -204,7 +204,7 @@ ProviderWorksheet,7,Middle Name,DoctorFacility,Middle,"Trim, cut to athena lengt
 ProviderWorksheet,8,Suffix,DoctorFacility,Suffix,"Trim, cut to athena length (10)",mapped
 ProviderWorksheet,9,NPI,DoctorFacility,NPI,"Trim, cut to athena length (10)",mapped
 ProviderWorksheet,10,Specialty,DoctorFacility -> MedLists,SpecialtyMId -> Description,"Trim, cut to athena length (100)",mapped
-ProviderWorksheet,11,Patients (usual provider),PatientProfile,PrimaryCareDoctorId (else DoctorId),Count of included patients,mapped
+ProviderWorksheet,11,Patients (usual provider),PatientProfile,DoctorId (Resp Provider),Count of included patients,mapped
 ProviderWorksheet,12,Appointments (all),Appointments,DoctorId (else ResourceId),Count of included appointments,mapped
 ProviderWorksheet,13,Future Appointments,Appointments,"DoctorId (else ResourceId), ApptStart >= run date",Count,mapped
 ProviderWorksheet,14,Encounters,PatientVisit,DoctorId,Count of included encounters,mapped

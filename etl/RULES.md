@@ -19,7 +19,7 @@ value that PM had, or a crosswalk has no athena value, a row is written to `xfor
 | R-SEX-ORIENT | 30_xform_patient | kept only if one of athena's 6 values | | not an athena value |
 | R-GENDER-ID | 30_xform_patient | kept only if one of athena's 9 values | | not an athena value |
 | R-PRONOUN | 30_xform_patient | he/him, she/her, they/them | `she/her/hers` → `she/her` | unknown text |
-| R-MARITAL | 30_xform_patient | Div→D, Mar→M, Sing→S, Wid→W, Sep→X, Partner→P, Unk→U | `Married` → `M` | unknown text |
+| R-MARITAL | 30_xform_patient | Div→D, Mar→M, Sing→S, Wid→W, Sep→X, Partner→P, Unk→U; blank or any other text → U (Unknown) | `Married` → `M` | unknown text (sent as U) |
 | R-PAT-STATUS | 30_xform_patient | Active→active; Inactive/Deceased→inactive; pstatus A/I/X | | unknown text |
 | R-GUAR-REL | 30_xform_patient | → Self / Spouse / Grandparent / Child / Other | `Husband` → `Spouse` | — |
 | R-EC-REL | 30_xform_patient | → SPOUSE / GUARDIAN / PARENT / CHILD / SIBLING / COUSIN / FRIEND / OTHER | `Mother` → `PARENT` | — |
@@ -30,7 +30,7 @@ value that PM had, or a crosswalk has no athena value, a row is written to `xfor
 | R-XW-PROVIDER | `xform.fn_xw('provider', …)` | PM provider → athena provider | | no athena value |
 | R-XW-APPT-TYPE | `xform.fn_xw('appt_type', …)` | PM appointment type → athena type | | no athena value |
 | R-XW-CARRIER | `xform.fn_xw('carrier_package', …)` | PM carrier name → athena Insurance Package ID | | no athena value (left blank) |
-| R-XW-RACE / ETHNICITY / LANGUAGE / REFERRAL | `xform.fn_xw(...)` | PM description → athena value; PM value kept if not mapped | | — (review with PM_E00_profile P2) |
+| R-XW-RACE / ETHNICITY / LANGUAGE / REFERRAL | `xform.fn_xw(...)` | PM description → athena value; PM value kept if not mapped; Race / Ethnicity 1 / Primary Language blank in PM → `Patient Declined` | | — (review with PM_E00_profile P2) |
 | R-INCLUDE | 30/31/32 | record included or excluded with a reason | `obsolete chart`, `canceled`, `before cut-off date`, `tertiary or unknown order`, `older duplicate` | summarised in `etl.rule_stat` |
 
 ## Deliberate differences from the first version (sql/oregon_migration_queries/1_pm_extract PM_E01-E03)

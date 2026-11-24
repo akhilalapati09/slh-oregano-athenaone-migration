@@ -15,7 +15,7 @@ SELECT pp.PatientProfileId AS patient_profile_id, pp.PatientId AS patient_id, pp
        pp.Created AS created, pp.PatientSameAsGuarantor AS patient_same_as_guarantor, pp.ReleaseInfo AS release_info,
        pp.PrivacyPolicyAcknowledgementDate AS privacy_ack_date, pp.ReleaseOfInformationIndicatorDate AS release_info_date,
        pp.BenefitAssignmentDate AS benefit_assign_date, pp.GuarantorId AS guarantor_id, pp.EmployerId AS employer_id,
-       pp.FacilityId AS facility_id, COALESCE(pp.PrimaryCareDoctorId, pp.DoctorId) AS usual_provider_id,
+       pp.FacilityId AS facility_id, pp.DoctorId AS usual_provider_id,
        fac.ListName AS facility_name, doc.ListName AS usual_provider_name,
        ms.Description AS marital_desc, rm.Description AS race_desc, em.Description AS ethnicity_desc,
        pl.Description AS pref_language_desc, lg.ShortDescription AS language_desc, cb.Description AS contact_by_desc,
@@ -39,7 +39,7 @@ SELECT pp.PatientProfileId AS patient_profile_id, pp.PatientId AS patient_id, pp
   LEFT JOIN $(SRC_DB).dbo.MedLists ri ON ri.MedListsId = pp.ReleaseOfInformationIndicatorMId
   LEFT JOIN $(SRC_DB).dbo.MedLists ba ON ba.MedListsId = pp.BenefitAssignmentMId
   LEFT JOIN $(SRC_DB).dbo.DoctorFacility fac ON fac.DoctorFacilityId = pp.FacilityId
-  LEFT JOIN $(SRC_DB).dbo.DoctorFacility doc ON doc.DoctorFacilityId = COALESCE(pp.PrimaryCareDoctorId, pp.DoctorId);
+  LEFT JOIN $(SRC_DB).dbo.DoctorFacility doc ON doc.DoctorFacilityId = pp.DoctorId;
 GO
 CREATE OR ALTER VIEW src.patient_race AS
 SELECT pr.PatientProfileId AS patient_profile_id, m.Description AS race_desc,

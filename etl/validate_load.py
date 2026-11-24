@@ -42,6 +42,9 @@ LOOKUPS = {  # (athena file, column) -> crosswalk whose athena values are the on
     ("Demographicsmatch", "Race2"): "race", ("Demographicsmatch", "Race3"): "race",
     ("Demographicsmatch", "Ethnicity 1"): "ethnicity", ("Demographicsmatch", "Primary Language"): "language",
     ("Demographicsmatch", "Referral Source"): "referral_source"}
+# athena values the ETL sends when PM has no value (30_xform_patient): valid without a crosswalk row
+DEFAULTS = {("Demographicsmatch", "Race"): "Patient Declined", ("Demographicsmatch", "Ethnicity 1"): "Patient Declined",
+            ("Demographicsmatch", "Primary Language"): "Patient Declined"}
 
 
 def crosswalk_values(xw: str) -> set[str]:
@@ -53,7 +56,8 @@ def crosswalk_values(xw: str) -> set[str]:
 
 
 def lookups_for(spec) -> dict[str, set[str]]:
-    return {col: crosswalk_values(xw) for (name, col), xw in LOOKUPS.items() if spec and name == spec.name}
+    return {col: crosswalk_values(xw) | ({DEFAULTS[name, col]} if (name, col) in DEFAULTS else set())
+            for (name, col), xw in LOOKUPS.items() if spec and name == spec.name}
 
 
 def is_reject(spec, col: str, code: str) -> bool:

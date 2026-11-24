@@ -74,18 +74,19 @@ SELECT
   fac.ListName                                                           AS [Primary Department],  -- crosswalk
   CONVERT(varchar(10), pp.Created, 101)                                  AS [Registration Date],
   doc.ListName                                                           AS [Usual Provider],      -- crosswalk
-  COALESCE(rc.r1, rm.Description)                                        AS [Race],
+  COALESCE(NULLIF(LTRIM(RTRIM(COALESCE(rc.r1, rm.Description))), ''), 'Patient Declined') AS [Race],   -- default
   rc.r2                                                                  AS [Race2],
   rc.r3                                                                  AS [Race3],
-  em.Description                                                         AS [Ethnicity 1],
-  COALESCE(lg.ShortDescription, pl.Description)                          AS [Primary Language],
+  COALESCE(NULLIF(LTRIM(RTRIM(em.Description)), ''), 'Patient Declined')         AS [Ethnicity 1],   -- default
+  COALESCE(NULLIF(LTRIM(RTRIM(COALESCE(lg.ShortDescription, pl.Description))), ''),
+           'Patient Declined')                                            AS [Primary Language],   -- default
   CASE WHEN ms.Description LIKE 'Div%'      THEN 'D'
        WHEN ms.Description LIKE 'Mar%'      THEN 'M'
        WHEN ms.Description LIKE 'Sing%'     THEN 'S'
        WHEN ms.Description LIKE 'Wid%'      THEN 'W'
        WHEN ms.Description LIKE 'Sep%'      THEN 'X'
        WHEN ms.Description LIKE '%Partner%' THEN 'P'
-       WHEN ms.Description LIKE 'Unk%'      THEN 'U' END                 AS [Marital Status],
+       WHEN ms.Description LIKE 'Unk%'      THEN 'U' ELSE 'U' END        AS [Marital Status],
   rs.Description                                                         AS [Referral Source],     -- crosswalk
   CASE WHEN st.Description LIKE 'Act%'                                   THEN 'active'
        WHEN st.Description LIKE 'Inact%' OR st.Description LIKE 'Deceas%' THEN 'inactive'
@@ -172,7 +173,7 @@ LEFT JOIN dbo.MedLists pa  ON pa.MedListsId  = pp.PrivacyPolicyAcknowledgementMI
 LEFT JOIN dbo.MedLists ri  ON ri.MedListsId  = pp.ReleaseOfInformationIndicatorMId
 LEFT JOIN dbo.MedLists ba  ON ba.MedListsId  = pp.BenefitAssignmentMId
 LEFT JOIN dbo.DoctorFacility fac ON fac.DoctorFacilityId = pp.FacilityId
-LEFT JOIN dbo.DoctorFacility doc ON doc.DoctorFacilityId = COALESCE(pp.PrimaryCareDoctorId, pp.DoctorId)
+LEFT JOIN dbo.DoctorFacility doc ON doc.DoctorFacilityId = pp.DoctorId
 LEFT JOIN dbo.Employer  emp  ON emp.EmployerId  = pp.EmployerId
 LEFT JOIN dbo.Guarantor g    ON g.GuarantorId   = pp.GuarantorId
 CROSS APPLY (SELECT REPLACE(REPLACE(g.SSN, '-', ''), ' ', '') AS d) gs

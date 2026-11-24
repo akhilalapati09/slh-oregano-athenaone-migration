@@ -58,11 +58,11 @@ Only columns with a source or a rule are listed; every other athena column is em
 | Preferred Pronouns | `PronounMId` → MedLists | starts with he/him, she/her, they/them → that value; else blank |
 | Primary Department | `FacilityId` → `DoctorFacility.ListName` | **PM name; needs crosswalk** |
 | Registration Date | `PatientProfile.Created` | MM/DD/YYYY |
-| Usual Provider | `PrimaryCareDoctorId`, else `DoctorId` → `DoctorFacility.ListName` | **PM name; needs crosswalk** |
-| Race, Race2, Race3 | `PatientRace` → MedLists (first 3 in entry order); Race falls back to `RaceMId` | **PM descriptions; check against athena race list** |
-| Ethnicity 1 | `EthnicityMId` → MedLists | **PM description; check against athena list** |
-| Primary Language | `LanguageId` → `Language.ShortDescription`, else `PrefLanguageMId` → MedLists | **PM description; check against athena list** |
-| Marital Status | `MaritalStatusMId` → MedLists | Div→`D`, Mar→`M`, Sing→`S`, Wid→`W`, Sep→`X`, *Partner*→`P`, Unk→`U` |
+| Usual Provider | `DoctorId` (Resp Provider) → `DoctorFacility.ListName` | **PM name; needs crosswalk** |
+| Race, Race2, Race3 | `PatientRace` → MedLists (first 3 in entry order); Race falls back to `RaceMId` | **PM descriptions; check against athena race list**. Race blank in PM → `Patient Declined` (Race2/3 stay blank) |
+| Ethnicity 1 | `EthnicityMId` → MedLists | **PM description; check against athena list**. Blank in PM → `Patient Declined` |
+| Primary Language | `LanguageId` → `Language.ShortDescription`, else `PrefLanguageMId` → MedLists | **PM description; check against athena list**. Blank in PM → `Patient Declined` |
+| Marital Status | `MaritalStatusMId` → MedLists | Div→`D`, Mar→`M`, Sing→`S`, Wid→`W`, Sep→`X`, *Partner*→`P`, Unk→`U`; blank or any other text → `U` (Unknown) |
 | Referral Source | `ReferenceSourceMId` → MedLists | **PM description; needs crosswalk** |
 | Patient Status | `PatientStatusMId` → MedLists, else `pstatus` | Act→`active`; Inact/Deceased→`inactive`; `pstatus` A→active, I/X→inactive |
 | Employer name / Address / City | `Employer.Name / Address1 / City` (via `EmployerId`) | trim; 100 / 50 / 30 |
