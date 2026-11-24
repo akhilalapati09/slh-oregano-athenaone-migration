@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 
 import boto3
@@ -277,13 +278,15 @@ def test_unexpected_error_reports_class_name_only(journal):
     assert queue.deleted == ["rc1"]
 
 
-def test_permanent_upload_error_is_a_failed_result(journal):
+def test_permanent_upload_error_is_a_failed_result(journal, caplog):
     def handler(cmd, ctx):
         raise UploadError("AccessDenied", False)
 
     queue = FakeQueue([_msg()])
-    assert run_once(queue, journal, None, {"ping": handler}) == "done"
+    with caplog.at_level(logging.WARNING):
+        assert run_once(queue, journal, None, {"ping": handler}) == "done"
     assert p.decode_result(queue.sent[0]).error_code == "UploadError"
+    assert any(m.endswith("code=UploadError cause=AccessDenied") for m in caplog.messages)   # the AWS reason, log only
 
 
 def test_handler_returning_invalid_result_becomes_failed_result(journal):

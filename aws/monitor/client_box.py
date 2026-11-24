@@ -5,11 +5,39 @@ keep both in step. Naming convention: slh-migration-<client>-<source>-to-<target
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import date
+from pathlib import Path
 
-SHARED_BUCKET = "slh-migration-files-366218099789-us-east-1"
+STORAGE_FILE = Path(__file__).resolve().parent / "storage.json"     # the ONE place the bucket and client folders are set
+DATA_BUCKETS = ("slh-rpa-intg", "slh-rpa")                          # testing, production
+_FOLDER = re.compile(r"[A-Za-z][A-Za-z0-9_.-]{0,63}(/[A-Za-z][A-Za-z0-9_.-]{0,63}){0,3}")
+
+
+def load_storage(path: Path = STORAGE_FILE) -> tuple[str, dict[str, str]]:
+    """(bucket, {client code: folder inside the bucket}). Going live = change "bucket" to the production bucket."""
+    doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    bucket, folders = doc.get("bucket"), doc.get("folders")
+    if bucket not in DATA_BUCKETS:
+        raise ValueError(f"storage.json: bucket must be one of {DATA_BUCKETS}")
+    if not isinstance(folders, dict) or not folders or not all(
+            isinstance(f, str) and _FOLDER.fullmatch(f) for f in folders.values()):
+        raise ValueError("storage.json: folders must map a client code to a folder such as migration/Oregano")
+    return bucket, dict(folders)
+
+
+SHARED_BUCKET, CLIENT_FOLDERS = load_storage()
+
+
+def data_root(client_code: str) -> str:
+    """s3://<bucket>/<client folder>/ - every migration file of the client lives under it."""
+    if client_code not in CLIENT_FOLDERS:
+        raise ValueError(f"storage.json: no folder set for client {client_code}")
+    return f"s3://{SHARED_BUCKET}/{CLIENT_FOLDERS[client_code]}/"
+
+
 TEMPLATE_FILE = "client-migration-source-db-stack.yaml"
 INSTANCE_TYPES = ("r6i.large", "r6i.xlarge", "r6i.2xlarge", "r5.large", "r5.xlarge")   # = template AllowedValues
 SOURCE_SYSTEMS = ("athenapm",)          # athenaPractice PM; others (e.g. ecw, athenaflow) can be typed in
@@ -117,7 +145,7 @@ def standard_names(s: ClientSpec) -> dict[str, str]:
         "sa password secret": f"{base}/source-sqlserver-sa-password",
         "Project tag": f"slh-{s.client_code}-{s.source_system}-to-{s.target_system}-migration",
         "Database": s.db_name,
-        "S3 folder": f"s3://{SHARED_BUCKET}/{s.client_code}/",
+        "S3 folder": data_root(s.client_code) if s.client_code in CLIENT_FOLDERS else f"s3://{SHARED_BUCKET}/{s.client_code}/",
     }
 
 

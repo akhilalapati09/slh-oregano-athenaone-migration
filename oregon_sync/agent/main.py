@@ -97,9 +97,13 @@ def pm_connect(config: AgentConfig, password: str, tls: bool) -> Callable[[], An
     """The PmSource connect callable: python-tds with login timeout 15 s and query timeout 3,600 s (pm.py contract)."""
     def connect() -> Any:
         import pytds  # lazy: only needed when a PM command runs
-        return pytds.connect(dsn=config.pm_server, database=config.pm_database, user=config.pm_user, password=password,
-                             port=config.pm_port, login_timeout=LOGIN_TIMEOUT_S, timeout=QUERY_TIMEOUT_S, autocommit=True,
-                             cafile=str(config.pm_cafile) if tls else None)
+        common = {"dsn": config.pm_server, "database": config.pm_database, "port": config.pm_port,
+                  "login_timeout": LOGIN_TIMEOUT_S, "timeout": QUERY_TIMEOUT_S, "autocommit": True,
+                  "cafile": str(config.pm_cafile) if tls else None}
+        if config.pm_windows_auth:   # the Windows account that runs the agent (SSPI: Kerberos or NTLM); no name, no password
+            import pytds.login
+            return pytds.connect(auth=pytds.login.SspiAuth(server_name=config.pm_server, port=config.pm_port), **common)
+        return pytds.connect(user=config.pm_user, password=password, **common)
     return connect
 
 
@@ -133,11 +137,20 @@ def error_code(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def check_code(exc: BaseException) -> str:
+    """error_code, plus what it is about: the config key / secret name / line number of a config error, or the underlying
+    error class of a PM failure (LoginError, TimeoutError, ...). Never a value."""
+    if isinstance(exc, ConfigError):
+        return f"{exc.code} {exc.key}".rstrip()
+    detail = exc.error if isinstance(exc, PmSourceError) else ""
+    return f"{error_code(exc)} {detail}" if detail.isidentifier() else error_code(exc)
+
+
 def _attempt(action: Callable[[], Any]) -> tuple[Any, str | None]:
     try:
         return action(), None
     except Exception as exc:  # noqa: BLE001 - every failure becomes a FAIL line with its code
-        return None, error_code(exc)
+        return None, check_code(exc)
 
 
 def _report(name: str, code: str | None) -> bool:
@@ -153,7 +166,9 @@ def _work_dir_writable(work_dir: Path) -> None:
 
 def _check(config_path: Path, secrets_path: Path) -> int:
     config, config_error = _attempt(lambda: cfg.load_config(config_path))
-    secrets, secrets_error = _attempt(lambda: cfg.load_secrets(secrets_path))
+    # Windows login: no PM password in the secrets file. Config unreadable: not known, so a missing one is not reported
+    pm_password = config is not None and not config.pm_windows_auth
+    secrets, secrets_error = _attempt(lambda: cfg.load_secrets(secrets_path, pm_password))
     ok = _report("config", config_error) & _report("secrets", secrets_error)
     if not ok:
         for name in CHECKS:
@@ -195,7 +210,7 @@ def _setup_logging(state_dir: Path) -> logging.Handler:
 def _run(config_path: Path, secrets_path: Path) -> int:
     try:
         config = cfg.load_config(config_path)
-        secrets = cfg.load_secrets(secrets_path)
+        secrets = cfg.load_secrets(secrets_path, not config.pm_windows_auth)
     except ConfigError as exc:
         print(f"Agent not started: {exc.code} {exc.key}".rstrip(), file=sys.stderr)
         return 2

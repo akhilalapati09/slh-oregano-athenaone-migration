@@ -22,7 +22,7 @@ NON_TAGGABLE_TYPES = {"AWS::SQS::QueuePolicy", "AWS::IAM::ManagedPolicy"}
 REQUIRED_TAGS = {"DataClassification": "PHI", "Workload": "data-migration", "Application": "oregon-migration-sync"}
 
 AGENT_ACTIONS_COMMANDS = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"}
-AGENT_ACTIONS_RESULTS = {"sqs:SendMessage"}
+AGENT_ACTIONS_RESULTS = {"sqs:SendMessage", "sqs:GetQueueAttributes"}
 AGENT_ACTIONS_S3 = {"s3:PutObject", "s3:AbortMultipartUpload"}
 
 
@@ -157,13 +157,13 @@ def test_agent_policy_write_only_prefix_scoped(resources):
     by_action = _by_action(policy["Properties"]["PolicyDocument"])
     commands = "${CommandsQueue.Arn}"
     results = "${ResultsQueue.Arn}"
-    s3_sync = "arn:aws:s3:::${Bucket}/${Client}/sync/*"
+    s3_sync = "arn:aws:s3:::${Bucket}/${S3Folder}/sync/*"
 
     assert set(by_action) == AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3
-    for action in AGENT_ACTIONS_COMMANDS:
-        assert by_action[action] == [("Allow", [commands], None)]
-    for action in AGENT_ACTIONS_RESULTS:
-        assert by_action[action] == [("Allow", [results], None)]
+    for action in AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS:      # GetQueueAttributes is granted on both queues
+        expected = [("Allow", [queue], None) for queue, actions in ((commands, AGENT_ACTIONS_COMMANDS),
+                                                                    (results, AGENT_ACTIONS_RESULTS)) if action in actions]
+        assert by_action[action] == expected
     for action in AGENT_ACTIONS_S3:
         assert by_action[action] == [("Allow", [s3_sync], None)]
     assert "s3:GetObject" not in by_action
@@ -284,8 +284,8 @@ def test_task_role_sqs_dynamodb_s3_scoped(resources):
     assert {a for a in by_action if a.startswith("dynamodb:")} == ddb
     for action in ddb:
         assert by_action[action] == [("Allow", ["${StateTable.Arn}"], None)]
-    objects = ["arn:aws:s3:::${Bucket}/${Client}/sync/*", "arn:aws:s3:::${Bucket}/${Client}/athena-loads/*"]
-    extracts = ["arn:aws:s3:::${Bucket}/${Client}/extracts/*"]   # the ETL export the load builder reads: read only
+    objects = ["arn:aws:s3:::${Bucket}/${S3Folder}/sync/*", "arn:aws:s3:::${Bucket}/${S3Folder}/athena-loads/*"]
+    extracts = ["arn:aws:s3:::${Bucket}/${S3Folder}/extracts/*"]   # the ETL export the load builder reads: read only
     # s3:GetObject also authorises HeadObject: etl-done reads the export marker's LastModified (no s3:HeadObject action exists)
     assert by_action["s3:GetObject"] == [("Allow", objects, None), ("Allow", extracts, None)]
     assert "s3:HeadObject" not in by_action
@@ -293,7 +293,7 @@ def test_task_role_sqs_dynamodb_s3_scoped(resources):
     ((effect, bucket, condition),) = by_action["s3:ListBucket"]
     assert (effect, bucket) == ("Allow", ["arn:aws:s3:::${Bucket}"])
     prefixes = condition["StringLike"]["s3:prefix"]
-    assert sorted(_render(p) for p in prefixes) == ["${Client}/athena-loads/*", "${Client}/extracts/*", "${Client}/sync/*"]
+    assert sorted(_render(p) for p in prefixes) == ["${S3Folder}/athena-loads/*", "${S3Folder}/extracts/*", "${S3Folder}/sync/*"]
     assert {a for a in by_action if a.startswith("s3:")} == {"s3:GetObject", "s3:PutObject", "s3:ListBucket"}
 
 
@@ -375,7 +375,7 @@ def test_container_environment_has_references_only_no_secret_values(resources):
     (container,) = _one(resources, "AWS::ECS::TaskDefinition")["Properties"]["ContainerDefinitions"]
     env = {e["Name"]: _render(e["Value"]) for e in container["Environment"]}
     assert env == {
-        "SYNC_CLIENT": "${Client}", "SYNC_BUCKET": "${Bucket}", "SYNC_COMMAND_QUEUE_URL": "${CommandsQueue}",
+        "SYNC_CLIENT": "${S3Folder}", "SYNC_BUCKET": "${Bucket}", "SYNC_COMMAND_QUEUE_URL": "${CommandsQueue}",
         "SYNC_RESULT_QUEUE_URL": "${ResultsQueue}", "SYNC_STATE_TABLE": "${StateTable}",
         "SYNC_BOX_INSTANCE_ID": "${BoxInstanceId}", "SYNC_INTERVAL_HOURS": "${SyncIntervalHours}", "AWS_REGION": "${AWS::Region}",
     }
@@ -580,7 +580,7 @@ def test_agent_boundary_policy_allows_only_the_seven_agent_actions():
     for stmt in doc["Statement"]:
         assert stmt["Effect"] == "Allow"
         for resource in _list(stmt["Resource"]):
-            assert "slh-migration-" in resource and resource != "*"
+            assert ("slh-migration-" in resource or resource.startswith("arn:aws:s3:::slh-rpa")) and resource != "*"
     for action in allowed:
         assert "*" not in action and action not in ("s3:GetObject", "s3:ListBucket", "s3:DeleteObject")
 
@@ -681,23 +681,25 @@ def test_task_role_and_boundary_allow_every_s3_call_of_the_adapter_and_load_buil
     assert set(S3_METHOD_ACTIONS) >= methods >= {"get_object", "put_object", "copy_object", "get_paginator"}
     used = set().union(*(S3_METHOD_ACTIONS[m] for m in methods))
     granted = _by_action(_task_role_policy(resources))
-    bucket = "slh-migration-files-366218099789-us-east-1"
-    reads = ("oregano/sync/x", "oregano/athena-loads/L001/x", "oregano/extracts/run_7/demographicsmatch.csv")
-    writes = ("oregano/athena-loads/L001/x",)
+    folder = "migration/Oregano"                          # the client folder inside the testing / production bucket
+    reads = (f"{folder}/sync/x", f"{folder}/athena-loads/L001/x", f"{folder}/extracts/run_7/demographicsmatch.csv")
+    writes = (f"{folder}/athena-loads/L001/x",)
 
-    def allows(action, key):
+    def allows(action, key, bucket):
         arn = f"arn:aws:s3:::{bucket}/{key}"
-        role = any(fnmatch.fnmatchcase(arn, r.replace("${Bucket}", bucket).replace("${Client}", "oregano"))
+        role = any(fnmatch.fnmatchcase(arn, r.replace("${Bucket}", bucket).replace("${S3Folder}", folder))
                    for effect, res, _cond in granted.get(action, []) for r in res)
         return role and _boundary_allows(action, arn)
 
-    assert all(allows("s3:GetObject", k) for k in reads)
-    assert all(allows("s3:PutObject", k) for k in writes)
-    assert not allows("s3:PutObject", "oregano/extracts/run_7/demographicsmatch.csv")   # the ETL export stays read-only
+    for bucket in ("slh-rpa-intg", "slh-rpa"):
+        assert all(allows("s3:GetObject", k, bucket) for k in reads)
+        assert all(allows("s3:PutObject", k, bucket) for k in writes)
+        assert not allows("s3:PutObject", f"{folder}/extracts/run_7/demographicsmatch.csv", bucket)   # export: read-only
+        assert not allows("s3:GetObject", "someone-else/data/x", bucket)                 # nothing outside the client folder
     assert "s3:ListBucket" in used and _boundary_allows("s3:ListBucket")
     doc = json.loads(BOUNDARY_JSON.read_text(encoding="utf-8"))
     (listing,) = [s for s in doc["Statement"] if "s3:ListBucket" in _actions(s)]
-    assert "*/extracts/*" in listing["Condition"]["StringLike"]["s3:prefix"]
+    assert "migration/*/extracts/*" in listing["Condition"]["StringLike"]["s3:prefix"]
 
 
 BOX_TEMPLATE = AWS_DIR / "client-migration-source-db-stack.yaml"
@@ -836,3 +838,64 @@ def test_readme_counts_the_three_unscopable_task_role_actions_and_has_no_stale_p
 
 def test_gitignore_keeps_client_machine_preflight_output_out():
     assert "ehr_bridge/ona0067_*" in (AWS_DIR.parent / ".gitignore").read_text(encoding="utf-8").splitlines()
+
+
+# ---------------------------------------------------------------- data buckets (slh-rpa-intg = testing, slh-rpa = production)
+DATA_BUCKETS = ("slh-rpa-intg", "slh-rpa")
+DATA_FOLDER = "migration/Oregano"
+
+
+def _box_data_statements():
+    box = yaml.load(BOX_TEMPLATE.read_text(encoding="utf-8"), Loader=_CfnLoader)
+    (policy,) = box["Resources"]["InstanceRole"]["Properties"]["Policies"]
+    out = []
+    for s in _statements(policy["PolicyDocument"]):
+        if "Fn::If" in s and s["Fn::If"][0] == "HasDataFolder":
+            out.append(s["Fn::If"][1])
+    return box, out
+
+
+def _box_arns(stmt, bucket_test="slh-rpa-intg", bucket_prod="slh-rpa"):
+    return [_render(r).replace("${DataBucketTest}", bucket_test).replace("${DataBucketProd}", bucket_prod)
+            .replace("${DataFolder}", DATA_FOLDER).replace("${AWS::Partition}", "aws") for r in _list(stmt["Resource"])]
+
+
+def test_box_may_read_the_client_folder_and_write_extracts_in_both_data_buckets():
+    box, stmts = _box_data_statements()
+    params = box["Parameters"]
+    assert params["DataFolder"]["Default"] == "" and box["Conditions"]["HasDataFolder"]
+    assert (params["DataBucketTest"]["Default"], params["DataBucketProd"]["Default"]) == DATA_BUCKETS
+    by_sid = {s["Sid"]: s for s in stmts}
+    assert set(by_sid) == {"ListDataFolderOnly", "ReadDataFolderOnly", "WriteExtractsToDataFolder"}
+    for bucket in DATA_BUCKETS:
+        read, write = _box_arns(by_sid["ReadDataFolderOnly"]), _box_arns(by_sid["WriteExtractsToDataFolder"])
+        key = f"arn:aws:s3:::{bucket}/{DATA_FOLDER}"
+        assert any(fnmatch.fnmatchcase(f"{key}/sync/R1/batches/B0001/pm/x.csv.gz", r) for r in read)
+        assert any(fnmatch.fnmatchcase(f"{key}/inbound/ehr_mrn_crosswalk.csv", r) for r in read)
+        assert any(fnmatch.fnmatchcase(f"{key}/extracts/run_19/demographicsmatch.csv", r) for r in write)
+        assert not any(fnmatch.fnmatchcase(f"{key}/sync/x", r) for r in write)                    # extracts only
+        assert not any(fnmatch.fnmatchcase(f"arn:aws:s3:::{bucket}/other-team/x", r) for r in read + write)
+    assert _actions(by_sid["ReadDataFolderOnly"]) == ["s3:GetObject"]
+    assert set(_actions(by_sid["WriteExtractsToDataFolder"])) == {"s3:PutObject", "s3:AbortMultipartUpload"}
+    prefixes = [_render(p).replace("${DataFolder}", DATA_FOLDER)
+                for p in by_sid["ListDataFolderOnly"]["Condition"]["StringLike"]["s3:prefix"]]
+    assert sorted(prefixes) == [f"{DATA_FOLDER}/", f"{DATA_FOLDER}/*"]
+
+
+def test_data_folder_grant_does_not_touch_the_instance_definition():
+    """The new access is IAM only: UserData must not mention the data buckets (a UserData change interrupts the box)."""
+    text = BOX_TEMPLATE.read_text(encoding="utf-8")
+    start = text.index("        UserData:")
+    assert "DataBucketTest" not in text[start:] and "DataFolder" not in text[start:]
+
+
+def test_deployer_may_use_the_migration_folder_of_both_data_buckets(deployer):
+    allowed = [(a, r) for s in deployer["Statement"] if s["Effect"] == "Allow"
+               for a in _actions(s) for r in _list(s["Resource"])]
+    for bucket in DATA_BUCKETS:
+        for action in ("s3:GetObject", "s3:PutObject"):
+            arn = f"arn:aws:s3:::{bucket}/{DATA_FOLDER}/extracts/run_19/demographicsmatch.csv"
+            assert any(a == action and fnmatch.fnmatchcase(arn, r) for a, r in allowed), (bucket, action)
+        assert not any(a.startswith("s3:") and fnmatch.fnmatchcase(f"arn:aws:s3:::{bucket}/other-team/x", r) for a, r in allowed)
+        assert not any(a in ("s3:DeleteObject", "s3:*") and bucket in r for a, r in allowed)
+        assert any(a == "s3:ListBucket" and r == f"arn:aws:s3:::{bucket}" for a, r in allowed)

@@ -1,4 +1,6 @@
-/* EHR_A2_location_allowlist.sql - LOCATION ALLOWLIST worksheet: every location of care in the EHR, with how much of its
+/* SUPERSEDED FOR OWNERSHIP (client feedback 2026-11-24): location of care no longer decides which documents are the
+   practice's - see EHR_A7_document_users.sql (owner / signer). Kept as the location -> department mapping worksheet.
+   EHR_A2_location_allowlist.sql - LOCATION worksheet: every location of care in the EHR, with how much of its
    signed documentation belongs to OUR patients (PM-linked) vs everybody.              READ-ONLY, counts + location names.
    WHY: athena must receive only this practice's documentation. The client marks which LOCIDs are theirs (and maps each to
    a PM facility / athena department); those LOCIDs go into the own CTE of EHR_S00_patient_scope.sql and EHR_S09_documents_index.sql.

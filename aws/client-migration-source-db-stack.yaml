@@ -102,6 +102,22 @@ Parameters:
     Default: ''
     AllowedPattern: '^([A-Za-z0-9!_.()-]+/)*$'
     Description: Folder inside BackupCopyBucket, ending in '/', e.g. migration/Oregano/. Write access is limited to it.
+  DataFolder:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([A-Za-z][A-Za-z0-9_.-]{0,63}(/[A-Za-z][A-Za-z0-9_.-]{0,63}){0,3})?$'
+    Description: The client's folder in the data buckets (no leading or trailing slash), e.g. migration/Oregano. Set = the
+      box may read that folder and write <folder>/extracts/ in DataBucketTest and DataBucketProd. Empty = no access.
+  DataBucketTest:
+    Type: String
+    Default: slh-rpa-intg
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Data bucket used for testing.
+  DataBucketProd:
+    Type: String
+    Default: slh-rpa
+    AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Data bucket used for production.
   DatabaseName:
     Type: String
     Default: RestoredDb
@@ -134,6 +150,7 @@ Conditions:
   UseSharedBucket: !Equals [!Ref SourceBucket, '']
   HasBackupKms: !Not [!Equals [!Ref BackupKmsKeyArn, '']]
   HasBackupCopy: !Not [!Equals [!Ref BackupCopyBucket, '']]
+  HasDataFolder: !Not [!Equals [!Ref DataFolder, '']]
   HasVpnServerSg: !Not [!Equals [!Ref VpnServerSecurityGroupId, '']]
 
 Resources:
@@ -204,6 +221,36 @@ Resources:
                 Resource: !Sub
                   - 'arn:${AWS::Partition}:s3:::${B}/${ClientCode}/extracts/*'
                   - {B: !If [UseSharedBucket, !ImportValue slh-migration-files-bucket, !Ref SourceBucket]}
+              - !If   # data buckets: IAM only, nothing in UserData refers to them (no interruption of the box)
+                - HasDataFolder
+                - Sid: ListDataFolderOnly
+                  Effect: Allow
+                  Action: s3:ListBucket
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:s3:::${DataBucketTest}'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${DataBucketProd}'
+                  Condition:
+                    StringLike:
+                      s3:prefix: [!Sub '${DataFolder}/', !Sub '${DataFolder}/*']
+                - !Ref AWS::NoValue
+              - !If
+                - HasDataFolder
+                - Sid: ReadDataFolderOnly
+                  Effect: Allow
+                  Action: s3:GetObject
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:s3:::${DataBucketTest}/${DataFolder}/*'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${DataBucketProd}/${DataFolder}/*'
+                - !Ref AWS::NoValue
+              - !If
+                - HasDataFolder
+                - Sid: WriteExtractsToDataFolder
+                  Effect: Allow
+                  Action: [s3:PutObject, s3:AbortMultipartUpload]
+                  Resource:
+                    - !Sub 'arn:${AWS::Partition}:s3:::${DataBucketTest}/${DataFolder}/extracts/*'
+                    - !Sub 'arn:${AWS::Partition}:s3:::${DataBucketProd}/${DataFolder}/extracts/*'
+                - !Ref AWS::NoValue
               - !If
                 - HasBackupCopy
                 - Sid: WriteBackupCopyToOneFolderOnly

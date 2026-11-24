@@ -18,19 +18,23 @@
                       (DOCUMENT.XID = parent SDID) by segment 10.
                    R5 Department = location of care name -> needs the same department crosswalk as the PM files.
                    R6 Internal Notes/Description = '<EMR document type> - <summary>' (searchable in athena).
-                   R7 OWNERSHIP: only documents written at the practice's own locations of care (own CTE = location
-                      allowlist signed off from EHR_A2, child locations included). A document from any other location
-                      (another organization sharing this EHR) -> include_flag N. Until the allowlist is signed off the
-                      check shows 'UNCONFIRMED' and does not exclude (README D12).
+                   R7 OWNERSHIP (client feedback 2026-11-24): a document is the practice's when a practice user OWNS it
+                      (DOCUMENT.USRID, the responsible user) or SIGNED it (DOCUMENT.PUBUSER). The ona CTE = the user
+                      allowlist signed off from the EHR_A7 worksheet. Location of care is NOT used: the practice's
+                      documents sit at several locations and other organizations share this EHR. A document neither
+                      owned nor signed by a practice user -> include_flag N. practice_owned shows which condition
+                      matched (OWNER / SIGNER / BOTH / N); until the allowlist is signed off it shows 'UNCONFIRMED'
+                      and nothing is excluded (README D12).
    Audit columns : src_signed_by / src_final_signature, src_origin (I internal / E external) + src_external_source /
                    src_external_doc_id (interface or C-CDA sender), src_confidentiality, src_visible_doc_id (the ID users
-                   see in athenaFlow), src_db_created / src_db_updated, location_owned.
+                   see in athenaFlow), src_db_created / src_db_updated, practice_owned.
    NOTE          : no ampersand character anywhere in this file (SQL Developer / SQL*Plus read it as a substitution
                    variable and prompt for a value): it is written as CHR(38).
    HOW TO RUN    : F5 on ONA0067, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only. */
-WITH own AS (  -- practice locations (+ their child locations). -1 = not signed off yet: replace with the LOCIDs from EHR_A2.
-  SELECT LOCID FROM ML.LOCREG START WITH LOCID IN (-1) CONNECT BY NOCYCLE PRIOR LOCID = PARENTID),
-ownset AS (SELECT COUNT(*) AS n FROM own),
+WITH ona AS (  -- the practice's users (document owners / signers). -1 = not signed off yet: replace with the PVIDs marked
+               -- ours_y_n = Y in the EHR_A7 worksheet.
+  SELECT PVID FROM ML.USR WHERE PVID IN (-1)),
+onaset AS (SELECT COUNT(*) AS n FROM ona),
 link AS (
   SELECT p.PID, p.PATIENTID AS ehr_mrn, TRIM(e.EXTERNALID) AS pm_patient_id, p.PSTATUS, p.ISPATIENT,
          p.LASTNAME, p.FIRSTNAME, p.MIDDLENAME, p.DATEOFBIRTH, p.SEX,
@@ -50,7 +54,8 @@ dmap AS (
              THEN 'Clinical Document - Consult Note'
            WHEN dt.DESCRIPTION IN ('Operative Report', 'Hospital Procedure Report')
              THEN 'Clinical Document - Operative Note'
-           WHEN dt.DESCRIPTION IN ('Hospital Discharge Summary', 'Hospital Admission', 'Hospital History ' || CHR(38) || ' Physical')
+           WHEN dt.DESCRIPTION IN ('Hospital Discharge Summary', 'Hospital Admission',
+                                   'Hospital History ' || CHR(38) || ' Physical')
              THEN 'Clinical Document - Admission/Discharge Summary'
            WHEN dt.DESCRIPTION IN ('Emergency Report')
              THEN 'Clinical Document - Emergency/Urgent Care'
@@ -108,20 +113,22 @@ SELECT /*csv*/
   d.CONFTYPE AS src_confidentiality, d.VISDOCID AS src_visible_doc_id,
   TO_CHAR(d.DB_CREATE_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_created,
   TO_CHAR(d.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
-  CASE WHEN os.n = 0 THEN 'UNCONFIRMED' WHEN o.LOCID IS NOT NULL THEN 'Y' ELSE 'N' END AS location_owned,
+  CASE WHEN os.n = 0 THEN 'UNCONFIRMED' WHEN ow.PVID IS NOT NULL AND sg.PVID IS NOT NULL THEN 'BOTH'
+       WHEN ow.PVID IS NOT NULL THEN 'OWNER' WHEN sg.PVID IS NOT NULL THEN 'SIGNER' ELSE 'N' END AS practice_owned,
   CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'N' WHEN m.category IN ('DROP', 'UNMAPPED', 'APPEND') THEN 'N'
-       WHEN os.n > 0 AND o.LOCID IS NULL THEN 'N'
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'N'
        WHEN m.category = 'ASK' THEN 'ASK' ELSE 'Y' END             AS include_flag,
   CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'not signed (unsigned / on hold / in progress) - review'
        WHEN m.category = 'DROP' THEN 'system / superseded / error document type'
        WHEN m.category = 'APPEND' THEN 'addendum - added to parent'
        WHEN m.category = 'UNMAPPED' THEN 'document type not mapped'
-       WHEN os.n > 0 AND o.LOCID IS NULL THEN 'document from a location outside the practice'
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'document not owned or signed by a practice user'
        WHEN m.category = 'ASK' THEN 'waiting for client decision' END AS exclude_reason
 FROM ML.DOCUMENT d
 JOIN pat ON pat.PID = d.PID
-CROSS JOIN ownset os
-LEFT JOIN own o       ON o.LOCID = d.LOCOFCARE
+CROSS JOIN onaset os
+LEFT JOIN ona ow      ON ow.PVID = d.USRID
+LEFT JOIN ona sg      ON sg.PVID = d.PUBUSER
 LEFT JOIN dmap m      ON m.DTID = d.DOCTYPE
 LEFT JOIN ML.LOCREG l ON l.LOCID = d.LOCOFCARE
 LEFT JOIN ML.USR u    ON u.PVID = d.USRID

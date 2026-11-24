@@ -11,7 +11,17 @@ For the developer/operator at our company who deploys and runs the sync applicat
 > key names and codes only). Never: rows, file contents, patient names, DOBs, MRNs, PatientIds, note text, screenshots of
 > data, the `.env.config` file, access keys or passwords.
 
-Placeholders: `<bucket>` = `slh-migration-files-<account>-us-east-1` (output `BucketName` of stack `slh-migration-shared-s3`),
+**Storage (changed 2026-11-24).** Data lives in `slh-rpa-intg` (testing) and `slh-rpa` (production), in the client folder
+`migration/Oregano/` (`sync/`, `extracts/`, `athena-loads/`, `inbound/`). Wherever this runbook writes `oregano/...` as an S3
+path, read `migration/Oregano/...`; resource names (stack, queues, table) keep `oregano`. The old bucket
+`slh-migration-files-<account>-us-east-1` is kept but no longer written. Settings: `aws/monitor/storage.json` (ETL and
+monitor), `deploy.ps1 -Bucket/-S3Folder` (sync stack; `-S3Folder` on `-Action deploy` gives the box access to the folder
+in both buckets), `client` + `bucket` in the agent's `agent_config.json`. **Go-live = testing bucket -> production bucket:**
+(1) `storage.json` `bucket`, (2) `deploy.ps1 -Action deploy-sync -Client oregano -Bucket slh-rpa`, (3) `bucket` in
+`agent_config.json` and restart the agent, (4) copy `inbound/ehr_mrn_crosswalk.csv` and the stage SQL to the production
+folder. The agent user's policy (`aws/sync-agent-user-policy.json`) and the boundaries already cover both buckets.
+
+Placeholders: `<bucket>` = `slh-rpa-intg` or `slh-rpa` (see Storage above),
 `<cluster-arn>`, `<subnet-a>,<subnet-b>`, `<sg-id>` = the values passed to `deploy-sync`, `<tag>` = an image tag you choose.
 The client code is `oregano` (the `-Client` value of `aws/deploy.ps1`); the controller writes under `oregano/`.
 
@@ -238,7 +248,9 @@ restarts from its start (restart-safe, but slow).
 | `region` | yes | `us-east-1` |
 | `bucket` | yes | `<bucket>` |
 | `command_queue_url`, `result_queue_url` | yes | stack outputs `CommandQueueUrl`, `ResultQueueUrl` |
-| `pm_server`, `pm_port` (default 1433), `pm_database`, `pm_user` | yes (port optional) | the PM connection from 2.1 (D-2) |
+| `pm_server`, `pm_port` (default 1433), `pm_database` | yes (port optional) | the PM connection from 2.1 (D-2). `pm_server` is a host name: for a named instance give the instance's port, not `SERVER\INSTANCE` |
+| `pm_user` | one of the two | SQL Server login name; its password is `PM_PASSWORD` in the secrets file |
+| `pm_windows_auth` | one of the two | `true` = log in to PM as the Windows account that runs the agent (the PM server uses Windows Authentication). No `pm_user`, and `PM_PASSWORD` stays empty. The read-only check then applies to that Windows account |
 | `pm_allow_unencrypted` | one of the two | `true` = log in without TLS (D-5) |
 | `pm_cafile` | one of the two | CA PEM path = TLS; needs the `pyOpenSSL` package, else the agent refuses with `PM_TLS_UNAVAILABLE` |
 | `ehr_tns_alias` | yes | the TNS alias of the EHR in `tnsnames.ora` (the example value is the signed-off runner's) |

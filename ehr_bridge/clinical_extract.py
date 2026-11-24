@@ -154,7 +154,7 @@ def segment_files(directory: Path, segments: list[str]) -> list[Path]:
 def _job(f: Path, stmts: list[str], i: int, **kw) -> dict:
     suffix = "" if len(stmts) == 1 else "_" + "ABCDEFGH"[i]
     return {"key": f"{f.stem}{suffix}", "file": f.name, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()[:16],
-            "placeholder_allowlist": "LOCID IN (-1)" in stmts[i], **kw}
+            "placeholder_allowlist": "PVID IN (-1)" in stmts[i], **kw}
 
 
 def query_jobs(files: list[Path]) -> list[dict]:
@@ -208,7 +208,7 @@ class Progress:
 class Db:
     """Connection with read-only transactions, one per query (a short snapshot per batch avoids ORA-01555 on a long run).
     Transient faults reconnect with bounded backoff; anything else is raised as ExtractError."""
-    def __init__(self, password: str, connect=None):
+    def __init__(self, password: str | None, connect=None):   # None = Windows (OS) authentication
         self.password, self._connect, self.con, self.ids_type = password, connect or st.connect, None, None
 
     def open(self):
@@ -375,6 +375,7 @@ def main(argv: list[str] | None = None, connect=None) -> int:
     ap.add_argument("--segments", default="", help="e.g. S01,S09 (default: S00-S09)")
     ap.add_argument("--batch", type=int, default=BATCH)
     ap.add_argument("--resume", default="")
+    ap.add_argument("--os-auth", action="store_true", help="log in with the Windows account (no password prompt)")
     a = ap.parse_args(argv)
     if not 1 <= a.batch <= 5000:
         ap.error("--batch must be 1..5000")
@@ -418,8 +419,8 @@ def main(argv: list[str] | None = None, connect=None) -> int:
             kind = "all patients" if j["stream"] else "per patient" if j["per_patient"] else "lookup"
             log(f"query {j['key']} ({j['file']} sha256 {j['sha256']}) {kind}")
             if j["placeholder_allowlist"]:
-                log(f"  NOTE {j['key']}: location allowlist not signed off yet (own CTE = -1) - nothing excluded by location")
-        db = Db(getpass.getpass(f"Password for {st.DB_USER} (not shown, not saved): "), connect)
+                log(f"  NOTE {j['key']}: user allowlist not signed off yet (ona CTE = -1) - no document excluded by ownership")
+        db = Db(st.ask_password(a.os_auth, f"Password for {st.DB_USER} (not shown, not saved): "), connect)
         failed = []
         try:
             if a.all:

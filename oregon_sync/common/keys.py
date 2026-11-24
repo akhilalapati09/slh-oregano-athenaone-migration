@@ -3,7 +3,8 @@ or file names found on the client machine, so a key cannot carry PHI.
 
     keys.part_key("acme", "run1", "b0001", "pm", "part-0001.csv.gz")  ->  "acme/sync/run1/batches/b0001/pm/part-0001.csv.gz"
     keys.document_key("acme", sha256, ".PDF")                         ->  "acme/sync/documents/<sha256[:2]>/<sha256>.pdf"
-A component that is not an id (path separator, space, comma, ...) raises ValueError."""
+A component that is not an id (path separator, space, comma, ...) raises ValueError. Only the first component, the
+client folder, may be a path inside a shared bucket: 1 to 4 ids joined by "/" (e.g. "migration/Oregano")."""
 from __future__ import annotations
 
 import re
@@ -12,6 +13,7 @@ SOURCES = ("pm", "ehr", "attachments", "control")
 _ID = re.compile(r"[A-Za-z0-9_.-]+")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SUFFIX = re.compile(r"(\.[A-Za-z0-9]+)?")
+MAX_FOLDER_PARTS, MAX_PART_CHARS = 4, 64
 
 
 def _check(value: str, pattern: re.Pattern[str], what: str) -> str:
@@ -29,8 +31,24 @@ def is_id(value: object) -> bool:
     return isinstance(value, str) and bool(_ID.fullmatch(value)) and value not in (".", "..")
 
 
+def is_folder(value: object) -> bool:
+    """True when value is usable as the client folder: 1 to MAX_FOLDER_PARTS ids joined by '/', each starting with a
+    letter (so a date or a number can never pass as a folder) and at most MAX_PART_CHARS long."""
+    if not isinstance(value, str):
+        return False
+    parts = value.split("/")
+    return len(parts) <= MAX_FOLDER_PARTS and all(
+        is_id(p) and p[0].isascii() and p[0].isalpha() and len(p) <= MAX_PART_CHARS for p in parts)
+
+
+def _folder(value: str) -> str:
+    if not is_folder(value):
+        raise ValueError("invalid client")
+    return value
+
+
 def batch_prefix(client: str, run_id: str, batch_id: str) -> str:
-    return f"{_id(client, 'client')}/sync/{_id(run_id, 'run_id')}/batches/{_id(batch_id, 'batch_id')}/"
+    return f"{_folder(client)}/sync/{_id(run_id, 'run_id')}/batches/{_id(batch_id, 'batch_id')}/"
 
 
 def part_key(client: str, run_id: str, batch_id: str, source: str, name: str) -> str:
@@ -40,10 +58,10 @@ def part_key(client: str, run_id: str, batch_id: str, source: str, name: str) ->
 
 
 def snapshot_key(client: str, run_id: str, table: str) -> str:
-    return f"{_id(client, 'client')}/sync/{_id(run_id, 'run_id')}/snapshots/{_id(table, 'table')}.csv.gz"
+    return f"{_folder(client)}/sync/{_id(run_id, 'run_id')}/snapshots/{_id(table, 'table')}.csv.gz"
 
 
 def document_key(client: str, sha256: str, suffix: str) -> str:
     """Content-addressed, shared across runs."""
     sha = _check(sha256, _SHA256, "sha256")
-    return f"{_id(client, 'client')}/sync/documents/{sha[:2]}/{sha}{_check(suffix, _SUFFIX, 'suffix').lower()}"
+    return f"{_folder(client)}/sync/documents/{sha[:2]}/{sha}{_check(suffix, _SUFFIX, 'suffix').lower()}"

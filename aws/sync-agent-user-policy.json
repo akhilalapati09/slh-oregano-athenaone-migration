@@ -1,0 +1,37 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TakeCommands",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:ChangeMessageVisibility",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-commands"
+    },
+    {
+      "Sid": "SendResults",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-results"
+    },
+    {
+      "Sid": "WriteOwnSyncFolderOnly",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:AbortMultipartUpload"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregano/sync/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregano/sync/*"
+      ]
+    }
+  ]
+}

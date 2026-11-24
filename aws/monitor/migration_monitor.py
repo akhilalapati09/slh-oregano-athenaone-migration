@@ -35,7 +35,7 @@ import client_box
 
 PROFILE = "slh-migration-deployer"
 REGION = "us-east-1"
-SHARED_BUCKET = "slh-migration-files-366218099789-us-east-1"   # shared migration bucket (stack slh-migration-shared-s3)
+SHARED_BUCKET = client_box.SHARED_BUCKET   # data bucket from storage.json (slh-rpa-intg = testing, slh-rpa = production)
 HERE = Path(__file__).resolve().parent
 SQL_DIR = HERE.parent.parent / "sql"          # Oregano/sql: library/ (raw_*, map_*) and pm/ (athenaOne import files)
 AUDIT_LOG = HERE.parent / "audit-log.md"
@@ -2119,7 +2119,7 @@ class MonitorApp(tk.Tk):
     def _extract_scope(self) -> str:
         """Shared-bucket extracts folder: the box may write here and this app's key may read it (for downloads)."""
         client = self.snap.params.get("ClientCode", "")
-        return f"s3://{self.snap.params.get('SourceBucket') or SHARED_BUCKET}/{client}/extracts/" if client else ""
+        return client_box.data_root(client) + "extracts/" if client in client_box.CLIENT_FOLDERS else ""
 
     # ---------- download extracts to this PC
     def _download_dialog(self) -> None:

@@ -8,7 +8,7 @@ extract, assembled from the real sources so it can never drift from what was rev
       1_test_queries.cmd           counts-only test of every query on sample patients (report safe to share)
       2_extract_by_person.cmd      version 1: CSVs for the patients in a PM PatientId list (pm_ids.txt)
       3_extract_all_patients.cmd   version 2: CSVs for every PM-linked patient (no person condition)
-      4_run_audits.cmd             audit queries A0-A6 -> CSVs in reports (aggregates only, safe to share)
+      4_run_audits.cmd             audit queries A0-A8 -> CSVs in reports (aggregates only, safe to share)
       app/                         segment_test.py, clinical_extract.py, run_audit.py
       queries/                     the full query pack (PM + EHR, both versions, audits, sign-off README)
       MANIFEST.txt                 build time + sha256 of every file (proves what was delivered)
@@ -102,6 +102,9 @@ Built {built} from the project sources - see `MANIFEST.txt` for the checksum of 
 
 ## 2. Test the queries (counts only)
 Double-click **`1_test_queries.cmd`** and type the `ONASMARTLINKS` password (not shown, not saved).
+If you log in to the EHR database with your Windows account (SQL Developer: "OS Authentication"), open a Command
+Prompt in this folder and add `--os-auth` to any script instead, e.g. `4_run_audits.cmd A8 --os-auth` or
+`1_test_queries.cmd --os-auth` - no password is asked.
 It runs every query on 5 random patients and writes `reports\\ona0067_segment_test_<date>.txt` - counts, rule
 reasons and code values only, **no patient data**, safe to send back. Fix anything marked ERROR before step 3.
 
@@ -113,8 +116,9 @@ reasons and code values only, **no patient data**, safe to send back. Fix anythi
 
 ## 4. Audits (counts only, for the sign-off)
 `4_run_audits.cmd A6` (default) or `4_run_audits.cmd A1 A4` or `4_run_audits.cmd all` - one CSV per query in
-`reports\\`. A6 shows where immunizations / surgical history / allergy history are kept; A2 is the location allowlist
-worksheet the client fills in. A2, A3, A5 and A6 read all documents / observations - run them after hours.
+`reports\\`. A6 shows where immunizations / surgical history / allergy history are kept; A7 is the document-user
+worksheet the client fills in (which users are the practice's). A2, A3, A5, A6 and A7 read all documents /
+observations - run them after hours.
 
 Optional: `--segments S01,S03` runs only some queries; `--resume <run folder>` continues a stopped run without duplicates.
 

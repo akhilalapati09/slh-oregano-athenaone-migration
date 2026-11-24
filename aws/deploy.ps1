@@ -64,6 +64,8 @@ param(
   [ValidatePattern('^[A-Za-z0-9 ._@"=-]*$')] [string]$Command,                 # sync-run: controller sub-command and args
   [ValidatePattern('^([A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?$')] [string]$ImageTag,                         # deploy-sync
   [ValidateRange(1, 168)] [int]$SyncIntervalHours,   # deploy-sync: delta cycle interval (template default 24)
+  [ValidateSet('', 'slh-rpa-intg', 'slh-rpa')] [string]$Bucket,   # deploy-sync: data bucket (testing / production)
+  [ValidatePattern('^([A-Za-z][A-Za-z0-9_.-]{0,63}(/[A-Za-z][A-Za-z0-9_.-]{0,63}){0,3})?$')] [string]$S3Folder,   # deploy-sync, deploy
   [ValidateRange(1024, 65535)] [int]$LocalPort = 14333   # tunnel: localhost port for IntelliJ / DBeaver / SSMS
 )
 
@@ -236,6 +238,7 @@ switch ($Action) {
       ClientCode = $Client; ClientName = $ClientName; SourceSystem = $SourceSystem; TargetSystem = $TargetSystem
       VpcId = $VpcId; SubnetId = $SubnetId; VpnCidr = $VpnCidr; InstanceType = $InstanceType; DataVolumeGb = $DataVolumeGb
       BackupObject = $BackupObject; BackupSha256 = $BackupSha256; DatabaseName = $DatabaseName
+      DataFolder = $S3Folder                          # box access to <folder> in the data buckets; unset: keep the previous value
       OwnerTag = $Owner; ExpiresOnTag = $ExpiresOn } $tags
     Get-StackOutputs $Stack | Format-Table -AutoSize
     Write-Host "SQL Server install ~10 min, then the restore runs in the background. Watch: -Action status -Client $Client"
@@ -329,6 +332,7 @@ switch ($Action) {
       Client = $Client; ClusterArn = $ClusterArn; SubnetIds = ($SubnetIds -join ','); SecurityGroupId = $SecurityGroupId
       BoxInstanceId = $BoxInstanceId; ImageTag = $ImageTag
       SyncIntervalHours = $(if ($SyncIntervalHours) { $SyncIntervalHours } else { '' })   # unset: keep the previous value
+      Bucket = $Bucket; S3Folder = $S3Folder          # unset: keep the previous value (template default on create)
       Owner = $Owner; ExpiresOn = $ExpiresOn } $tags
     Get-StackOutputs $SyncStack | Format-Table -AutoSize
     Write-Host 'Next: an AWS admin creates the agent IAM user and attaches AgentPolicyArn (README, Sync stack).'

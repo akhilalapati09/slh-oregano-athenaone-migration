@@ -9,15 +9,18 @@
                       are skipped when a non-obsolete chart exists (same rule as the EHR MRN in Clientrecordnumber).
                    P3 ISPATIENT = 'Y'.
                    P4 full history: no date window (README D1); src_last_signed_document shows the latest activity.
-   Audit columns : home location of care and whether it is one of the practice's locations (own CTE = the location
-                   allowlist signed off from EHR_A2; until then 'UNCONFIRMED'), responsible provider, restricted chart
+   Audit columns : home location of care and home_location_expected: Y when it is one of the shared locations the
+                   practice's patients are registered at (ALL / MASS - client feedback 2026-11-24: patients are not
+                   put in a location per group), N for any other location = report to the client so the patient can
+                   be moved (counts per location: EHR_A7 Query B). It excludes nobody. Responsible provider, restricted chart
                    (sensitive / user-excluded - README D13), other external ID spaces on the chart (another practice's
                    PM - README D12), chart merges recorded in ML_MERGEAUDIT.
    HOW TO RUN    : SQL Developer on ONA0067, connection cpoemr. F5; enter one PM PatientId when asked for :pm_patient_id.
                    OUTPUT IS PHI - review on ONA0067 only; do not copy, screenshot or email it.
    THE pat CTE BELOW IS THE PATIENT SCOPE FOR EVERY OTHER SEGMENT FILE - keep them identical. */
-WITH own AS (  -- practice locations (+ their child locations). -1 = not signed off yet: replace with the LOCIDs from EHR_A2.
-  SELECT LOCID FROM ML.LOCREG START WITH LOCID IN (-1) CONNECT BY NOCYCLE PRIOR LOCID = PARENTID),
+WITH shared AS (  -- shared locations of care the practice's patients are registered at (abbreviated name or name)
+  SELECT LOCID FROM ML.LOCREG
+   WHERE UPPER(TRIM(ABBREVNAME)) IN ('ALL', 'MASS') OR UPPER(TRIM(NAME)) IN ('ALL', 'MASS')),
 link AS (
   SELECT p.PID, p.PATIENTID AS ehr_mrn, TRIM(e.EXTERNALID) AS pm_patient_id, p.PSTATUS, p.ISPATIENT,
          p.LASTNAME, p.FIRSTNAME, p.MIDDLENAME, p.DATEOFBIRTH, p.SEX, p.NKDA,
@@ -40,8 +43,7 @@ SELECT /*csv*/
   pat.live_charts                               AS src_live_charts_for_pm_id,
   pat.NKDA                                      AS src_nkda,                -- no known drug allergies flag (see 03)
   hl.NAME                                       AS src_home_location,
-  CASE WHEN NOT EXISTS (SELECT 1 FROM own) THEN 'UNCONFIRMED'
-       WHEN pat.HOMELOCATION IN (SELECT LOCID FROM own) THEN 'Y' ELSE 'N' END AS home_location_owned,
+  CASE WHEN pat.HOMELOCATION IN (SELECT LOCID FROM shared) THEN 'Y' ELSE 'N' END AS home_location_expected,
   TRIM(rp.LASTNAME || ', ' || rp.FIRSTNAME)     AS src_responsible_provider,
   CASE WHEN pat.SENSITIVECHART = 1 OR pat.USEREXCLUSIONTYPE = 1 THEN 'Y' ELSE 'N' END AS restricted_chart,
   (SELECT LISTAGG(NVL(s.DESCRIPTION, TO_CHAR(x.EXTERNALSPACE)), '; ') WITHIN GROUP (ORDER BY s.DESCRIPTION)

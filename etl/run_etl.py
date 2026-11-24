@@ -28,9 +28,9 @@ import ehr_mrn                   # noqa: E402  (EHR MRN crosswalk file: validati
 
 CLIENTS = {  # client -> settings (no secrets)
     "oregano": {"stack": "slh-migration-oregano-athenapm-to-athenaone", "src_db": "athenapm_oregano",
-                "work_db": "oregano_migration", "record_category": "Legacy Patient ID", "s3": f"s3://{mm.SHARED_BUCKET}/oregano/extracts/",
+                "work_db": "oregano_migration", "record_category": "Legacy Patient ID", "s3": mm.client_box.data_root("oregano") + "extracts/",
                 "ehr_record_category": "Legacy EHR ID",                                # athena custom field for the EHR MRN
-                "ehr_mrn_file": f"s3://{mm.SHARED_BUCKET}/oregano/inbound/ehr_mrn_crosswalk.csv"},
+                "ehr_mrn_file": mm.client_box.data_root("oregano") + "inbound/ehr_mrn_crosswalk.csv"},
 }
 STEPS = [  # (number, name, sql file or None for generated, database)
     ("00", "00_init", "00_init.sql", "master"),

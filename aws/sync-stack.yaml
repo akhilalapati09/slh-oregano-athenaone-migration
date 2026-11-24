@@ -10,13 +10,19 @@ Parameters:
     Type: String
     Default: oregano
     AllowedPattern: '^[a-z0-9]{2,10}$'
-    Description: Short lowercase client id used in names and the S3 prefixes, e.g. oregano.
+    Description: Short lowercase client id used in resource names, e.g. oregano.
+  S3Folder:
+    Type: String
+    Default: migration/Oregano
+    AllowedPattern: '^[A-Za-z][A-Za-z0-9_.-]{0,63}(/[A-Za-z][A-Za-z0-9_.-]{0,63}){0,3}$'
+    Description: The client's folder inside Bucket (no leading or trailing slash), e.g. migration/Oregano. Every S3 key
+      of the sync starts with it; it is the value of client in the agent's agent_config.json.
   Bucket:
     Type: String
-    Default: slh-migration-files-366218099789-us-east-1
+    Default: slh-rpa-intg
     AllowedPattern: '^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
-    Description: Shared migration bucket (stack slh-migration-shared-s3). The agent writes <Client>/sync/, the controller
-      writes <Client>/athena-loads/ and reads the ETL export <Client>/extracts/.
+    Description: Data bucket - slh-rpa-intg for testing, slh-rpa for production. The agent writes <S3Folder>/sync/, the
+      controller writes <S3Folder>/athena-loads/ and reads the ETL export <S3Folder>/extracts/.
   ClusterArn:
     Type: String
     AllowedPattern: '^arn:aws:ecs:[a-z0-9-]+:\d{12}:cluster/[A-Za-z0-9_-]+$'
@@ -199,7 +205,7 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: !Sub 'slh-migration-${Client}-sync-agent-policy'
-      Description: !Sub 'Sync agent for ${Client}: take commands, send results, write <bucket>/${Client}/sync/. Nothing else.'
+      Description: !Sub 'Sync agent for ${Client}: take commands, send results, write <bucket>/${S3Folder}/sync/. Nothing else.'
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -207,14 +213,14 @@ Resources:
             Effect: Allow
             Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:ChangeMessageVisibility, sqs:GetQueueAttributes]
             Resource: !GetAtt CommandsQueue.Arn
-          - Sid: SendResults
+          - Sid: SendResults   # GetQueueAttributes: the agent's own check (2_check.cmd) reads the queue attributes
             Effect: Allow
-            Action: sqs:SendMessage
+            Action: [sqs:SendMessage, sqs:GetQueueAttributes]
             Resource: !GetAtt ResultsQueue.Arn
           - Sid: WriteOwnSyncPrefixOnly
             Effect: Allow
             Action: [s3:PutObject, s3:AbortMultipartUpload]
-            Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/sync/*'
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${S3Folder}/sync/*'
 
   # ------------------------------------------------------------------ controller roles
   TaskRole:
@@ -250,19 +256,19 @@ Resources:
                 Effect: Allow
                 Action: [s3:GetObject, s3:PutObject]
                 Resource:
-                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/sync/*'
-                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/athena-loads/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${S3Folder}/sync/*'
+                  - !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${S3Folder}/athena-loads/*'
               - Sid: ReadEtlExportOnly
                 Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${Client}/extracts/*'
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${S3Folder}/extracts/*'
               - Sid: ListOwnPrefixesOnly
                 Effect: Allow
                 Action: s3:ListBucket
                 Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}'
                 Condition:
                   StringLike:
-                    s3:prefix: [!Sub '${Client}/sync/*', !Sub '${Client}/athena-loads/*', !Sub '${Client}/extracts/*']
+                    s3:prefix: [!Sub '${S3Folder}/sync/*', !Sub '${S3Folder}/athena-loads/*', !Sub '${S3Folder}/extracts/*']
               - Sid: RunShellScriptOnBoxOnly
                 Effect: Allow
                 Action: ssm:SendCommand
@@ -410,7 +416,7 @@ Resources:
           MountPoints:
             - {SourceVolume: tmp, ContainerPath: /tmp, ReadOnly: false}
           Environment:
-            - {Name: SYNC_CLIENT, Value: !Ref Client}
+            - {Name: SYNC_CLIENT, Value: !Ref S3Folder}   # first part of every S3 key
             - {Name: SYNC_BUCKET, Value: !Ref Bucket}
             - {Name: SYNC_COMMAND_QUEUE_URL, Value: !Ref CommandsQueue}
             - {Name: SYNC_RESULT_QUEUE_URL, Value: !Ref ResultsQueue}

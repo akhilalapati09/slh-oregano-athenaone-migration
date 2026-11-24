@@ -267,6 +267,37 @@
       "Resource": "arn:aws:s3:::slh-migration-files-366218099789-us-east-1/*"
     },
     {
+      "Sid": "DataBucketsMigrationFolderObjects",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject",
+        "s3:AbortMultipartUpload",
+        "s3:ListMultipartUploadParts"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/*",
+        "arn:aws:s3:::slh-rpa/migration/*"
+      ]
+    },
+    {
+      "Sid": "DataBucketsMigrationFolderList",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg",
+        "arn:aws:s3:::slh-rpa"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "migration/",
+            "migration/*"
+          ]
+        }
+      }
+    },
+    {
       "Sid": "SyncSqsQueues",
       "Effect": "Allow",
       "Action": [

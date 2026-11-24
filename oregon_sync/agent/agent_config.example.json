@@ -1,9 +1,9 @@
 {
-  "client": "oregon",
+  "client": "migration/Oregano",
   "region": "us-east-1",
-  "bucket": "REPLACE-with-the-sync-bucket-name",
-  "command_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/oregon-sync-commands",
-  "result_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/oregon-sync-results",
+  "bucket": "slh-rpa-intg",
+  "command_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/slh-migration-oregano-sync-commands",
+  "result_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/slh-migration-oregano-sync-results",
   "pm_server": "REPLACE-pm-sql-server-host",
   "pm_port": 1433,
   "pm_database": "REPLACE-pm-database-name",

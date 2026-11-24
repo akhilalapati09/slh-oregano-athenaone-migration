@@ -33,12 +33,12 @@ def test_part_key_rejects_unknown_source():
 
 @pytest.mark.parametrize("bad", ["TESTPATIENT, JOHN", "a/b", "a\b", "..", ".", "", "a b", "01/15/1970"])
 def test_bad_id_components_rejected(bad):
-    for call in (
-        lambda: keys.batch_prefix(bad, "r", "b"),
+    calls = [] if bad == "a/b" else [lambda: keys.batch_prefix(bad, "r", "b")]   # the client alone may be a folder path
+    for call in calls + [
         lambda: keys.batch_prefix("c", bad, "b"),
         lambda: keys.batch_prefix("c", "r", bad),
         lambda: keys.snapshot_key("c", "r", bad),
-    ):
+    ]:
         with pytest.raises(ValueError):
             call()
 
@@ -61,3 +61,28 @@ def test_bad_suffix_rejected(suffix):
 ])
 def test_is_id(value, expected):
     assert keys.is_id(value) is expected
+
+
+# ---------- the client component may be a folder path inside a shared bucket (e.g. migration/Oregano) ----------
+
+def test_client_may_be_a_folder_path_of_up_to_four_parts():
+    assert keys.batch_prefix("migration/Oregano", "r1", "b0001") == "migration/Oregano/sync/r1/batches/b0001/"
+    assert keys.snapshot_key("migration/Oregano", "r1", "PatientProfile") == \
+        "migration/Oregano/sync/r1/snapshots/PatientProfile.csv.gz"
+    assert keys.document_key("a/b/c/d", "0" * 64, ".PDF") == f"a/b/c/d/sync/documents/00/{'0' * 64}.pdf"
+    assert keys.is_folder("migration/Oregano") and keys.is_folder("acme")
+
+
+@pytest.mark.parametrize("client", ["", "/acme", "acme/", "a//b", "a/../b", "a/./b", "a/b/c/d/e", "a b/c", "a\b", "..", 7])
+def test_client_folder_rejects_unsafe_paths(client):
+    assert not keys.is_folder(client)
+    if isinstance(client, str):
+        with pytest.raises(ValueError):
+            keys.batch_prefix(client, "r1", "b0001")
+
+
+def test_other_components_still_reject_a_path_separator():
+    for call in (lambda: keys.batch_prefix("acme", "r/1", "b0001"), lambda: keys.batch_prefix("acme", "r1", "b/1"),
+                 lambda: keys.snapshot_key("acme", "r1", "a/b")):
+        with pytest.raises(ValueError):
+            call()

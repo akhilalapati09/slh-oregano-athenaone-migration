@@ -57,6 +57,7 @@ INSTANCE = re.compile(r"i-[0-9a-f]{8,17}")
 BUCKET = re.compile(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]")
 DATABASE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 MAX_ID_CHARS = 64           # stage.batch_log run_id / batch_id
+MAX_FOLDER_CHARS = 128      # client folder inside the bucket
 
 # Appended to stage_schema.py to make the program run on the box (python3 -I build.py <mode> <params>, in the batch
 # folder). prepare: checks the file set, rewrites every downloaded file in place as LF-terminated, minimally quoted CSV
@@ -229,7 +230,9 @@ def _b64(data: bytes) -> str:
 def _checked(client: str, run_id: str, batch_id: str, patient_profile_ids: Sequence[int], include_reference: bool,
              expect_ehr: bool, bucket: str, stage_db: str) -> list[int]:
     """Every value that goes into the shell / SQL text, validated; the sorted distinct patient ids."""
-    for name, value in (("client", client), ("run_id", run_id), ("batch_id", batch_id)):
+    if not keys.is_folder(client) or len(client) > MAX_FOLDER_CHARS:      # the client folder may be a path in the bucket
+        raise BoxError("BAD_PARAMS", detail="client")
+    for name, value in (("run_id", run_id), ("batch_id", batch_id)):
         if not keys.is_id(value) or len(value) > MAX_ID_CHARS:
             raise BoxError("BAD_PARAMS", detail=name)
     for name, value, pattern in (("bucket", bucket, BUCKET), ("stage_db", stage_db, DATABASE)):

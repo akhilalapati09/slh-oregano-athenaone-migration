@@ -58,7 +58,7 @@ CATEGORICAL = {  # code columns counted by value; ONLY these known values are pr
                    "O2 Saturation", "Head Circumference", "Waist Circumference", "Pain Scale"},
     "Section Name": {"SOCIALHISTORY", "FAMILYHISTORY"}, "Document Category": DOC_CATEGORIES,
     "src_category": DOC_CATEGORIES | {"DROP", "ASK", "UNMAPPED", "APPEND"},
-    "location_owned": YN | {"UNCONFIRMED"}, "home_location_owned": YN | {"UNCONFIRMED"}, "src_origin": {"I", "E"},
+    "practice_owned": {"OWNER", "SIGNER", "BOTH", "N", "UNCONFIRMED"}, "home_location_expected": YN, "src_origin": {"I", "E"},
     "src_ehr_status": {"A", "I", "X", "O"}, "restricted_chart": YN,
     "src_status": {"S", "U", "H", "A"}, "src_was_given": {"Y", "N"}, "src_med_category": {"N", "D"}}
 DATE_RE = re.compile(r"^\d{2}/\d{2}/\d{4}( \d{2}:\d{2})?$")
@@ -227,15 +227,30 @@ def tns_dir() -> str | None:
     return next((c for c in cands if c and Path(c, "tnsnames.ora").exists()), None)
 
 
-def connect(user: str, password: str, config_dir: str | None):
+def thick_client() -> str | None:
+    return next(iter(glob.glob(r"C:\CENTRI~1\Oracle\bin")), None)
+
+
+def ask_password(os_auth: bool, prompt: str) -> str | None:
+    """None = log in with the Windows account (--os-auth); otherwise the password typed at the prompt."""
+    return None if os_auth else getpass.getpass(prompt)
+
+
+def connect(user: str, password: str | None, config_dir: str | None):
+    """password None = Oracle OS (external) authentication with the Windows account: thick mode only, no user name."""
     import oracledb
+    if password is None:
+        oracledb.init_oracle_client(lib_dir=thick_client())
+        con = oracledb.connect(externalauth=True, dsn=TNS_ALIAS)
+        con.call_timeout = CALL_TIMEOUT_MS
+        con.cursor().execute("SET TRANSACTION READ ONLY")
+        return con
     try:
         con = oracledb.connect(user=user, password=password, dsn=TNS_ALIAS, config_dir=config_dir)
     except oracledb.Error as e:  # old password verifier / unsupported in thin mode -> thick mode with the local client
         if not any(code in str(e) for code in ("DPY-3015", "DPY-3010", "DPY-4011")):
             raise
-        lib = next(iter(glob.glob(r"C:\CENTRI~1\Oracle\bin")), None)
-        oracledb.init_oracle_client(lib_dir=lib)
+        oracledb.init_oracle_client(lib_dir=thick_client())
         con = oracledb.connect(user=user, password=password, dsn=TNS_ALIAS)
     con.call_timeout = CALL_TIMEOUT_MS
     con.cursor().execute("SET TRANSACTION READ ONLY")
@@ -249,8 +264,9 @@ def run(con, stmt: str, **params):
     return cols, cur.fetchall()
 
 
-def short_error(e: Exception, password: str) -> str:
-    return str(e).splitlines()[0].replace(password, "***")[:200]
+def short_error(e: Exception, password: str | None) -> str:
+    line = str(e).splitlines()[0]
+    return (line.replace(password, "***") if password else line)[:200]
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -259,6 +275,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--patients", action="store_true", help="prompt for PM PatientIds to test instead of sampling")
     ap.add_argument("--docs", type=int, default=3, help="documents per patient for the text test (default 3)")
     ap.add_argument("--user", default=DB_USER)
+    ap.add_argument("--os-auth", action="store_true", help="log in with the Windows account (no password prompt)")
     ap.add_argument("--out", default=".", help="folder for the report")
     a = ap.parse_args(argv)
     if not require_oracledb():
@@ -273,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
         bad = [i for i, x in enumerate(pm_ids, 1) if not valid_pm_id(x)]
         if bad or not pm_ids:
             print(f"invalid PatientId at position(s) {bad or '-'}"); return 2
-    password = getpass.getpass(f"Read-only password for {a.user}@{TNS_ALIAS} (not shown, not saved): ")
+    password = ask_password(a.os_auth, f"Read-only password for {a.user}@{TNS_ALIAS} (not shown, not saved): ")
     res = {"started": f"{datetime.datetime.now():%Y-%m-%d %H:%M}", "host": socket.gethostname(), "access": [],
            "segments": [], "documents": None}
     try:

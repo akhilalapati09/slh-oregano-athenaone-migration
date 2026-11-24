@@ -171,7 +171,7 @@ def test_placeholder_allowlist_is_reported(tmp_path, monkeypatch):
     monkeypatch.setattr(ce.getpass, "getpass", lambda *a: "pw")
     ce.main(["--ids-file", str(ids), "--out", str(tmp_path / "o"), "--segments", "S09"], connect=db.connect)
     log = next((tmp_path / "o").glob("run_*/extract_log.txt")).read_text(encoding="utf-8")
-    assert re.search(r"NOTE EHR_S09_documents_index: location allowlist not signed off", log)
+    assert re.search(r"NOTE EHR_S09_documents_index: user allowlist not signed off", log)
 
 
 # ---------- version 2: all patients (no person condition) ----------

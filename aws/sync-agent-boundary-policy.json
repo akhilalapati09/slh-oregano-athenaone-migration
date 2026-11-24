@@ -20,7 +20,10 @@
         "s3:PutObject",
         "s3:AbortMultipartUpload"
       ],
-      "Resource": "arn:aws:s3:::slh-migration-files-366218099789-us-east-1/*/sync/*"
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/*/sync/*",
+        "arn:aws:s3:::slh-rpa/migration/*/sync/*"
+      ]
     }
   ]
 }

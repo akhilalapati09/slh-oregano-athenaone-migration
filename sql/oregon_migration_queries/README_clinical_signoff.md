@@ -97,7 +97,7 @@ Any document type not in this table is reported as `UNMAPPED` and not loaded unt
 |---|---|---|---|
 | 1. PM scope | Only patients of the PM facilities | The extractor requests only PM PatientIds included by the PM migration (non-obsolete PM patients of `athenapm_oregano`) | `2_pm_audit/PM_A1_facility_scope.sql` P1, `PM_A2_ehr_link.sql` L1–L2 |
 | 2. Patient link | The right EHR chart per patient, one-to-one | EHR chart must carry that PM PatientId in the PM ID space; 2+ live charts → left out for review; obsolete duplicates skipped | `EHR_A4` Query A, PM P1 (2+ charts) |
-| 3. Location ownership | Only documentation written at this practice's locations | Location allowlist (`own` CTE in 00 and 09, signed off from `EHR_A2`); documents from other locations → excluded | `EHR_A2`, `EHR_A3` |
+| 3. Document ownership | Only documents a practice user owns or signed (location of care is not used: the EHR is shared and the practice's documents sit at several locations) | User allowlist (`ona` CTE in 09, signed off from `EHR_A7`); documents neither owned nor signed by a practice user → excluded | `EHR_A7` (`EHR_A2`, `EHR_A3` informational) |
 
 **Audit queries** (`4_ehr_audit/` = run on ONA0067; `PM_A1` = run on the PM database; `PM_A2` = run on the migration box):
 
@@ -105,9 +105,11 @@ Any document type not in this table is reported as `UNMAPPED` and not loaded unt
 |---|---|
 | `4_ehr_audit/EHR_A0_access_check.sql` | Can the read-only login read the 5 extra tables used (diagnosis master, family history, relationship, document audit trail, merge audit)? |
 | `4_ehr_audit/EHR_A1_external_id_spaces.sql` | Which external systems have IDs in this EHR; how many of our patients also belong to another practice's ID space (shared patients)? |
-| `4_ehr_audit/EHR_A2_location_allowlist.sql` | Every EHR location of care with our share of its documents (all years) → **location allowlist worksheet** (client fills `ours_y_n`, `pm_facility`) |
+| `4_ehr_audit/EHR_A2_location_allowlist.sql` | Every EHR location of care with our share of its documents (all years) → location → department worksheet (client fills `pm_facility`); no longer decides ownership |
 | `4_ehr_audit/EHR_A3_cross_location_patients.sql` | Our patients documented away from their home location / outside the practice; patients by number of locations |
 | `4_ehr_audit/EHR_A4_patient_linkage.sql` | Link completeness: PM IDs on 2+ charts, charts with 2+ PM IDs, merged charts, non-patients; **possibly missed patients** (EHR patients with recent notes but no PM link) by location |
+| `4_ehr_audit/EHR_A7_document_users.sql` | A: every user who owns or signed documents of our patients, with our share of that user's documents → **document-user allowlist worksheet** (client fills `ours_y_n`). B: our patients by home location (expected ALL / MASS; other rows = patients to move) |
+| `4_ehr_audit/EHR_A8_document_file_types.sql` | Document types x note format x status; attached files by file extension; images stored in the database - sizes the document migration |
 | `4_ehr_audit/EHR_A5_restricted_and_external_docs.sql` | Restricted / sensitive charts; documents by origin, confidentiality type and external sender |
 | `2_pm_audit/PM_A1_facility_scope.sql` | PM database. P1 patients per PM facility (included / obsolete); P2 cross-facility visits (home vs visit facility); P3 every PM facility in use |
 | `2_pm_audit/PM_A2_ehr_link.sql` | Migration database. L1 EHR chart link per facility (one / none / 2+); L2 crosswalk orphans, excluded, final extract scope |
@@ -116,9 +118,9 @@ Any document type not in this table is reported as `UNMAPPED` and not loaded unt
 the batch's PM PatientIds, timestamps and S3 file location — never note text. This is the reconciliation an auditor
 asks for, the same way the PM ETL balances source = included + excluded = output.
 
-**Location allowlist sign-off** (from `EHR_A2`; these LOCIDs go into the `own` CTE):
+**Document-user allowlist sign-off** (from `EHR_A7` Query A; these PVIDs go into the `ona` CTE of 09):
 
-| EHR LOCID | EHR location name | PM facility | athena department | Ours (Y/N) |
+| EHR PVID | Login | User name | Job title | Ours (Y/N) |
 |---|---|---|---|---|
 | | | | | |
 
@@ -137,7 +139,7 @@ asks for, the same way the PM ETL balances source = included + excluded = output
 | D9 | Document types in "Client to decide" | not loaded until decided |
 | D10 | Not migrated as structured data: orders, lab result values (labs arrive as Lab Result documents), flowsheets, review-of-systems / checkbox observations (kept inside the visit notes) | agree |
 | D11 | Department for documents | athenaFlow location of care → same department crosswalk as the PM files |
-| D12 | Which EHR locations (and ID spaces) belong to this practice; documents written at other locations for shared patients | only allowlisted locations (A2); other locations' documents excluded; structured lists (problems, meds, allergies) are chart-wide and migrate whole, with the entering location in `src_entered_location` |
+| D12 | Which documents (and ID spaces) belong to this practice in the shared EHR | client feedback 2026-11-24: by user, not by location - a document is migrated when a practice user owns or signed it (A7 allowlist); **open: owner only, signer only, or either** (`practice_owned` shows which matched; the query uses either); patients are registered at the shared ALL / MASS locations (A7 Query B lists exceptions); structured lists (problems, meds, allergies) are chart-wide and migrate whole, with the entering location in `src_entered_location` |
 | D13 | Restricted / sensitive charts and confidential documents (A5) | migrate, keep confidentiality type in the trace columns; client confirms |
 | D14 | External documents (labs, transcription, outside C-CDA) by sender (A5) | migrate as part of the legal record |
 | D15 | Possibly missed patients — EHR patients with recent notes at our locations but no PM link (A4 Query B) | not migrated; client reviews the count and explains |

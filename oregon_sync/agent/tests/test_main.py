@@ -16,7 +16,7 @@ from oregon_sync.agent import main as m
 from oregon_sync.agent.config import load_config, load_secrets
 from oregon_sync.agent.handlers import AgentContext
 from oregon_sync.agent.sources.ehr import EhrSourceError
-from oregon_sync.agent.sources.pm import LOGIN_TIMEOUT_S, QUERY_TIMEOUT_S
+from oregon_sync.agent.sources.pm import LOGIN_TIMEOUT_S, QUERY_TIMEOUT_S, PmSourceError
 
 SECRETS = {"AWS_ACCESS_KEY_ID": "AKIATESTPATIENT0001", "AWS_SECRET_ACCESS_KEY": "s3cr3t-TESTPATIENT/value",
            "PM_PASSWORD": "pm-pw-TESTPATIENT", "EHR_PASSWORD": "ehr-pw-TESTPATIENT"}
@@ -146,7 +146,7 @@ def test_check_secrets_error_names_key(files, monkeypatch, capsys):
     files.secrets.write_text("AWS_ACCESS_KEY_ID=x\n", encoding="utf-8")
     _fake_runtime(monkeypatch)
     code = m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)])
-    assert code == 2 and _lines(capsys)[1] == "FAIL secrets SECRETS_MISSING_KEY"
+    assert code == 2 and _lines(capsys)[1] == "FAIL secrets SECRETS_MISSING_KEY AWS_SECRET_ACCESS_KEY"
 
 
 def test_run_refuses_to_start_when_stop_file_exists(files, monkeypatch, capsys):
@@ -252,3 +252,48 @@ def test_run_wiring_failure_is_logged_by_class_and_exits_2(files, monkeypatch):
     assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 2
     log_text = (files.state / "agent.log").read_text(encoding="utf-8")
     assert "agent_not_started code=ImportError" in log_text and "TESTPATIENT" not in log_text
+
+
+# ---------- PM Windows login ----------
+
+def test_pm_connect_with_windows_auth_sends_no_user_or_password(files, monkeypatch):
+    calls, auths = [], []
+
+    class FakeSspi:
+        def __init__(self, **kw):
+            auths.append(kw)
+
+    fake = types.SimpleNamespace(connect=lambda **kw: calls.append(kw) or "conn", login=types.SimpleNamespace(SspiAuth=FakeSspi))
+    monkeypatch.setitem(sys.modules, "pytds", fake)
+    monkeypatch.setitem(sys.modules, "pytds.login", fake.login)
+    data = json.loads(files.config.read_text(encoding="utf-8"))
+    del data["pm_user"]
+    files.config.write_text(json.dumps({**data, "pm_windows_auth": True}), encoding="utf-8")
+    assert m.pm_connect(load_config(files.config), "", tls=False)() == "conn"
+    assert auths == [{"server_name": "pmhost", "port": 1433}]              # current Windows account: no name, no password
+    assert "user" not in calls[0] and "password" not in calls[0] and isinstance(calls[0]["auth"], FakeSspi)
+    assert (calls[0]["dsn"], calls[0]["database"], calls[0]["port"], calls[0]["autocommit"]) == ("pmhost", "PM", 1433, True)
+
+
+def test_check_with_windows_auth_accepts_secrets_without_pm_password(files, monkeypatch, capsys):
+    data = json.loads(files.config.read_text(encoding="utf-8"))
+    del data["pm_user"]
+    files.config.write_text(json.dumps({**data, "pm_windows_auth": True}), encoding="utf-8")
+    files.secrets.write_text("".join(f"{k}={v}\n" for k, v in SECRETS.items() if k != "PM_PASSWORD"), encoding="utf-8")
+    _fake_runtime(monkeypatch)
+    assert m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
+    assert _lines(capsys)[:2] == ["PASS config", "PASS secrets"]
+
+
+def test_check_pm_failure_names_the_error_type(files, monkeypatch, capsys):
+    _fake_runtime(monkeypatch, pm=FakePm(PmSourceError("PM_PERMISSION_CHECK_FAILED", "*", "LoginError")))
+    m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)])
+    assert "FAIL pm_read_only PM_PERMISSION_CHECK_FAILED LoginError" in _lines(capsys)
+
+
+def test_check_config_error_names_the_key_and_does_not_blame_the_secrets(files, monkeypatch, capsys):
+    _with(files, pm_windowsauth=True)                                    # a misspelt key
+    files.secrets.write_text("".join(f"{k}={v}\n" for k, v in SECRETS.items() if k != "PM_PASSWORD"), encoding="utf-8")
+    _fake_runtime(monkeypatch)
+    assert m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)]) == 2
+    assert _lines(capsys)[:2] == ["FAIL config CONFIG_UNKNOWN_KEY pm_windowsauth", "PASS secrets"]

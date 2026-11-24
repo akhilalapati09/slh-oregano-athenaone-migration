@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import logging
 import random
+import re
 import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -22,6 +23,8 @@ from typing import Any, Protocol
 
 from oregon_sync.agent.journal import Journal
 from oregon_sync.agent.uploader import is_transient
+
+_CAUSE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,63}")   # an error code such as AccessDenied; never free text
 from oregon_sync.common import keys
 from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, decode_command, encode
 
@@ -149,7 +152,10 @@ def _execute(command: Command, ctx: Any, registry: Mapping[str, Handler], queue:
         if _transient(exc):
             raise
         code = type(exc).__name__
-    log.warning("handler_failed %s kind=%s code=%s", log_ids(command.command_id, command.run_id), command.kind, code)
+        cause = getattr(exc, "code", "")       # e.g. UploadError.code = the AWS error code (AccessDenied, NoSuchBucket)
+        detail = f" cause={cause}" if isinstance(cause, str) and _CAUSE.fullmatch(cause) else ""
+    log.warning("handler_failed %s kind=%s code=%s%s", log_ids(command.command_id, command.run_id), command.kind, code,
+                detail)
     return _failed(command.command_id, command.run_id, command.kind, code)
 
 

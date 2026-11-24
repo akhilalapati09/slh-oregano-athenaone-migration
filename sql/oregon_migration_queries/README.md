@@ -4,10 +4,10 @@
 
 | You are | Read / do |
 |---|---|
-| Reviewer (client, auditor) | This file, then `README_clinical_signoff.md`. Sign sections 5 (audit gates + location allowlist) and 6 (decisions D1–D15). |
+| Reviewer (client, auditor) | This file, then `README_clinical_signoff.md`. Sign sections 5 (audit gates + document-user allowlist) and 6 (decisions D1–D15). |
 | Client IT / EHR admin | Run `4_ehr_audit/EHR_A0_access_check.sql` first: any table that errors needs a read-only `SELECT` grant to `ONASMARTLINKS`. |
-| Client clinical / ops lead | Fill the `ours_y_n` and `pm_facility` columns of `EHR_A2_location_allowlist.sql` output: it decides which EHR locations' documents are migrated. Until it is signed, the location check shows `UNCONFIRMED` and excludes nothing. |
-| Migration team | Follow the run order below; put the signed location IDs into the `own` CTE of `EHR_S00`, `EHR_S09` and `EHR_A3`. |
+| Client clinical / ops lead | Fill the `ours_y_n` column of `EHR_A7_document_users.sql` Query A: it decides whose documents are migrated (a document is the practice's when one of its users owns or signed it; location of care is not used). Until it is signed, `practice_owned` shows `UNCONFIRMED` and nothing is excluded. |
+| Migration team | Follow the run order below; put the signed user IDs (PVIDs) into the `ona` CTE of `EHR_S09`. |
 
 **What this folder contains — and what it does not.** Queries and documentation only: no data, no passwords, keys or
 connection details, no server names. It is safe to share as is. Logins are entered by the person running the query.

@@ -186,3 +186,36 @@ def test_unreadable_config_and_secrets_are_typed(tmp_path):
         with pytest.raises(ConfigError) as err:
             cfg.load_secrets(path)
         assert err.value.code == "SECRETS_UNREADABLE" and "caf" not in str(err.value)
+
+
+# ---------- PM Windows login (pm_windows_auth): no SQL login name, no PM password ----------
+
+def test_windows_auth_needs_no_pm_user(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    config = cfg.load_config(_config(tmp_path, pm_user=None, pm_windows_auth=True))
+    assert config.pm_windows_auth is True and config.pm_user == ""
+    assert cfg.load_config(_config(tmp_path)).pm_windows_auth is False
+
+
+@pytest.mark.parametrize("overrides, code, key", [
+    ({"pm_windows_auth": True}, "CONFIG_BAD_VALUE", "pm_user"),              # a SQL login name AND Windows login: ambiguous
+    ({"pm_user": None}, "CONFIG_MISSING_KEY", "pm_user"),                    # neither
+    ({"pm_user": None, "pm_windows_auth": False}, "CONFIG_MISSING_KEY", "pm_user"),
+    ({"pm_user": None, "pm_windows_auth": "yes"}, "CONFIG_BAD_VALUE", "pm_windows_auth"),
+])
+def test_windows_auth_config_errors(tmp_path, monkeypatch, overrides, code, key):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, **overrides))
+    assert (err.value.code, err.value.key) == (code, key)
+
+
+def test_secrets_without_pm_password_only_when_windows_auth(tmp_path):
+    text = "".join(f"{k}={v}\n" for k, v in SECRET_VALUES.items() if k != "PM_PASSWORD")
+    secrets = cfg.load_secrets(_secrets(tmp_path, text), pm_password_required=False)
+    assert secrets.pm_password == "" and secrets.ehr_password == SECRET_VALUES["EHR_PASSWORD"]
+    assert cfg.load_secrets(_secrets(tmp_path, text + "PM_PASSWORD=\n"), pm_password_required=False).pm_password == ""
+    for required_text, code in ((text, "SECRETS_MISSING_KEY"), (text + "PM_PASSWORD=\n", "SECRETS_EMPTY_VALUE")):
+        with pytest.raises(ConfigError) as err:
+            cfg.load_secrets(_secrets(tmp_path, required_text))
+        assert (err.value.code, err.value.key) == (code, "PM_PASSWORD")

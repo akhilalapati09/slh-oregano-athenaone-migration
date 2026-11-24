@@ -167,7 +167,7 @@ _FLAG_COLS = ("include_flag", "exclude_reason")
 EHR_OUTPUT_COLUMNS: dict[str, tuple[str, ...]] = {
     "EHR_S00_patient_scope": _PERSON_COLS[:4] + (
         "Middle Name", "DOB", "Legal Sex", "src_ehr_mrn", "src_ehr_pid", "src_ehr_status", "src_live_charts_for_pm_id",
-        "src_nkda", "src_home_location", "home_location_owned", "src_responsible_provider", "restricted_chart",
+        "src_nkda", "src_home_location", "home_location_expected", "src_responsible_provider", "restricted_chart",
         "other_id_spaces", "chart_merges", "src_last_signed_document"),
     "EHR_S01_problems": _PERSON_COLS + (
         "Sex", "Problem Code Type", "Problem Code", "ICD-10 Codes", "Start Date", "Status", "Problem Note", "End Date",
@@ -204,7 +204,7 @@ EHR_OUTPUT_COLUMNS: dict[str, tuple[str, ...]] = {
         "Internal Notes/Description", "Notes", "Deleted Y/N", "src_ehr_mrn", "src_document_id", "src_doc_type",
         "src_category", "src_status", "src_mimetype", "src_location_id", "src_addenda", "src_signed_by",
         "src_final_signature", "src_origin", "src_external_source", "src_external_doc_id", "src_confidentiality",
-        "src_visible_doc_id", "src_db_created", "src_db_updated", "location_owned") + _FLAG_COLS,
+        "src_visible_doc_id", "src_db_created", "src_db_updated", "practice_owned") + _FLAG_COLS,
 }
 VITALS_LOOKUP = ("WEIGHT", "HEIGHT", "BMI", "BP ", "BLOOD PRESS", "PULSE", "TEMP", "RESP", "O2", "OXIM", "SPO2", "HEAD CIRC",
                  "WAIST", "PAIN")
@@ -617,7 +617,7 @@ def ehr_outputs(dataset: Dataset, pm_patient_ids: Iterable[str], server_now: dat
         out["EHR_S00_patient_scope"].append(person(pid) | {
             "Middle Name": _s(p["MIDDLENAME"]), "src_ehr_pid": _s(pid), "src_ehr_status": _s(p["PSTATUS"]),
             "src_live_charts_for_pm_id": "1", "src_nkda": _s(p["NKDA"]), "src_home_location": places.get(p["HOMELOCATION"], ""),
-            "home_location_owned": "UNCONFIRMED", "src_responsible_provider": users.get(p["RESPPROVID"], ""),
+            "home_location_expected": "N", "src_responsible_provider": users.get(p["RESPPROVID"], ""),
             "restricted_chart": "Y" if p["SENSITIVECHART"] == 1 or p["USEREXCLUSIONTYPE"] == 1 else "N",
             "chart_merges": "0", "src_last_signed_document": _d(EPOCH_1960 + timedelta(microseconds=last)) if last else ""})
     current = [r for r in ehr["PROBLEM"] if r["PID"] in people and r["XID"] == CURRENT_XID
@@ -704,7 +704,7 @@ def ehr_outputs(dataset: Dataset, pm_patient_ids: Iterable[str], server_now: dat
             "src_location_id": _s(d["LOCOFCARE"]), "src_addenda": "0", "src_signed_by": users.get(d["PUBUSER"], ""),
             "src_final_signature": _s(d["FINALSIGN"]), "src_origin": _s(d["ORIGIN"]), "src_confidentiality": _s(d["CONFTYPE"]),
             "src_visible_doc_id": _s(d["VISDOCID"]), "src_db_created": _dt(d["DB_CREATE_DATE"], server_now),
-            "src_db_updated": _dt(d["DB_UPDATED_DATE"], server_now), "location_owned": "UNCONFIRMED",
+            "src_db_updated": _dt(d["DB_UPDATED_DATE"], server_now), "practice_owned": "UNCONFIRMED",
             "include_flag": "Y" if d["STATUS"] == "S" and category != "UNMAPPED" else "N"})
     for key, words in (("EHR_S05_vitals_B", VITALS_LOOKUP), ("EHR_S06_social_history_B", SOCIAL_LOOKUP)):
         for h in sorted(ehr["OBSHEAD"], key=lambda h: h["NAME"]):

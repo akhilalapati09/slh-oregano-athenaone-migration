@@ -22,9 +22,11 @@ from oregon_sync.common import keys
 
 SECRET_KEY = re.compile(r"secret|password|key_id", re.IGNORECASE)
 SECRET_NAMES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD")
-REQUIRED = ("client", "region", "bucket", "command_queue_url", "result_queue_url", "pm_server", "pm_database", "pm_user",
+REQUIRED = ("client", "region", "bucket", "command_queue_url", "result_queue_url", "pm_server", "pm_database",
             "ehr_tns_alias")
-OPTIONAL = ("attachments_root", "manifest_file", "window", "pm_port", "pm_allow_unencrypted", "pm_cafile", "work_dir")
+# pm_user (SQL Server login) or pm_windows_auth true (log in as the Windows account that runs the agent): exactly one
+OPTIONAL = ("attachments_root", "manifest_file", "window", "pm_port", "pm_allow_unencrypted", "pm_cafile", "work_dir",
+            "pm_user", "pm_windows_auth")
 STATE_DIR_NAME = "oregon_sync"  # always %LOCALAPPDATA%\oregon_sync: 4_stop.cmd and the bundle scripts use it too
 DEFAULT_WINDOW = "19:00-06:00"
 DEFAULT_PM_PORT = 1433
@@ -57,6 +59,7 @@ class AgentConfig:
     pm_cafile: Path | None
     work_dir: Path
     state_dir: Path
+    pm_windows_auth: bool = False
 
 
 @dataclass(frozen=True)
@@ -156,11 +159,17 @@ def load_config(path: Path) -> AgentConfig:
     for key in REQUIRED:
         if key not in raw:
             raise ConfigError("CONFIG_MISSING_KEY", key)
+    windows_auth = _flag(raw, "pm_windows_auth")
+    if windows_auth and "pm_user" in raw:
+        raise ConfigError("CONFIG_BAD_VALUE", "pm_user")      # a SQL login name and Windows login together: ambiguous
+    if not windows_auth and "pm_user" not in raw:
+        raise ConfigError("CONFIG_MISSING_KEY", "pm_user")
     state_dir = local_app_dir()
     config = AgentConfig(
         client=_client(raw), region=_text(raw, "region"), bucket=_text(raw, "bucket"),
         command_queue_url=_text(raw, "command_queue_url"), result_queue_url=_text(raw, "result_queue_url"),
-        pm_server=_text(raw, "pm_server"), pm_database=_text(raw, "pm_database"), pm_user=_text(raw, "pm_user"),
+        pm_server=_text(raw, "pm_server"), pm_database=_text(raw, "pm_database"),
+        pm_user="" if windows_auth else _text(raw, "pm_user"), pm_windows_auth=windows_auth,
         ehr_tns_alias=_text(raw, "ehr_tns_alias"), attachments_root=_path(raw, "attachments_root"),
         manifest_file=_path(raw, "manifest_file"), window=_window(raw), pm_port=_port(raw),
         pm_allow_unencrypted=_flag(raw, "pm_allow_unencrypted"), pm_cafile=_path(raw, "pm_cafile"),
@@ -187,7 +196,8 @@ def _unquote(value: str) -> str:
     return value
 
 
-def load_secrets(path: Path) -> Secrets:
+def load_secrets(path: Path, pm_password_required: bool = True) -> Secrets:
+    """pm_password_required False (PM Windows login): PM_PASSWORD may be missing or empty."""
     try:
         text = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
@@ -209,6 +219,9 @@ def load_secrets(path: Path) -> Secrets:
             raise ConfigError("SECRETS_DUPLICATE_KEY", name)
         values[name] = _unquote(value.strip())
     for name in SECRET_NAMES:
+        if name == "PM_PASSWORD" and not pm_password_required:
+            values.setdefault(name, "")
+            continue
         if name not in values:
             raise ConfigError("SECRETS_MISSING_KEY", name)
         if not values[name]:
