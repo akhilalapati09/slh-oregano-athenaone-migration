@@ -84,6 +84,17 @@ py -B -W error -m pytest oregon_sync ehr_bridge/tests aws/tests -q -p no:cachepr
 py -B -m pytest etl/tests -q -p no:cacheprovider
 ```
 
+Development environment (ETL runner, monitor app, tools, tests): `py -m pip install -r requirements-dev.txt`.
+
+**Dependency check** (deptry, also run by the test suite): every import must be declared in the requirements file of
+the component that uses it - `oregon_sync/agent/requirements.txt`, `oregon_sync/controller/requirements.txt`,
+`ehr_bridge/requirements.txt`, or `requirements-dev.txt` for the workstation code and the tests.
+
+```
+py -m oregon_sync.tools.check_deps              # all components; exit code 1 when an import is not declared
+py -m oregon_sync.tools.check_deps agent        # one of: agent, controller, ehr_bridge, workstation
+```
+
 Tests marked `docker` need local SQL Server and Oracle containers and skip without them; they have never been run.
 
 ## Rules this code keeps

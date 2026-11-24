@@ -1,0 +1,21 @@
+# Workstation / development environment: the ETL runner, the monitor app, the tools and every test suite.
+# NOT shipped anywhere - the shipped components pin their own runtime in
+#   oregon_sync/agent/requirements.txt, oregon_sync/controller/requirements.txt, ehr_bridge/requirements.txt.
+# Install:  py -m pip install -r requirements-dev.txt
+# Checked by:  py -m oregon_sync.tools.check_deps   (deptry: every import must be declared in the right file)
+
+# AWS (ETL runner, monitor app, controller and agent tests). botocore >= 1.36: uploads use ChecksumAlgorithm CRC64NVME.
+boto3>=1.40
+botocore>=1.40
+# database drivers used by the synthetic-source tool and imported lazily by the agent / extract package
+oracledb==26.1.0
+python-tds==1.17.1
+# athena specification workbooks and the validation report
+openpyxl>=3.1
+# monitor app: rounded buttons (optional at run time - the app falls back to the flat style without it)
+pillow>=10
+# tests
+pytest>=8
+PyYAML>=6
+# dependency check
+deptry>=0.25
