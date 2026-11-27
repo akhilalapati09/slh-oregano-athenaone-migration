@@ -13,6 +13,7 @@ sources, so it can never drift from what was reviewed (same approach as ehr_brid
       3_install_task.cmd           autostart at logon: per-user scheduled task, else a HKCU ...\\Run startup entry
       4_stop.cmd                   creates %LOCALAPPDATA%\\oregon_sync\\STOP - the agent stops after the current command
       5_uninstall.cmd              removes the scheduled task and the startup entry
+      6_restart.cmd                stop, wait until the agent has exited, clear STOP, start again (one step)
       oregon_sync/                 agent + common package code (no tests, no controller code)
       ehr_bridge/                  clinical_extract.py + segment_test.py (the signed-off EHR runner the agent reuses)
       queries/3_ehr_extract/       the by-person EHR segment queries (segment_test.PACK resolves <bundle>/queries)
@@ -137,6 +138,46 @@ echo Stop requested. Before the next start delete @STATE@\STOP
 pause
 """
 
+RESTART_CMD = r"""@echo off
+rem Restarts the agent in one step: asks it to stop, waits until it has exited (it first finishes a running command, up to
+rem 15 minutes), removes the STOP file and starts it again (scheduled task, else directly). Use after changing
+rem agent_config.json, the secrets file or the package files.
+cd /d "%~dp0"
+if not exist "@STATE@" mkdir "@STATE@"
+py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :stopped
+type nul > "@STATE@\STOP"
+echo Stop requested - waiting for the agent to finish its current command and exit ...
+set /a WAITED=0
+:wait
+py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :stopped
+if %WAITED% GEQ 900 goto :timeout
+timeout /t 5 /nobreak >nul
+set /a WAITED+=5
+goto :wait
+:stopped
+del "@STATE@\STOP" >nul 2>&1
+schtasks /Run /TN "@TASK_NAME@" >nul 2>&1 && goto :started
+for /f "delims=" %%P in ('py -c "import os, sys; print(os.path.join(sys.exec_prefix, 'pythonw.exe'))"') do set "PYW=%%P"
+if not exist "%PYW%" goto :failed
+start "" /D "%~dp0." "%PYW%" -m oregon_sync.agent.main run
+:started
+timeout /t 10 /nobreak >nul
+py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :failed
+echo Agent restarted. The SmartLink icon next to the clock turns green within a minute.
+pause
+exit /b 0
+:timeout
+echo The agent is still busy after 15 minutes. It stops by itself when the command ends (STOP is set);
+echo run 6_restart.cmd again later to start it.
+pause
+exit /b 1
+:failed
+echo The agent did not start. Run 2_check.cmd and send the FAIL lines, or the last lines of @STATE@\agent.log
+echo (they contain no patient data).
+pause
+exit /b 1
+"""
+
 UNINSTALL_CMD = r"""@echo off
 rem Removes the agent's autostart: the scheduled task and the startup entry ("not found" is fine). Stop it with 4_stop.cmd.
 rem This folder and @STATE@ (log, journal, secrets) are kept.
@@ -189,7 +230,8 @@ agent refuses to start with `PM_TLS_UNAVAILABLE` rather than log in unencrypted)
 
 ## Stop / start / remove
 - Stop: double-click **`4_stop.cmd`** (creates `@STATE@\\STOP`); the agent finishes the current command and exits.
-- Start again: delete `@STATE@\\STOP`, then log off/on or run `schtasks /Run /TN "Oregon Sync Agent"`.
+- Restart in one step (after changing `agent_config.json`, the secrets or the package files): **`6_restart.cmd`**.
+- Start again by hand: delete `@STATE@\\STOP`, then log off/on or run `schtasks /Run /TN "Oregon Sync Agent"`.
   The agent refuses to start while the STOP file exists or while another agent of yours is running.
 - Remove the autostart: **`5_uninstall.cmd`** (deletes the scheduled task and the startup entry, where present).
 
@@ -257,7 +299,8 @@ def readme(built: str) -> str:
 
 
 GENERATED = {"setup.cmd": SETUP_CMD, "1_set_secrets.cmd": SECRETS_CMD, "2_check.cmd": CHECK_CMD,
-             "3_install_task.cmd": INSTALL_CMD, "4_stop.cmd": STOP_CMD, "5_uninstall.cmd": UNINSTALL_CMD}
+             "3_install_task.cmd": INSTALL_CMD, "4_stop.cmd": STOP_CMD, "5_uninstall.cmd": UNINSTALL_CMD,
+             "6_restart.cmd": RESTART_CMD}
 
 
 def _package_files() -> list[Path]:

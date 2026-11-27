@@ -3,6 +3,8 @@ EHR are fakes (boto3 clients are built but never called); synthetic values only.
    py -m pytest oregon_sync/agent/tests/test_main.py -q"""
 from __future__ import annotations
 
+import dataclasses
+
 import json
 import logging
 import sys
@@ -173,6 +175,41 @@ def test_run_polls_until_stop_file_appears(files, monkeypatch, capsys):
     assert not [v for v in SECRETS.values() if v in log_text]
 
 
+class FakeTray:
+    def __init__(self):
+        self.closed = False
+        self.actions = None
+
+    def close(self):
+        self.closed = True
+
+
+@pytest.fixture(autouse=True)
+def no_real_tray(monkeypatch):
+    """Never show a real tray icon from tests; record what the agent wired."""
+    made = []
+
+    def start(status, on_open_logs, on_stop):
+        icon = FakeTray()
+        icon.status, icon.actions = status, (on_open_logs, on_stop)
+        made.append(icon)
+        return icon
+
+    monkeypatch.setattr(m.tray, "start_tray", start)
+    return made
+
+
+def test_run_shows_the_tray_and_removes_it_on_stop(files, monkeypatch, no_real_tray):
+    sqs = FakeSqs(on_receive=lambda: (files.state / "STOP").touch())
+    _fake_runtime(monkeypatch, sqs=sqs)
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
+    [icon] = no_real_tray
+    assert icon.closed and icon.status.color == "green"            # AWS answered the one receive
+    (files.state / "STOP").unlink()
+    icon.actions[1]()                                               # "Stop agent" in the tray menu
+    assert (files.state / "STOP").exists()
+
+
 def test_run_config_or_secrets_error_exits_2(files, monkeypatch, capsys):
     _fake_runtime(monkeypatch)
     assert m.main(["run", "--config", str(files.tmp / "missing.json"), "--secrets", str(files.secrets)]) == 2
@@ -195,6 +232,20 @@ def test_build_runtime_wires_real_clients_with_timeouts(files, monkeypatch):
         assert runtime.ctx.window == (time(19), time(6)) and runtime.ctx.work_dir == files.tmp / "work"
         assert st.TNS_ALIAS == "test.world"
         assert not [v for v in SECRETS.values() if v in repr(runtime)]
+        assert runtime.ctx.packs is None                     # no QUERY_PACK_KEY: run_report is refused
+    finally:
+        runtime.close()
+
+
+def test_build_runtime_with_a_pack_key_builds_the_pack_store(files, monkeypatch):
+    st = m.clinical_extract.st
+    monkeypatch.setattr(st, "TNS_ALIAS", st.TNS_ALIAS)
+    secrets = dataclasses.replace(load_secrets(files.secrets), query_pack_key="ab" * 32)
+    runtime = m.build_runtime(load_config(files.config), secrets)
+    try:
+        packs = runtime.ctx.packs
+        assert packs is not None and packs._bucket == "acme-sync" and packs._client == "acme"
+        assert packs._cache == load_config(files.config).state_dir / "query-packs"
     finally:
         runtime.close()
 
@@ -297,3 +348,59 @@ def test_check_config_error_names_the_key_and_does_not_blame_the_secrets(files, 
     _fake_runtime(monkeypatch)
     assert m.main(["check", "--config", str(files.config), "--secrets", str(files.secrets)]) == 2
     assert _lines(capsys)[:2] == ["FAIL config CONFIG_UNKNOWN_KEY pm_windowsauth", "PASS secrets"]
+
+
+# ---------- start-up and console output ----------
+
+def test_start_up_line_says_where_the_agent_is_connected(files, monkeypatch):
+    _fake_runtime(monkeypatch)
+    (files.state).mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(m, "run_forever", lambda *a, **k: None)
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
+    text = (files.state / "agent.log").read_text(encoding="utf-8")
+    assert "agent_started client=acme bucket=acme-sync pm=pmhost/PM pm_login=sql ehr=test.world window=19:00-06:00" in text
+    assert not [v for v in SECRETS.values() if v in text]
+
+
+class _Tty:
+    def __init__(self):
+        self.lines: list[str] = []
+
+    def isatty(self) -> bool:
+        return True
+
+    def write(self, text: str) -> int:
+        self.lines.append(text)
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+
+def test_console_gets_the_same_lines_only_when_there_is_a_console(files, monkeypatch):
+    _fake_runtime(monkeypatch)
+    monkeypatch.setattr(m, "run_forever", lambda *a, **k: None)
+    tty = _Tty()
+    monkeypatch.setattr(sys, "stderr", tty)
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
+    shown = "".join(tty.lines)
+    assert "agent_started client=acme" in shown and "log_file=" in shown
+    monkeypatch.setattr(sys, "stderr", None)                # pythonw (the scheduled task): no console at all
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
+
+
+# ---------- is-running (used by 6_restart.cmd)
+def test_agent_running_follows_the_lock(tmp_path):
+    lock = tmp_path / "agent.lock"
+    assert m.agent_running(lock) is False                      # no lock file yet
+    with m.single_instance(lock):
+        assert m.agent_running(lock) is True
+    assert m.agent_running(lock) is False
+
+
+def test_is_running_command_exit_codes(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    lock = tmp_path / "oregon_sync" / "agent.lock"
+    assert m.main(["is-running"]) == 1 and "not running" in capsys.readouterr().out
+    with m.single_instance(lock):
+        assert m.main(["is-running"]) == 0 and "running" in capsys.readouterr().out

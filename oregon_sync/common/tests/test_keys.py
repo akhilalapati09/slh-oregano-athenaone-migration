@@ -63,14 +63,14 @@ def test_is_id(value, expected):
     assert keys.is_id(value) is expected
 
 
-# ---------- the client component may be a folder path inside a shared bucket (e.g. migration/Oregano) ----------
+# ---------- the client component may be a folder path inside a shared bucket (e.g. migration/Oregon) ----------
 
 def test_client_may_be_a_folder_path_of_up_to_four_parts():
-    assert keys.batch_prefix("migration/Oregano", "r1", "b0001") == "migration/Oregano/sync/r1/batches/b0001/"
-    assert keys.snapshot_key("migration/Oregano", "r1", "PatientProfile") == \
-        "migration/Oregano/sync/r1/snapshots/PatientProfile.csv.gz"
+    assert keys.batch_prefix("migration/Oregon", "r1", "b0001") == "migration/Oregon/sync/r1/batches/b0001/"
+    assert keys.snapshot_key("migration/Oregon", "r1", "PatientProfile") == \
+        "migration/Oregon/sync/r1/snapshots/PatientProfile.csv.gz"
     assert keys.document_key("a/b/c/d", "0" * 64, ".PDF") == f"a/b/c/d/sync/documents/00/{'0' * 64}.pdf"
-    assert keys.is_folder("migration/Oregano") and keys.is_folder("acme")
+    assert keys.is_folder("migration/Oregon") and keys.is_folder("acme")
 
 
 @pytest.mark.parametrize("client", ["", "/acme", "acme/", "a//b", "a/../b", "a/./b", "a/b/c/d/e", "a b/c", "a\b", "..", 7])

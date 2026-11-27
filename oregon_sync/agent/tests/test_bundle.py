@@ -15,7 +15,8 @@ import pytest
 
 from oregon_sync import build_agent_bundle as bb
 
-CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd", "5_uninstall.cmd")
+CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd", "5_uninstall.cmd",
+        "6_restart.cmd")
 TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
 
@@ -60,7 +61,8 @@ def test_env_example_has_keys_without_values(bundle):
     folder, _ = bundle
     pairs = [ln.split("=", 1) for ln in (folder / "env.config.example").read_text(encoding="utf-8").splitlines()
              if ln and not ln.startswith("#")]
-    assert [k for k, _ in pairs] == ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD"]
+    assert [k for k, _ in pairs] == ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD",
+                                     "QUERY_PACK_KEY"]
     assert all(v == "" for _, v in pairs)
 
 
@@ -138,3 +140,13 @@ def test_bundle_imports_with_only_the_bundle_on_path(bundle, tmp_path):
     out = subprocess.run([sys.executable, "-I", "-B", "-c", code], capture_output=True, text=True, check=True,
                          cwd=tmp_path).stdout.split("\n")
     assert Path(out[0]).is_relative_to(folder) and Path(out[1]) == folder / "queries" and int(out[2]) == 10
+
+
+def test_restart_cmd_stops_waits_clears_and_starts(bundle):
+    folder, _ = bundle
+    text = (folder / "6_restart.cmd").read_text(encoding="utf-8")
+    stop = text.index(r'type nul > "')
+    order = [stop] + [text.index(s, stop) for s in (":wait", "is-running", ":stopped", r'del "', "schtasks /Run",
+                                                       "-m oregon_sync.agent.main run")]
+    assert order == sorted(order)
+    assert "GEQ 900" in text and r"oregon_sync\STOP" in text and "Oregon Sync Agent" in text and "@" not in text.replace("@echo", "")

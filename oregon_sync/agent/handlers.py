@@ -27,10 +27,11 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent.loop import Handler, TransientFailure, log_ids
+from oregon_sync.agent.query_packs import PackUnavailable
 from oregon_sync.agent.sources import attachments, ehr
 from oregon_sync.agent.sources.pm import PmSourceError
 from oregon_sync.agent.uploader import UploadError, is_transient, sha256_file
-from oregon_sync.common import keys
+from oregon_sync.common import keys, query_pack
 from oregon_sync.common.protocol import REASONS, Artifact, Command, Item, ProtocolError, Result, encode
 
 log = logging.getLogger(__name__)
@@ -56,6 +57,8 @@ class AgentContext:
     work_dir: Path
     window: tuple[time, time]
     now: Callable[[], datetime]
+    packs: Any = None          # PackStore, or None when no QUERY_PACK_KEY is configured (run_report refused)
+    started: datetime | None = None   # when the agent started (ping reports uptime)
 
 
 class Refused(Exception):
@@ -164,6 +167,7 @@ def _write_csv_gz(path: Path, header: Sequence[str], rows: Iterable[Sequence[Any
 def _upload(ctx: AgentContext, path: Path, key: str, rows: int) -> Artifact:
     sha, size = sha256_file(path)
     ctx.uploader.put(path, key, sha)
+    log.info("uploaded key=%s rows=%d bytes=%d", key, rows, size)        # the key is built from ids only (keys.py)
     return Artifact(key, sha, size, rows)
 
 
@@ -229,9 +233,31 @@ def _fit(result: Result) -> Result:
 
 # ---------- handlers ----------
 
+def _probe(check: Callable[[], Any]) -> str | None:
+    """None when the check passes, else a code: our typed error's code or the exception class name (never its text)."""
+    try:
+        check()
+    except Exception as exc:  # noqa: BLE001 - a health probe reports, it never fails the ping
+        code = getattr(exc, "code", None)
+        return code if isinstance(code, str) and keys.is_id(code) else type(exc).__name__
+    return None
+
+
 def _ping(command: Command, ctx: AgentContext, work: Path) -> Outcome:
-    _check_keys(command.params, ())
-    return Outcome({"agent_version": AGENT_VERSION, "free_gb": shutil.disk_usage(work).free // 1024**3})
+    """Health check. Plain: version, free disk, uptime, inside the window, pack key set - no database touched.
+    deep=true also checks the EHR (server time) and PM (read-only check): partial with error codes when one fails."""
+    _check_keys(command.params, (), ("deep",))
+    deep = _flag(command.params, "deep")
+    now = ctx.now()
+    counts = {"agent_version": AGENT_VERSION, "free_gb": shutil.disk_usage(work).free // 1024**3,
+              "uptime_min": int((now - ctx.started).total_seconds() // 60) if ctx.started else 0,
+              "in_window": int(in_window(now.time(), ctx.window)), "pack_key": int(ctx.packs is not None)}
+    if not deep:
+        return Outcome(counts)
+    errors = {"ehr_error": _probe(ctx.ehr.server_time), "pm_error": _probe(ctx.pm.assert_read_only)}
+    counts.update(ehr_ok=int(errors["ehr_error"] is None), pm_ok=int(errors["pm_error"] is None))
+    data = {k: v for k, v in errors.items() if v is not None}
+    return Outcome(counts, data=data, partial=bool(data))
 
 
 def _list_patients(command: Command, ctx: AgentContext, work: Path) -> Outcome:
@@ -393,6 +419,39 @@ def _extract_attachments(command: Command, ctx: AgentContext, work: Path) -> Out
     return Outcome(counts, [artifact], items, partial=bool(items))
 
 
+REPORT_GUARDS = ("REPORT_TOO_MANY_ROWS", "REPORT_IDENTIFIES_PATIENTS")
+
+
+def _run_report(command: Command, ctx: AgentContext, work: Path) -> Outcome:
+    """One query of a signed query pack (query_packs.PackStore): verified, run read-only on the EHR, CSV uploaded under
+    sync/reports/. Shareable aggregates only: an output column that identifies a patient or more than max_rows rows stops
+    the report and nothing is uploaded. after_hours queries run only inside ctx.window."""
+    params = command.params
+    _check_keys(params, ("pack", "report"))
+    pack, report = params["pack"], params["report"]
+    if not query_pack.is_pack_version(pack) or not query_pack.is_report_id(report):
+        raise Refused("BAD_PARAMS")
+    if ctx.packs is None:
+        raise Refused("PACK_NOT_CONFIGURED")
+    try:
+        sql, query = ctx.packs.query(pack, report)
+    except query_pack.PackError as exc:
+        raise Refused(exc.code) from None
+    except PackUnavailable as exc:
+        raise TransientFailure(type(exc).__name__) from exc
+    if query.after_hours and not in_window(ctx.now().time(), ctx.window):
+        raise Refused("OUTSIDE_WINDOW")
+    path = work / "report.csv.gz"
+    try:
+        rows = ctx.ehr.report(sql, path, query.max_rows)
+    except ehr.EhrSourceError as exc:
+        if exc.code in REPORT_GUARDS:
+            raise Refused(exc.code) from None
+        raise
+    artifact = _upload(ctx, path, keys.report_key(ctx.client, pack, report, command.command_id), rows)
+    return Outcome({"rows": rows}, [artifact], data={"pack": pack, "report": report, "query_sha256": query.sha256})
+
+
 REGISTRY: dict[str, Handler] = {
     "ping": _handler(_ping),
     "list_patients": _handler(_list_patients),
@@ -402,4 +461,5 @@ REGISTRY: dict[str, Handler] = {
     "extract_pm": _handler(_extract_pm),
     "extract_ehr": _handler(_extract_ehr),
     "extract_attachments": _handler(_extract_attachments),
+    "run_report": _handler(_run_report),
 }

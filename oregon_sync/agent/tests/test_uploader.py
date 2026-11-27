@@ -176,3 +176,12 @@ def test_large_upload_failures_are_classified(payload, cause, transient, code):
 )
 def test_is_transient(error, expected):
     assert is_transient(error) is expected
+
+
+def test_a_refused_upload_logs_bucket_key_and_aws_code(s3, payload, caplog):
+    import logging
+    with Stubber(s3) as stub, caplog.at_level(logging.WARNING):
+        stub.add_client_error("put_object", "AccessDenied", http_status_code=403)
+        with pytest.raises(UploadError):
+            Uploader(s3, "bucket-x").put(payload, "migration/Oregon/sync/r1/x.csv.gz", _sha(payload))
+    assert "upload_refused bucket=bucket-x key=migration/Oregon/sync/r1/x.csv.gz code=AccessDenied" in caplog.messages

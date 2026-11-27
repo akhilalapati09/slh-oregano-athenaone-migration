@@ -13,9 +13,9 @@ Parameters:
     Description: Short lowercase client id used in resource names, e.g. oregano.
   S3Folder:
     Type: String
-    Default: migration/Oregano
+    Default: migration/Oregon
     AllowedPattern: '^[A-Za-z][A-Za-z0-9_.-]{0,63}(/[A-Za-z][A-Za-z0-9_.-]{0,63}){0,3}$'
-    Description: The client's folder inside Bucket (no leading or trailing slash), e.g. migration/Oregano. Every S3 key
+    Description: The client's folder inside Bucket (no leading or trailing slash), e.g. migration/Oregon. Every S3 key
       of the sync starts with it; it is the value of client in the agent's agent_config.json.
   Bucket:
     Type: String
@@ -205,7 +205,7 @@ Resources:
     Type: AWS::IAM::ManagedPolicy
     Properties:
       ManagedPolicyName: !Sub 'slh-migration-${Client}-sync-agent-policy'
-      Description: !Sub 'Sync agent for ${Client}: take commands, send results, write <bucket>/${S3Folder}/sync/. Nothing else.'
+      Description: !Sub 'Sync agent for ${Client}: take commands, send results, write <bucket>/${S3Folder}/sync/, read <bucket>/${S3Folder}/query-packs/. Nothing else.'
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -221,6 +221,10 @@ Resources:
             Effect: Allow
             Action: [s3:PutObject, s3:AbortMultipartUpload]
             Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${S3Folder}/sync/*'
+          - Sid: ReadQueryPacksOnly   # signed query packs we publish; the agent cannot read back sync/ or list the bucket
+            Effect: Allow
+            Action: [s3:GetObject]
+            Resource: !Sub 'arn:${AWS::Partition}:s3:::${Bucket}/${S3Folder}/query-packs/*'
 
   # ------------------------------------------------------------------ controller roles
   TaskRole:

@@ -24,6 +24,7 @@ REQUIRED_TAGS = {"DataClassification": "PHI", "Workload": "data-migration", "App
 AGENT_ACTIONS_COMMANDS = {"sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility", "sqs:GetQueueAttributes"}
 AGENT_ACTIONS_RESULTS = {"sqs:SendMessage", "sqs:GetQueueAttributes"}
 AGENT_ACTIONS_S3 = {"s3:PutObject", "s3:AbortMultipartUpload"}
+AGENT_ACTIONS_PACKS = {"s3:GetObject"}   # signed query packs only - the agent reads them, we publish them
 
 
 # ---------------------------------------------------------------- loading helpers
@@ -158,15 +159,16 @@ def test_agent_policy_write_only_prefix_scoped(resources):
     commands = "${CommandsQueue.Arn}"
     results = "${ResultsQueue.Arn}"
     s3_sync = "arn:aws:s3:::${Bucket}/${S3Folder}/sync/*"
+    s3_packs = "arn:aws:s3:::${Bucket}/${S3Folder}/query-packs/*"
 
-    assert set(by_action) == AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3
+    assert set(by_action) == AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3 | AGENT_ACTIONS_PACKS
     for action in AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS:      # GetQueueAttributes is granted on both queues
         expected = [("Allow", [queue], None) for queue, actions in ((commands, AGENT_ACTIONS_COMMANDS),
                                                                     (results, AGENT_ACTIONS_RESULTS)) if action in actions]
         assert by_action[action] == expected
     for action in AGENT_ACTIONS_S3:
         assert by_action[action] == [("Allow", [s3_sync], None)]
-    assert "s3:GetObject" not in by_action
+    assert by_action["s3:GetObject"] == [("Allow", [s3_packs], None)]   # never sync/: the agent cannot read back uploads
     assert "s3:ListBucket" not in by_action
     assert "s3:DeleteObject" not in by_action
 
@@ -421,6 +423,7 @@ _LOG_GROUPS_ANY = f"arn:aws:logs:{_ACCT_REGION}:log-group:*"
 BOUNDARY_ARN = f"arn:aws:iam::{ACCOUNT}:policy/slh-migration-sync-boundary"
 BOUNDARY_JSON = AWS_DIR / "sync-boundary-policy.json"
 AGENT_BOUNDARY_JSON = AWS_DIR / "sync-agent-boundary-policy.json"
+AGENT_USER_JSON = AWS_DIR / "sync-agent-user-policy.json"
 _ECS_TASK_ARN = f"arn:aws:ecs:{_ACCT_REGION}:task/*/*"
 _ECS_UNSCOPABLE = {"ecs:RegisterTaskDefinition", "ecs:DeregisterTaskDefinition", "ecs:DescribeTaskDefinition"}
 
@@ -573,18 +576,55 @@ def test_update_assume_role_policy_is_granted_nowhere(deployer):
     assert "iam:UpdateAssumeRolePolicy" not in granted
 
 
-def test_agent_boundary_policy_allows_only_the_seven_agent_actions():
-    doc = json.loads(AGENT_BOUNDARY_JSON.read_text(encoding="utf-8"))
-    allowed = {a for s in doc["Statement"] for a in _actions(s)}
-    assert allowed == AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3
+def _agent_s3_reads(doc):
+    """Resources of every statement that grants s3:GetObject."""
+    return [r for s in doc["Statement"] if "s3:GetObject" in _actions(s) for r in _list(s["Resource"])]
+
+
+def _grants(doc):
+    """(action, resource) pairs of every Allow statement."""
+    return {(a, r) for s in doc["Statement"] if s["Effect"] == "Allow" for a in _actions(s) for r in _list(s["Resource"])}
+
+
+OPERATOR_ACTIONS = {"sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:ChangeMessageVisibility",
+                    "sqs:GetQueueAttributes", "s3:GetObject", "s3:PutObject", "s3:ListBucket"}
+
+
+def _single_user_rules(doc, folder):
+    """One user runs the agent and our operator tools: it may read only query packs and reports, write only its sync/
+    uploads and query packs, list only those two prefixes, and never delete, purge or use wildcards."""
+    grants = _grants(doc)
+    allowed = {a for a, _ in grants}
+    assert allowed <= AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3 | AGENT_ACTIONS_PACKS | OPERATOR_ACTIONS
+    assert not allowed & {"s3:DeleteObject", "sqs:PurgeQueue", "sqs:DeleteQueue"} and all("*" not in a for a in allowed)
+    assert all(r != "*" for _, r in grants)
+    reads = [r for a, r in grants if a == "s3:GetObject"]
+    assert reads and all(r.endswith((f"{folder}/query-packs/*", f"{folder}/sync/reports/*")) for r in reads)
+    writes = [r for a, r in grants if a == "s3:PutObject"]
+    assert writes and all(r.endswith((f"{folder}/sync/*", f"{folder}/query-packs/*")) for r in writes)
     for stmt in doc["Statement"]:
-        assert stmt["Effect"] == "Allow"
+        if "s3:ListBucket" in _actions(stmt):
+            assert stmt["Condition"]["StringLike"]["s3:prefix"] == [f"{folder}/query-packs/*", f"{folder}/sync/reports/*"]
+
+
+def test_agent_boundary_policy_caps_the_single_user():
+    doc = json.loads(AGENT_BOUNDARY_JSON.read_text(encoding="utf-8"))
+    _single_user_rules(doc, "migration/*")
+    for stmt in doc["Statement"]:
         for resource in _list(stmt["Resource"]):
-            assert ("slh-migration-" in resource or resource.startswith("arn:aws:s3:::slh-rpa")) and resource != "*"
-    for action in allowed:
-        assert "*" not in action and action not in ("s3:GetObject", "s3:ListBucket", "s3:DeleteObject")
+            assert "slh-migration-" in resource or resource.startswith("arn:aws:s3:::slh-rpa")
 
 
+def test_agent_user_policy_is_agent_plus_operator_only():
+    doc = json.loads(AGENT_USER_JSON.read_text(encoding="utf-8"))
+    _single_user_rules(doc, "migration/Oregon")
+    grants = _grants(doc)
+    commands = "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-commands"
+    results = "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-results"
+    assert {r for a, r in grants if a == "sqs:ReceiveMessage"} == {commands, results}
+    assert {r for a, r in grants if a == "sqs:SendMessage"} == {commands, results}
+    for action in {a for a, _ in grants}:          # the boundary must allow everything the policy grants
+        assert action in {a for a, _ in _grants(json.loads(AGENT_BOUNDARY_JSON.read_text(encoding="utf-8")))}
 
 def test_deployer_cannot_touch_the_boundary_policy(deployer):
     for stmt in _allow_statements(deployer):
@@ -681,7 +721,7 @@ def test_task_role_and_boundary_allow_every_s3_call_of_the_adapter_and_load_buil
     assert set(S3_METHOD_ACTIONS) >= methods >= {"get_object", "put_object", "copy_object", "get_paginator"}
     used = set().union(*(S3_METHOD_ACTIONS[m] for m in methods))
     granted = _by_action(_task_role_policy(resources))
-    folder = "migration/Oregano"                          # the client folder inside the testing / production bucket
+    folder = "migration/Oregon"                          # the client folder inside the testing / production bucket
     reads = (f"{folder}/sync/x", f"{folder}/athena-loads/L001/x", f"{folder}/extracts/run_7/demographicsmatch.csv")
     writes = (f"{folder}/athena-loads/L001/x",)
 
@@ -842,7 +882,7 @@ def test_gitignore_keeps_client_machine_preflight_output_out():
 
 # ---------------------------------------------------------------- data buckets (slh-rpa-intg = testing, slh-rpa = production)
 DATA_BUCKETS = ("slh-rpa-intg", "slh-rpa")
-DATA_FOLDER = "migration/Oregano"
+DATA_FOLDER = "migration/Oregon"
 
 
 def _box_data_statements():
@@ -899,3 +939,4 @@ def test_deployer_may_use_the_migration_folder_of_both_data_buckets(deployer):
         assert not any(a.startswith("s3:") and fnmatch.fnmatchcase(f"arn:aws:s3:::{bucket}/other-team/x", r) for a, r in allowed)
         assert not any(a in ("s3:DeleteObject", "s3:*") and bucket in r for a, r in allowed)
         assert any(a == "s3:ListBucket" and r == f"arn:aws:s3:::{bucket}" for a, r in allowed)
+

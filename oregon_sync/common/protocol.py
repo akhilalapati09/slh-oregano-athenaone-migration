@@ -14,7 +14,7 @@ from dataclasses import asdict, dataclass, field
 PROTOCOL_VERSION = 1
 KINDS = (
     "ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark", "changed_ehr", "extract_pm", "extract_ehr",
-    "extract_attachments",
+    "extract_attachments", "run_report",
 )
 RESULT_KINDS = KINDS + ("unknown",)  # a rejected command may carry a kind we do not know
 REASONS = (

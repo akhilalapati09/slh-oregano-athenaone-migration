@@ -1,5 +1,5 @@
 {
-  "client": "migration/Oregano",
+  "client": "migration/Oregon",
   "region": "us-east-1",
   "bucket": "slh-rpa-intg",
   "command_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/slh-migration-oregano-sync-commands",

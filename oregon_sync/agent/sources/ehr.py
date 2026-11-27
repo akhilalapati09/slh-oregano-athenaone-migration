@@ -25,7 +25,9 @@ package and puts its own folder on sys.path for segment_test), with the query pa
 <folder>/sql/oregon_migration_queries (segment_test.PACK)."""
 from __future__ import annotations
 
+import csv
 import gzip
+import io
 import logging
 import re
 import shutil
@@ -34,6 +36,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ehr_bridge import clinical_extract
+from oregon_sync.common import query_pack
 
 RUNNER_SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09")
 SERVER_TIME_SQL = """SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL"""
@@ -51,6 +54,14 @@ class EhrSourceError(RuntimeError):
         self.code = code
         self.segment = segment
         self.error = error
+
+
+class _ReportStop(Exception):
+    """Raised from inside the row writer to stop a report; Db.stream wraps it, report() unwraps the code."""
+
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
 
 
 # ---------- pure helpers (unit tested) ----------
@@ -137,6 +148,43 @@ class EhrSource:
                 leftover.unlink(missing_ok=True)
         _log.info("EHR extract: %d patients; %s", len(ids), ", ".join(f"{k} {v} rows" for k, v in counts.items()))
         return counts
+
+    def report(self, sql: str, out_path: Path, max_rows: int) -> int:
+        """One signed-pack report query streamed to out_path (gzip CSV); returns the row count. The header is checked first:
+        a column that identifies a patient stops it (REPORT_IDENTIFIES_PATIENTS) before any row is written; more than
+        max_rows rows stops it (REPORT_TOO_MANY_ROWS). On any error out_path is removed. A database fault is
+        EHR_REPORT_FAILED with the runner's error (clinical_extract.Transient for a transient one) chained."""
+        if clinical_extract.network_path(str(out_path)):
+            raise EhrSourceError("OUT_DIR_NOT_LOCAL", "report")
+        written = 0
+        try:
+            with open(out_path, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz, \
+                    io.TextIOWrapper(gz, encoding="utf-8", newline="") as text:
+                out = csv.writer(text, lineterminator="\n")
+
+                def header(columns: list[str]) -> None:
+                    if query_pack.identifying_columns(columns):
+                        raise _ReportStop("REPORT_IDENTIFIES_PATIENTS")
+                    out.writerow(columns)
+
+                def rows(batch: Sequence[Sequence[object]]) -> None:
+                    nonlocal written
+                    if written + len(batch) > max_rows:
+                        raise _ReportStop("REPORT_TOO_MANY_ROWS")
+                    out.writerows([clinical_extract.cell(v) for v in row] for row in batch)
+                    written += len(batch)
+
+                total = self._db.stream(sql, header, rows)
+        except clinical_extract.ExtractError as exc:
+            out_path.unlink(missing_ok=True)
+            if isinstance(exc.__cause__, _ReportStop):
+                raise EhrSourceError(exc.__cause__.code, "report") from None
+            raise EhrSourceError("EHR_REPORT_FAILED", "report", type(exc).__name__) from exc
+        except BaseException:
+            out_path.unlink(missing_ok=True)
+            raise
+        _log.info("EHR report: %d rows", total)
+        return total
 
     def server_time(self) -> str:
         try:

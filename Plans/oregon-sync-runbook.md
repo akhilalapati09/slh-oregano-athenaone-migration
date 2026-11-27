@@ -12,8 +12,8 @@ For the developer/operator at our company who deploys and runs the sync applicat
 > data, the `.env.config` file, access keys or passwords.
 
 **Storage (changed 2026-11-24).** Data lives in `slh-rpa-intg` (testing) and `slh-rpa` (production), in the client folder
-`migration/Oregano/` (`sync/`, `extracts/`, `athena-loads/`, `inbound/`). Wherever this runbook writes `oregano/...` as an S3
-path, read `migration/Oregano/...`; resource names (stack, queues, table) keep `oregano`. The old bucket
+`migration/Oregon/` (`sync/`, `extracts/`, `athena-loads/`, `inbound/`). Wherever this runbook writes `oregano/...` as an S3
+path, read `migration/Oregon/...`; resource names (stack, queues, table) keep `oregano`. The old bucket
 `slh-migration-files-<account>-us-east-1` is kept but no longer written. Settings: `aws/monitor/storage.json` (ETL and
 monitor), `deploy.ps1 -Bucket/-S3Folder` (sync stack; `-S3Folder` on `-Action deploy` gives the box access to the folder
 in both buckets), `client` + `bucket` in the agent's `agent_config.json`. **Go-live = testing bucket -> production bucket:**
@@ -789,6 +789,47 @@ Agent start: `Agent not started: <CODE> <key>` (exit 2), `agent_not_started code
    `%LOCALAPPDATA%\oregon_sync` (it holds `.env.config`).
 
 ---
+
+### 11.6 Report queries through the agent (signed query packs, `run_report`)
+
+Runs the counts-only report and audit queries (`sql/oregon_migration_queries/4_ehr_audit`, `5_ehr_reports`) on ONA0067
+without RDP. EHR (Oracle) only for now; PM queries and patient-level queries (example rows, PM_E03, A3 / A5 lists) stay
+manual on the box.
+
+How it is protected: the agent runs only queries from a pack signed with our key (HMAC-SHA256), checks each file's SHA-256
+and that it is exactly one SELECT / WITH statement, logs in read-only, refuses an output column that identifies a patient
+(PID, MRN, DOB, names, SDID ...) or more than 200,000 rows, and runs `after_hours` queries only in its window. The agent can
+read `query-packs/` but not write it; reports go to `sync/reports/<pack>/<report>/<command_id>.csv.gz`.
+
+Once:
+1. AWS (done 2026-11-27): agent user policy + boundary allow `s3:GetObject` on `migration/*/query-packs/*`.
+2. Our machine: `py -m oregon_sync.tools.query_pack_tool make-key` (writes `%USERPROFILE%\.oregon_sync\query_pack.key`).
+3. ONA0067 (RDP): install the agent package of 2026-11-27 or later; add `QUERY_PACK_KEY=<the key>` to
+   `%LOCALAPPDATA%\oregon_sync\.env.config` (typed in the RDP session, never emailed); `2_check.cmd`; `3_install_task.cmd`.
+4. Tell the client the agent will run the named report queries after hours, and send the change list of each pack.
+
+Each time queries are added or changed:
+```
+py -m oregon_sync.tools.query_pack_tool build --version 20261127.1 --daytime A0,A1,A4     # prints the change list
+py -m oregon_sync.tools.query_pack_tool publish --version 20261127.1 [--profile <admin profile>]
+py -m oregon_sync.tools.query_pack_tool run --report Q5 [--pack 20261127.1] [--wait 3600]  # CSV -> query_results/<date>/
+```
+Report ids: `Q1`-`Q5`, `E1`, `E2`, audits `A1`, `A2`, `A9`, or `A12C` style when a file holds several queries (A0A-A0E ...).
+Agent refusals (`run` prints them): `OUTSIDE_WINDOW`, `PACK_NOT_CONFIGURED` (no key on the box), `PACK_NOT_FOUND`,
+`PACK_SIGNATURE_INVALID` (wrong key or tampered), `PACK_FILE_CHANGED`, `REPORT_NOT_IN_PACK`, `QUERY_NOT_READ_ONLY`,
+`REPORT_IDENTIFIES_PATIENTS`, `REPORT_TOO_MANY_ROWS`, `QUERY_FAILED`. If `run` times out the command stays queued; the
+agent may be stopped or the query still running.
+
+
+**Is the agent running?**
+- On ONA0067: the tray icon next to the clock (green waiting, blue running a command, amber last command failed, red AWS not
+  reachable, grey starting / stopping; hover for details; right-click: Open log folder, Stop agent). No icon = not running.
+- From our machine: `py -m oregon_sync.tools.query_pack_tool health [--deep] [--profile slh-oregano-agent]` sends `ping`
+  and prints version, uptime, free disk, window, pack key and (with `--deep`) EHR and PM checks; "NOT ANSWERING" within 90 s
+  means stopped, signed out or restarted. One AWS user does both sides: `slh-migration-oregano-sync-agent`
+  (policy `aws/sync-agent-user-policy.json` = agent + our operator rights; boundary `aws/sync-agent-boundary-policy.json`),
+  configured here as profile `slh-oregano-agent`.
+- The agent runs only while its Windows session exists: after logging on, close the RDP window (disconnect), do not sign out.
 
 ## 12. Known gaps and deferred items
 

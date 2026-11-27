@@ -4,7 +4,7 @@ or file names found on the client machine, so a key cannot carry PHI.
     keys.part_key("acme", "run1", "b0001", "pm", "part-0001.csv.gz")  ->  "acme/sync/run1/batches/b0001/pm/part-0001.csv.gz"
     keys.document_key("acme", sha256, ".PDF")                         ->  "acme/sync/documents/<sha256[:2]>/<sha256>.pdf"
 A component that is not an id (path separator, space, comma, ...) raises ValueError. Only the first component, the
-client folder, may be a path inside a shared bucket: 1 to 4 ids joined by "/" (e.g. "migration/Oregano")."""
+client folder, may be a path inside a shared bucket: 1 to 4 ids joined by "/" (e.g. "migration/Oregon")."""
 from __future__ import annotations
 
 import re
@@ -59,6 +59,11 @@ def part_key(client: str, run_id: str, batch_id: str, source: str, name: str) ->
 
 def snapshot_key(client: str, run_id: str, table: str) -> str:
     return f"{_folder(client)}/sync/{_id(run_id, 'run_id')}/snapshots/{_id(table, 'table')}.csv.gz"
+
+
+def report_key(client: str, pack: str, report: str, command_id: str) -> str:
+    """A report CSV from a signed query pack (run_report): one file per command, never overwritten by another run."""
+    return f"{_folder(client)}/sync/reports/{_id(pack, 'pack')}/{_id(report, 'report')}/{_id(command_id, 'command_id')}.csv.gz"
 
 
 def document_key(client: str, sha256: str, suffix: str) -> str:

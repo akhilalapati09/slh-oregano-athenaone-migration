@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import logging
+import os
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
@@ -27,13 +28,16 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent import config as cfg
+from oregon_sync.agent import tray
 from oregon_sync.agent.config import AgentConfig, ConfigError, Secrets
-from oregon_sync.agent.handlers import REGISTRY, AgentContext
+from oregon_sync.agent.handlers import AGENT_VERSION, REGISTRY, AgentContext
 from oregon_sync.agent.journal import Journal
 from oregon_sync.agent.loop import SqsQueue, run_forever
+from oregon_sync.agent.query_packs import PackStore
 from oregon_sync.agent.sources.ehr import EhrSource, EhrSourceError
 from oregon_sync.agent.sources.pm import LOGIN_TIMEOUT_S, QUERY_TIMEOUT_S, PmSource, PmSourceError
 from oregon_sync.agent.uploader import Uploader, UploadError
+from oregon_sync.common import query_pack
 
 log = logging.getLogger("oregon_sync.agent")
 
@@ -41,6 +45,7 @@ AWS_TIMEOUTS = {"connect_timeout": 10, "read_timeout": 60, "retries": {"mode": "
 LOG_BYTES = 5 * 1024 * 1024
 LOG_BACKUPS = 3
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
+CONSOLE_FORMAT = "%(asctime)s %(levelname)-7s %(message)s"
 READ_ONLY_CODES = ("PM_WRITE_PERMISSION", "PM_PERMISSION_UNVERIFIED")
 CODED_ERRORS = (ConfigError, PmSourceError, EhrSourceError, UploadError)
 CHECKS = ("command_queue", "result_queue", "pm_read_only", "ehr_read", "work_dir")
@@ -86,6 +91,26 @@ def single_instance(path: Path) -> Iterator[None]:
             _unlock(fh)
 
 
+def agent_running(path: Path) -> bool:
+    """True while another process holds the agent lock (an agent is running); False when the lock is free or missing."""
+    if not path.exists():
+        return False
+    with open(path, "a+b") as fh:
+        fh.seek(0)
+        try:
+            _lock(fh)
+        except OSError:
+            return True
+        _unlock(fh)
+    return False
+
+
+def _is_running() -> int:
+    running = agent_running(cfg.local_app_dir() / "agent.lock")
+    print("agent running" if running else "agent not running")
+    return 0 if running else 1
+
+
 @dataclass
 class Runtime:
     ctx: AgentContext
@@ -123,7 +148,9 @@ def build_runtime(config: AgentConfig, secrets: Secrets) -> Runtime:
     ctx = AgentContext(
         client=config.client, pm=PmSource(pm_connect(config, secrets.pm_password, tls)), ehr=EhrSource(db),
         attachments_root=config.attachments_root, manifest_file=config.manifest_file, uploader=Uploader(s3, config.bucket),
-        work_dir=config.work_dir, window=config.window, now=datetime.now,
+        work_dir=config.work_dir, window=config.window, now=datetime.now, started=datetime.now(),
+        packs=PackStore(s3, config.bucket, config.client, config.state_dir / "query-packs",
+                        query_pack.parse_key(secrets.query_pack_key)) if secrets.query_pack_key else None,
     )
     return Runtime(ctx, sqs, db.close)
 
@@ -195,16 +222,24 @@ def _check(config_path: Path, secrets_path: Path) -> int:
     return 0 if all(results) else 1
 
 
-def _setup_logging(state_dir: Path) -> logging.Handler:
+def _setup_logging(state_dir: Path) -> list[logging.Handler]:
+    """agent.log always; the same lines on the console when there is one (started by hand in a terminal - the scheduled
+    task runs pythonw, which has no console)."""
     state_dir.mkdir(parents=True, exist_ok=True)
     handler = RotatingFileHandler(state_dir / "agent.log", maxBytes=LOG_BYTES, backupCount=LOG_BACKUPS, encoding="utf-8")
     handler.setFormatter(logging.Formatter(LOG_FORMAT))
+    handlers: list[logging.Handler] = [handler]
+    if sys.stderr is not None and sys.stderr.isatty():
+        console = logging.StreamHandler(sys.stderr)
+        console.setFormatter(logging.Formatter(CONSOLE_FORMAT, "%H:%M:%S"))
+        handlers.append(console)
     root = logging.getLogger()
-    root.addHandler(handler)
+    for item in handlers:
+        root.addHandler(item)
     root.setLevel(logging.INFO)
-    for noisy in ("botocore", "boto3", "urllib3"):
+    for noisy in ("botocore", "boto3", "urllib3", "pytds"):      # pytds logs SQL text at INFO
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    return handler
+    return handlers
 
 
 def _run(config_path: Path, secrets_path: Path) -> int:
@@ -220,12 +255,13 @@ def _run(config_path: Path, secrets_path: Path) -> int:
         return 1
     try:
         with single_instance(config.state_dir / "agent.lock"):
-            handler = _setup_logging(config.state_dir)
+            handlers = _setup_logging(config.state_dir)
             try:
                 return _serve(config, secrets, stop_file)
             finally:
-                logging.getLogger().removeHandler(handler)
-                handler.close()
+                for handler in handlers:
+                    logging.getLogger().removeHandler(handler)
+                    handler.close()
     except AlreadyRunning:
         print("Agent not started: another agent is already running for this user.", file=sys.stderr)
         return 1
@@ -237,16 +273,24 @@ def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path) -> int:
     except Exception as exc:  # noqa: BLE001 - e.g. ImportError for a missing package; class name / code only
         log.error("agent_not_started code=%s", error_code(exc))
         return 2
-    log.info("agent_started client=%s", config.client)
+    log.info("agent_started client=%s bucket=%s pm=%s/%s pm_login=%s ehr=%s window=%s-%s version=%d", config.client,
+             config.bucket, config.pm_server, config.pm_database, "windows" if config.pm_windows_auth else "sql",
+             config.ehr_tns_alias, f"{config.window[0]:%H:%M}", f"{config.window[1]:%H:%M}", AGENT_VERSION)
+    log.info("log_file=%s stop_with=4_stop.cmd", config.state_dir / "agent.log")
+    status = tray.TrayStatus(AGENT_VERSION)
+    icon = tray.start_tray(status, on_open_logs=lambda: os.startfile(config.state_dir),
+                           on_stop=stop_file.touch)
     try:
-        queue = SqsQueue(runtime.sqs, config.command_queue_url, config.result_queue_url)
-        run_forever(queue, Journal(config.state_dir / "journal.jsonl"), runtime.ctx, REGISTRY, stop=stop_file.exists)
+        queue = tray.TrackedQueue(SqsQueue(runtime.sqs, config.command_queue_url, config.result_queue_url), status)
+        run_forever(queue, Journal(config.state_dir / "journal.jsonl"), runtime.ctx, tray.tracked_registry(REGISTRY, status),
+                    stop=stop_file.exists)
         log.info("agent_stopped reason=STOP")
         return 0
     except Exception as exc:  # noqa: BLE001 - logged by class name only (driver messages can quote data)
         log.error("agent_stopped code=%s", error_code(exc))
         return 1
     finally:
+        icon.close()
         runtime.close()
 
 
@@ -259,7 +303,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("--config", type=Path, default=Path("agent_config.json"))
         sub.add_argument("--secrets", type=Path, default=cfg.default_secrets_path())
+    commands.add_parser("is-running", help="exit 0 while an agent of this user is running, 1 otherwise")
     args = parser.parse_args(argv)
+    if args.command == "is-running":
+        return _is_running()
     return {"check": _check, "run": _run}[args.command](args.config, args.secrets)
 
 

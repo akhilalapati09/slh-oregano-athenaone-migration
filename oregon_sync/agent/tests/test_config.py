@@ -219,3 +219,25 @@ def test_secrets_without_pm_password_only_when_windows_auth(tmp_path):
         with pytest.raises(ConfigError) as err:
             cfg.load_secrets(_secrets(tmp_path, required_text))
         assert (err.value.code, err.value.key) == (code, "PM_PASSWORD")
+
+
+# ---------- optional QUERY_PACK_KEY (run_report)
+PACK_KEY = "ab" * 32
+
+
+def test_query_pack_key_is_optional(tmp_path):
+    assert cfg.load_secrets(_secrets(tmp_path, _secrets_text())).query_pack_key == ""
+    assert cfg.load_secrets(_secrets(tmp_path, _secrets_text(QUERY_PACK_KEY=""))).query_pack_key == ""   # empty = not set
+
+
+def test_query_pack_key_loaded_and_never_shown(tmp_path):
+    secrets = cfg.load_secrets(_secrets(tmp_path, _secrets_text(QUERY_PACK_KEY=PACK_KEY)))
+    assert secrets.query_pack_key == PACK_KEY and PACK_KEY not in repr(secrets)
+
+
+@pytest.mark.parametrize("value", ["zz" * 32, "ab" * 31, "ab" * 33])
+def test_query_pack_key_must_be_64_hex_characters(tmp_path, value):
+    with pytest.raises(cfg.ConfigError) as err:
+        cfg.load_secrets(_secrets(tmp_path, _secrets_text(QUERY_PACK_KEY=value)))
+    assert (err.value.code, err.value.key) == ("SECRETS_BAD_VALUE", "QUERY_PACK_KEY")
+    assert value[:8] not in str(err.value)

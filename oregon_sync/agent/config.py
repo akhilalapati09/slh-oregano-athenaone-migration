@@ -5,9 +5,9 @@
     tls = pm_tls(config, openssl_available=True)             # True: connect to PM with TLS (pm_cafile); False: plain
 
 The config rejects any key that looks like a secret (secret | password | key_id) and any unknown key. The secrets file holds
-exactly AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, PM_PASSWORD and EHR_PASSWORD ('#' comments and blank lines allowed, one
-pair of surrounding quotes stripped). ConfigError carries a code and a key NAME (or line number) only - never a value - and
-Secrets never shows its values in repr/str."""
+exactly AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, PM_PASSWORD and EHR_PASSWORD, plus the optional QUERY_PACK_KEY ('#'
+comments and blank lines allowed, one pair of surrounding quotes stripped). ConfigError carries a code and a key NAME (or
+line number) only - never a value - and Secrets never shows its values in repr/str."""
 from __future__ import annotations
 
 import json
@@ -22,6 +22,7 @@ from oregon_sync.common import keys
 
 SECRET_KEY = re.compile(r"secret|password|key_id", re.IGNORECASE)
 SECRET_NAMES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD")
+OPTIONAL_SECRET_NAMES = ("QUERY_PACK_KEY",)   # run_report only: 64 hex characters; missing or empty = run_report refused
 REQUIRED = ("client", "region", "bucket", "command_queue_url", "result_queue_url", "pm_server", "pm_database",
             "ehr_tns_alias")
 # pm_user (SQL Server login) or pm_windows_auth true (log in as the Windows account that runs the agent): exactly one
@@ -68,6 +69,7 @@ class Secrets:
     aws_secret_access_key: str = field(repr=False)
     pm_password: str = field(repr=False)
     ehr_password: str = field(repr=False)
+    query_pack_key: str = field(default="", repr=False)
 
 
 def local_app_dir() -> Path:
@@ -213,7 +215,7 @@ def load_secrets(path: Path, pm_password_required: bool = True) -> Secrets:
         name = name.strip()
         if not sep or not name:
             raise ConfigError("SECRETS_BAD_LINE", f"line {number}")
-        if name not in SECRET_NAMES:
+        if name not in SECRET_NAMES + OPTIONAL_SECRET_NAMES:
             raise ConfigError("SECRETS_UNKNOWN_KEY", f"line {number}")  # the name could be a pasted secret fragment
         if name in values:
             raise ConfigError("SECRETS_DUPLICATE_KEY", name)
@@ -226,4 +228,7 @@ def load_secrets(path: Path, pm_password_required: bool = True) -> Secrets:
             raise ConfigError("SECRETS_MISSING_KEY", name)
         if not values[name]:
             raise ConfigError("SECRETS_EMPTY_VALUE", name)
-    return Secrets(*(values[name] for name in SECRET_NAMES))
+    pack_key = values.get("QUERY_PACK_KEY", "")
+    if pack_key and not re.fullmatch(r"[0-9a-fA-F]{64}", pack_key):
+        raise ConfigError("SECRETS_BAD_VALUE", "QUERY_PACK_KEY")
+    return Secrets(*(values[name] for name in SECRET_NAMES), query_pack_key=pack_key)
