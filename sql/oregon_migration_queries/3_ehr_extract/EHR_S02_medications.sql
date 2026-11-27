@@ -1,7 +1,9 @@
 /* EHR_S02_medications.sql - SEGMENT 02: MEDICATION LIST.                                                       READ-ONLY.
    athena target : Medication import (Medication Specifications.xlsx).
    Source        : ML.MEDICATE.
-   Rules         : R1 current row only: XID = 1e35 AND CHANGE NOT IN (10,11,12,16) (filed in error / deleted pen).
+   Rules         : R1 current row: XID = 1e35 AND CHANGE NOT IN (10,11,12,16,26) (filed in error / deleted); plus REMOVED
+                      items: their last row (CHANGE 0) has no newer row (EHR_A11). Removed = never active and loaded as
+                      inactive (client answer D1, 2026-11-26); STOPREASON E (entry error) -> N.
                    R2 active (stop date empty or in the future) -> all; stopped -> all, any stop date
                       (full history - README D1, D2). Status 1 = active, 0 = inactive; Stop Date only for stopped medications.
                    R3 Medication ID / Concept Type: RxNorm (RXNORMIDENTIFIER) -> 'RxNorm_ID'; else 11-digit NDC
@@ -21,12 +23,13 @@ WITH link AS (
    WHERE e.EXTERNALSPACE = 1488220451000640 AND TRIM(e.EXTERNALID) = :pm_patient_id),
 pat AS (SELECT * FROM link WHERE ISPATIENT = 'Y' AND (NVL(PSTATUS, 'A') <> 'O' OR live_charts = 0)),
 med AS (
-  SELECT m.*, CASE WHEN m.STOPDATE IS NULL OR m.STOPDATE > SYSDATE THEN 1 ELSE 0 END AS is_active,
+  SELECT m.*, CASE WHEN m.CHANGE = 0 THEN 0 WHEN m.STOPDATE IS NULL OR m.STOPDATE > SYSDATE THEN 1 ELSE 0 END AS is_active,
          TRIM(m.RXNORMIDENTIFIER) AS rxnorm,
          CASE WHEN LENGTH(m.NDCLABPROD) = 9 AND LENGTH(m.NDCPACKAGE) = 2 THEN m.NDCLABPROD || m.NDCPACKAGE END AS ndc11
-    FROM ML.MEDICATE m
+    FROM ML.MEDICATE m LEFT JOIN ML.MEDICATE n ON n.MID = m.XID AND n.PID = m.PID
    WHERE m.PID IN (SELECT PID FROM pat)
-     AND m.XID = 1e35 AND m.CHANGE NOT IN (10, 11, 12, 16))
+     AND ((m.XID = 1e35 AND m.CHANGE NOT IN (10, 11, 12, 16, 26))
+          OR (m.CHANGE = 0 AND m.XID <> 1e35 AND n.MID IS NULL)))
 SELECT /*csv*/
   'Legacy Patient ID' AS "Record Number Category 1", pat.pm_patient_id AS "Client Record Number 1",
   pat.LASTNAME AS "Last Name", pat.FIRSTNAME AS "First Name",
@@ -37,7 +40,7 @@ SELECT /*csv*/
   SUBSTR(NVL(med.INSTRUCTIONS, med.DOSESTRING), 1, 4000)         AS "Sig",
   CAST(NULL AS VARCHAR2(10))                                     AS "Fill Date",
   TO_CHAR(med.STARTDATE, 'MM/DD/YYYY')                           AS "Start Date",
-  CASE WHEN med.is_active = 0 THEN TO_CHAR(med.STOPDATE, 'MM/DD/YYYY') END AS "Stop Date",
+  CASE WHEN med.is_active = 0 AND med.STOPDATE <= SYSDATE THEN TO_CHAR(med.STOPDATE, 'MM/DD/YYYY') END AS "Stop Date",
   CAST(NULL AS VARCHAR2(50))                                     AS "Stop Reason",
   med.is_active                                                  AS "Status",
   SUBSTR(med.COMMENTS, 1, 4000)                                  AS "Note",
@@ -48,8 +51,10 @@ SELECT /*csv*/
   TRIM(su.LASTNAME || ', ' || su.FIRSTNAME) AS src_signed_by,
   TO_CHAR(med.DB_CREATE_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_created,
   TO_CHAR(med.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
-  CASE WHEN med.MEDCATEGORY = 'N' OR NVL(med.rxnorm, med.ndc11) IS NULL THEN 'N' ELSE 'Y' END AS include_flag,
-  CASE WHEN med.MEDCATEGORY = 'N' THEN 'supply / equipment - Notesfield MEDICATIONLIST'
+  CASE WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'N'
+       WHEN med.MEDCATEGORY = 'N' OR NVL(med.rxnorm, med.ndc11) IS NULL THEN 'N' ELSE 'Y' END AS include_flag,
+  CASE WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'removed - entered in error'
+       WHEN med.MEDCATEGORY = 'N' THEN 'supply / equipment - Notesfield MEDICATIONLIST'
        WHEN NVL(med.rxnorm, med.ndc11) IS NULL THEN 'uncoded - Notesfield MEDICATIONLIST' END AS exclude_reason
 FROM med
 JOIN pat ON pat.PID = med.PID

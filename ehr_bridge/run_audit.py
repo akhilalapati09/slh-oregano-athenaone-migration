@@ -1,9 +1,9 @@
-"""Runs EHR audit queries (sql/oregon_migration_queries/4_ehr_audit, EHR_A0..A8) on ONA0067 and writes one CSV per query
+"""Runs EHR audit queries (sql/oregon_migration_queries/4_ehr_audit, EHR_A0..A12) on ONA0067 and writes one CSV per query
 to the reports folder. READ-ONLY. The audit queries return aggregates only (counts, location / ID-space / sender names,
 clinical terms seen in >= 5 patients) - no patient values - so the CSVs can be shared for the client sign-off.
 
     py app\\run_audit.py A6                  (one audit)          py app\\run_audit.py A1 A4 A6   (several)
-    py app\\run_audit.py all                 (A0-A8; A2, A3, A5, A7, A8, A6 query E read all of DOCUMENT / OBS - after hours)
+    py app\\run_audit.py all                 (A0-A12; A2, A3, A5, A7-A11, A6 query E read whole tables - after hours)
 Options: --out DIR (default: reports next to the package)."""
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def audit_files(codes: list[str]) -> list[Path]:
 
 def main(argv: list[str] | None = None, connect=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("audits", nargs="+", help="A0..A8, or all")
+    ap.add_argument("audits", nargs="+", help="A0..A12, or all")
     ap.add_argument("--out", default=str(st.PACK.parent / "reports"))
     ap.add_argument("--os-auth", action="store_true", help="log in with the Windows account (no password prompt)")
     a = ap.parse_args(argv)

@@ -402,6 +402,11 @@ class AwsFacade:
         (self.ec2.start_instances if start else self.ec2.stop_instances)(InstanceIds=[iid])
 
 
+def show_bar_widget(bar, detail) -> None:
+    """Show a stage's progress bar under its detail line (the speed line below it may be hidden, so it is no anchor)."""
+    bar.pack(fill="x", pady=(6, 2), after=detail)
+
+
 def collect(aws: AwsFacade, stack: str) -> Snapshot:
     snap = Snapshot(taken=datetime.now().strftime("%H:%M:%S"))
     try:
@@ -542,7 +547,7 @@ class MonitorApp(tk.Tk):
         self.minsize(1040, 680)
         self._style()
         self._build()
-        self.after(200, lambda: self._spawn(self.aws.migration_stacks, self._on_stacks))
+        self.after(200, self._load_stacks)
         self.after(300, self._drain)
 
     # ---------- settings (non-secret, per stack)
@@ -1792,9 +1797,13 @@ class MonitorApp(tk.Tk):
         finally:
             self.after(300, self._drain)
 
+    def _load_stacks(self) -> None:
+        self._spawn(self.aws.migration_stacks, self._on_stacks)
+
     def _on_stacks(self, stacks, err) -> None:
-        if err:
-            self.status.set(f"Error listing client boxes: {err}")
+        if err:                                         # e.g. no network yet: try again, else the box name stays empty
+            self.status.set(f"Error listing client boxes: {err} - retrying in 15 s")
+            self.after(15000, self._load_stacks)
             return
         self.stack_box["values"] = stacks or []
         if stacks:
@@ -2250,7 +2259,7 @@ class MonitorApp(tk.Tk):
                 bar.pack_forget()
             else:
                 if not bar.winfo_ismapped():
-                    bar.pack(fill="x", pady=(6, 2), before=speed)
+                    show_bar_widget(bar, detail)
                 if fr is None:
                     if str(bar.cget("mode")) != "indeterminate":
                         bar.config(mode="indeterminate")

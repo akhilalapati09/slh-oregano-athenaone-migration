@@ -200,3 +200,76 @@ def test_queries_avoid_syntax_newer_than_oracle_11g():
         for stmt in st.statements(f.read_text(encoding="utf-8")):
             hit = syntax_newer_than_11g(stmt)
             assert not hit, f"{f.name}: '{hit}' is not Oracle 11g syntax"
+
+
+def test_code_filters_match_the_values_the_database_really_holds():
+    """2026-11-25 (EHR_A6): IMMUNIZATION.INACTIVE is N / Y, not 0 / 1; problem qualifiers are mixed case ('Fh of')."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        for f in sorted((st.PACK / folder).glob("EHR_S0*.sql")):
+            sql = re.sub(r"/[*].*?[*]/", "", f.read_text(encoding="utf-8"), flags=re.S)
+            assert not re.search(r"\b\w+[.]QUALIFIER\s*(=|<>|IN\b|NOT IN\b)", sql), f.name     # only UPPER(TRIM(...)) is compared
+        s04 = (st.PACK / folder / "EHR_S04_immunizations.sql").read_text(encoding="utf-8")
+        assert "NVL(i.INACTIVE, 'N') IN ('N', '0')" in s04 and "NVL(i.WASGIVEN, '-') <> 'Y'" in s04
+
+
+def test_medications_leave_out_deleted_and_filed_in_error_rows():
+    """2026-11-25 (EHR_A9): MEDICATE.CHANGE also holds 26 (= 16 deleted + 10 filed in error), not in the dictionary."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        sql = (st.PACK / folder / "EHR_S02_medications.sql").read_text(encoding="utf-8")
+        assert "m.CHANGE NOT IN (10, 11, 12, 16, 26))" in sql
+
+
+def test_current_row_audit_is_counts_only_and_reads_current_rows():
+    sql = (st.PACK / "4_ehr_audit" / "EHR_A10_current_rows_allergies.sql").read_text(encoding="utf-8")
+    stmts = st.statements(sql)
+    assert len(stmts) == 3
+    for s in stmts:
+        assert "XID = 1e35" in s and "GROUP BY" in s and not st.binds(s), s[:60]
+    assert "HAVING COUNT(DISTINCT" in stmts[2] and ">= 11" in stmts[2]              # no rare free text
+    assert not re.search(r"LASTNAME|FIRSTNAME|DATEOFBIRTH|PATIENTID|EXTERNALID(?!SPACE)", " ".join(stmts))
+
+
+def test_removed_items_audit_is_counts_only():
+    sql = (st.PACK / "4_ehr_audit" / "EHR_A11_removed_items.sql").read_text(encoding="utf-8")
+    stmts = st.statements(sql)
+    assert len(stmts) == 3
+    for s in stmts:
+        assert "GROUP BY" in s and not st.binds(s) and s.count("UNION ALL") == 2, s[:60]
+        head = s[s.index("/*csv*/") if "/*csv*/" in s else s.upper().index("SELECT"):]
+        assert "COUNT(" in head
+    assert not re.search(r"LASTNAME|FIRSTNAME|DATEOFBIRTH|PATIENTID|EXTERNALID\b", " ".join(stmts))
+
+
+@pytest.mark.parametrize("name,table,key", [("EHR_S01_problems.sql", "PROBLEM", "SPRID"),
+                                            ("EHR_S03_allergies.sql", "ALLERGY", "AID")])
+def test_removed_items_are_returned_but_held_for_the_client(name, table, key):
+    """2026-11-25 (EHR_A11): a removed item ends on a CHANGE 0 row that has no newer row, so the current-row rule missed
+    868,960 medications, 87,293 problems and 8,836 allergies. They come back inactive, include_flag ASK (README D2)."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        sql = re.sub(r"/[*].*?[*]/", "", (st.PACK / folder / name).read_text(encoding="utf-8"), flags=re.S)
+        assert re.search(rf"LEFT JOIN ML[.]{table} n ON n[.]{key} = \w+[.]XID AND n[.]PID = \w+[.]PID", sql), name
+        assert re.search(rf"\w+[.]CHANGE = 0 AND \w+[.]XID <> 1e35 AND n[.]{key} IS NULL", sql), name
+        assert re.search(r"CASE WHEN \w+[.]CHANGE = 0 THEN 0 WHEN \w+[.]STOPDATE IS NULL", sql), name      # never active
+        assert re.search(r"CHANGE = 0 THEN 'ASK'", sql), name
+        assert "removed from the list - waiting for client decision" in sql, name
+        assert "STOPDATE <= SYSDATE THEN TO_CHAR(" in sql, name                                # no year 4700 stop date
+
+
+def test_appointment_audit_is_counts_only():
+    sql = (st.PACK / "4_ehr_audit" / "EHR_A12_appointments.sql").read_text(encoding="utf-8")
+    stmts = st.statements(sql)
+    assert len(stmts) == 4
+    for s in stmts:
+        assert "GROUP BY" in s and not st.binds(s) and ("APPTSTATUS = 0" in s or "TASKCLASS IN (8, 18)" in s)
+    assert "HAVING COUNT(DISTINCT t.PID) >= 11" in stmts[3]
+    assert not re.search(r"PATIENT_NAME|COMMENTS|REASON|LASTNAME|FIRSTNAME|LOGINNAME|[.]EXTERNALID", " ".join(stmts))
+
+
+def test_removed_medications_load_as_inactive():
+    """2026-11-26 client answer D1: removed medications migrate (inactive). Entry errors and uncoded ones stay N."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        sql = re.sub(r"/[*].*?[*]/", "", (st.PACK / folder / "EHR_S02_medications.sql").read_text(encoding="utf-8"), flags=re.S)
+        assert re.search(r"m[.]CHANGE = 0 AND m[.]XID <> 1e35 AND n[.]MID IS NULL", sql)
+        assert "CASE WHEN m.CHANGE = 0 THEN 0 WHEN m.STOPDATE IS NULL" in sql                      # never active
+        assert "'ASK'" not in sql and "waiting for client decision" not in sql
+        assert "CASE WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'N'\n       WHEN med.MEDCATEGORY = 'N'" in sql

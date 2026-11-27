@@ -8,7 +8,9 @@ extract, assembled from the real sources so it can never drift from what was rev
       1_test_queries.cmd           counts-only test of every query on sample patients (report safe to share)
       2_extract_by_person.cmd      version 1: CSVs for the patients in a PM PatientId list (pm_ids.txt)
       3_extract_all_patients.cmd   version 2: CSVs for every PM-linked patient (no person condition)
-      4_run_audits.cmd             audit queries A0-A8 -> CSVs in reports (aggregates only, safe to share)
+      4_run_audits.cmd             audit queries A0-A12 -> CSVs in reports (aggregates only, safe to share)
+      5_test_file_access.cmd       checks that the document files on the shares can be read (counts only, safe to share)
+      6_match_appointments.cmd     compares the future appointments of PM and the EHR (counts only, safe to share)
       app/                         segment_test.py, clinical_extract.py, run_audit.py
       queries/                     the full query pack (PM + EHR, both versions, audits, sign-off README)
       MANIFEST.txt                 build time + sha256 of every file (proves what was delivered)
@@ -28,7 +30,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 QUERIES = ROOT / "sql" / "oregon_migration_queries"
 NAME = "oregon_ehr_extract"
-APP_FILES = ("segment_test.py", "clinical_extract.py", "run_audit.py")
+APP_FILES = ("segment_test.py", "clinical_extract.py", "run_audit.py", "file_access_test.py", "match_appointments.py")
 SKIP = {"__pycache__", ".pytest_cache"}
 
 SETUP_CMD = r"""@echo off
@@ -90,6 +92,23 @@ if "%~1"=="" (
 pause
 """
 
+FILE_ACCESS_CMD = r"""@echo off
+rem Checks that this Windows account can READ the document files athenaFlow points at (sample, counts only - safe to share).
+rem Read-only: reads the first 8 bytes of each sampled file, copies nothing. Run after hours.
+cd /d "%~dp0"
+py app\file_access_test.py %*
+pause
+"""
+
+MATCH_CMD = r"""@echo off
+rem Compares the future appointments of PM and the EHR (counts only - safe to share). Read-only. Windows login to PM.
+cd /d "%~dp0"
+set CFG=%~1
+if "%CFG%"=="" set /p CFG=Full path of the sync agent agent_config.json: 
+py app\match_appointments.py --config "%CFG%"
+pause
+"""
+
 README = """# Oregon - clinical extract package (athenaFlow EHR on ONA0067)
 
 Read-only. Runs the clinical queries signed off in `queries/README_clinical_signoff.md` and writes one CSV per query.
@@ -139,7 +158,8 @@ Output: `%USERPROFILE%\\oregon_extract\\run_<date_time>\\` - one CSV per query (
 | `app/run_audit.py` | audit queries to CSV (step 4) |
 | `queries/3_ehr_extract/` | version 1 queries (by person, `:pm_patient_id`) - also runnable one patient at a time in SQL Developer |
 | `queries/3_ehr_extract_all_patients/` | version 2 queries (no person condition) - generated from version 1 |
-| `queries/4_ehr_audit/` | audit queries A0-A5 (counts / location worksheet) |
+| `app/file_access_test.py` | can the document files on the shares be read? (counts only) |
+| `queries/4_ehr_audit/` | audit queries A0-A12 (counts / location worksheet) |
 | `queries/1_pm_extract/`, `queries/2_pm_audit/` | PM database queries (SSMS) incl. `PM_E04` patient list |
 | `queries/README_clinical_signoff.md` | scope, rules, document mapping, audit gates, client decisions |
 """
@@ -169,7 +189,8 @@ def build(dist: Path, today: str | None = None) -> tuple[Path, Path]:
         shutil.copy2(src, dst)
     generated = {"setup.cmd": SETUP_CMD, "1_test_queries.cmd": TEST_CMD, "2_extract_by_person.cmd": BY_PERSON_CMD,
                  "3_extract_all_patients.cmd": ALL_CMD,
-                 "4_run_audits.cmd": AUDIT_CMD, "README.md": README.format(built=built)}
+                 "4_run_audits.cmd": AUDIT_CMD, "5_test_file_access.cmd": FILE_ACCESS_CMD,
+                 "6_match_appointments.cmd": MATCH_CMD, "README.md": README.format(built=built)}
     for rel, text in generated.items():
         newline = "\r\n" if rel.endswith(".cmd") else "\n"     # cmd.exe needs CRLF
         (target / rel).write_text(text, encoding="utf-8", newline=newline)

@@ -23,12 +23,21 @@ def statements(sql: str) -> list[str]:
 def test_documents_are_owned_through_the_user_allowlist_not_the_location():
     for folder in (SEG, ALL):
         sql = text(folder / "EHR_S09_documents_index.sql")
-        assert "SELECT PVID FROM ML.USR WHERE PVID IN (-1))" in sql                    # placeholder until A7 is signed off
+        assert "SELECT PVID FROM ML.USR WHERE PVID IN (NULL))" in sql                  # placeholder until A7 is signed off
         assert "LEFT JOIN ona ow      ON ow.PVID = d.USRID" in sql                     # owner = responsible user
         assert "LEFT JOIN ona sg      ON sg.PVID = d.PUBUSER" in sql                   # signer
         assert "START WITH LOCID IN (-1)" not in sql and "location_owned" not in sql
         assert "WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'N'" in sql
         assert "THEN 'document not owned or signed by a practice user'" in sql
+
+
+def test_placeholders_can_never_match_a_row():
+    """2026-11-25: users -1, -2 and -3 are real active users in this EHR, so the old placeholder IN (-1) was a signed-off list
+    of one system user and left out almost every document. IN (NULL) is never true in Oracle."""
+    for folder in (SEG, ALL, AUDIT):
+        for f in folder.glob("*.sql"):
+            code = " ".join(statements(text(f)))
+            assert not re.search(r"IN\s*\(\s*-\d", code), f.name
 
 
 def test_documents_report_which_condition_made_them_ours():

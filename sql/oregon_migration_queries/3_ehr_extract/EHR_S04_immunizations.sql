@@ -1,8 +1,10 @@
 /* EHR_S04_immunizations.sql - SEGMENT 04: IMMUNIZATIONS.                                                       READ-ONLY.
    athena target : Immunization import (Immunization Specifications.xlsx).
    Source        : ML.IMMUNIZATION (+ ML.USR for the vaccinator name).
-   Rules         : R1 live rows only: INACTIVE = '0' (1 = superseded history row or removed), FILEDINERROR <> 'Y'.
-                   R2 given doses only: WASGIVEN <> 'N' (refused / not given are not migrated - README D6).
+   Rules         : R1 live rows only: INACTIVE 'N' (the dictionary says 0 / 1, the database holds N / Y; both accepted;
+                      Y / 1 = superseded history row or removed), FILEDINERROR <> 'Y'.
+                   R2 WASGIVEN 'Y' -> structured; 'N' (refused / not given) -> Notesfield (README D6); any other value (the
+                      database also holds 'U') -> include_flag N for review: never recorded as a given dose.
                    R3 lifetime history (full history - README D1, D6).
                    R4 Genus ID = CVX code, Concept Type 'CVX'. No CVX -> include_flag N (Notesfield VACCINELIST).
                    R5 Patient-reported (HISTORICAL = 'Y') doses kept; flagged in src_historical.
@@ -45,8 +47,9 @@ SELECT /*csv*/
   TO_CHAR(i.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
   TO_CHAR(i.SIGNEDDATE, 'MM/DD/YYYY') AS src_signed_date,
   i.WASGIVEN AS src_was_given,
-  CASE WHEN i.WASGIVEN = 'N' OR TRIM(i.CVXCODE) IS NULL THEN 'N' ELSE 'Y' END AS include_flag,
+  CASE WHEN NVL(i.WASGIVEN, '-') <> 'Y' OR TRIM(i.CVXCODE) IS NULL THEN 'N' ELSE 'Y' END AS include_flag,
   CASE WHEN i.WASGIVEN = 'N' THEN 'not given / declined - Notesfield VACCINELIST'
+       WHEN NVL(i.WASGIVEN, '-') <> 'Y' THEN 'given status unknown - review'
        WHEN TRIM(i.CVXCODE) IS NULL THEN 'no CVX code - Notesfield VACCINELIST' END AS exclude_reason
 FROM ML.IMMUNIZATION i
 JOIN pat ON pat.PID = i.PID
@@ -54,6 +57,6 @@ LEFT JOIN ML.USR u ON u.PVID = i.ADMINISTEREDBYPVID
 LEFT JOIN ML.DOCUMENT sd ON sd.SDID = i.SDID
 LEFT JOIN ML.LOCREG sl  ON sl.LOCID = sd.LOCOFCARE
 LEFT JOIN ML.USR su     ON su.PVID = i.SIGNEDBYPVID
-WHERE NVL(i.INACTIVE, '0') = '0'
+WHERE NVL(i.INACTIVE, 'N') IN ('N', '0')
   AND NVL(i.FILEDINERROR, 'N') <> 'Y'
 ORDER BY pat.ehr_mrn, i.ADMINISTEREDDATE;

@@ -43,3 +43,10 @@ def test_a_failing_query_is_reported_and_the_rest_still_run(tmp_path, monkeypatc
     out = capsys.readouterr().out
     assert "[ERROR] EHR_A6_history_sources_B: ORA-00942" in out and "4 OK, 1 ERROR" in out
     assert "pw-secret" not in out
+
+
+def test_storage_location_query_never_returns_more_than_the_server_or_share():
+    """2026-11-25: 'http://server\folder\file' came back whole, with a patient name and date of birth in the file name."""
+    sql = (ra.AUDIT_DIR / "EHR_A8_document_file_types.sql").read_text(encoding="utf-8")
+    assert "[^/]+')" not in sql                                        # the pattern that ran to the end of the path
+    assert "[A-Za-z0-9.:_-]+" in sql and "REPLACE(TRIM(x.MONIKER), '/', CHR(92))" in sql

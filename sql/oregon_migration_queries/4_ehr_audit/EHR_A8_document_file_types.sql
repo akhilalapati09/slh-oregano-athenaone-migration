@@ -48,12 +48,15 @@ SELECT /*csv*/ NVL(dt.DESCRIPTION, 'type ' || d.DOCTYPE) AS document_type,
  GROUP BY NVL(dt.DESCRIPTION, 'type ' || d.DOCTYPE)
  ORDER BY images DESC;
 
--- Query D. WHERE the attached files are stored: storage root of each file reference (server and share, or drive and top
--- folder, or web address) - never the rest of the path or the file name. CHR(92) is the backslash character.
+-- Query D. WHERE the attached files are stored: storage root of each file reference (server and share, drive, or web
+-- server) - never the rest of the path or the file name, which can hold a patient name and date of birth. Web addresses
+-- stop at the first character that is not part of a server name, '/' in a network path counts as a backslash, and a
+-- drive's top folder is shown only for the standard Windows folders. CHR(92) is the backslash character.
 -- A reference in a shape not listed here is shown only by its first 3 characters and its length.
 WITH pats AS (SELECT /*+ MATERIALIZE */ DISTINCT INTERNALID AS pid FROM ML.EXTID WHERE EXTERNALSPACE = 1488220451000640),
 refs AS (
-  SELECT x.DOCID, TRIM(x.MONIKER) AS m, TO_CHAR(d.DB_CREATE_DATE, 'YYYY') AS yr
+  SELECT x.DOCID, REGEXP_REPLACE(TRIM(x.MONIKER), '://[^/@]*@', '://') AS m0,
+         REPLACE(TRIM(x.MONIKER), '/', CHR(92)) AS m, TO_CHAR(d.DB_CREATE_DATE, 'YYYY') AS yr
     FROM ML.EXTREFERENCES x
     JOIN ML.DOCUMENT d ON d.SDID = x.DOCID
     JOIN pats p ON p.pid = d.PID)
@@ -61,13 +64,15 @@ SELECT /*csv*/ r.storage_root, r.file_extension, COUNT(*) AS attached_files, COU
        MIN(r.yr) AS first_year, MAX(r.yr) AS last_year
   FROM (SELECT DOCID, yr,
                CASE WHEN m IS NULL THEN '<no reference>'
-                    WHEN REGEXP_LIKE(m, '^[A-Za-z]+://') THEN LOWER(REGEXP_SUBSTR(m, '^[A-Za-z]+://[^/]+'))
+                    WHEN REGEXP_LIKE(m0, '^[A-Za-z]{2,}://')
+                      THEN LOWER(NVL(REGEXP_SUBSTR(m0, '^[A-Za-z]{2,}://[A-Za-z0-9.:_-]+'), '<web address>'))
                     WHEN SUBSTR(m, 1, 2) = CHR(92) || CHR(92) AND INSTR(m, CHR(92), 1, 4) > 0
                       THEN UPPER(SUBSTR(m, 1, INSTR(m, CHR(92), 1, 4) - 1))                  -- two backslashes, server, share
                     WHEN SUBSTR(m, 1, 2) = CHR(92) || CHR(92) AND INSTR(m, CHR(92), 1, 3) > 0
                       THEN UPPER(SUBSTR(m, 1, INSTR(m, CHR(92), 1, 3) - 1))                  -- two backslashes, server
-                    WHEN SUBSTR(m, 2, 2) = ':' || CHR(92) AND INSTR(m, CHR(92), 1, 2) > 0
-                      THEN UPPER(SUBSTR(m, 1, INSTR(m, CHR(92), 1, 2) - 1))                  -- drive and top folder
+                    WHEN UPPER(REGEXP_SUBSTR(m, '[^' || CHR(92) || ']+', 1, 2)) IN ('PROGRAM FILES', 'PROGRAM FILES (X86)',
+                         'USERS', 'DOCUMENTS AND SETTINGS', 'WINDOWS') AND SUBSTR(m, 2, 2) = ':' || CHR(92)
+                      THEN UPPER(SUBSTR(m, 1, INSTR(m, CHR(92), 1, 2) - 1))                  -- drive and Windows folder
                     WHEN SUBSTR(m, 2, 1) = ':' THEN UPPER(SUBSTR(m, 1, 2))                   -- drive only
                     ELSE '<starts with ' || SUBSTR(m, 1, 3) || ', ' || LENGTH(m) || ' characters>' END AS storage_root,
                NVL(LOWER(REGEXP_SUBSTR(m, '[.]([A-Za-z0-9]{1,5})$', 1, 1, NULL, 1)), '<no extension>') AS file_extension

@@ -154,7 +154,7 @@ def segment_files(directory: Path, segments: list[str]) -> list[Path]:
 def _job(f: Path, stmts: list[str], i: int, **kw) -> dict:
     suffix = "" if len(stmts) == 1 else "_" + "ABCDEFGH"[i]
     return {"key": f"{f.stem}{suffix}", "file": f.name, "sha256": hashlib.sha256(f.read_bytes()).hexdigest()[:16],
-            "placeholder_allowlist": "PVID IN (-1)" in stmts[i], **kw}
+            "placeholder_allowlist": "PVID IN (NULL)" in stmts[i], **kw}
 
 
 def query_jobs(files: list[Path]) -> list[dict]:
@@ -419,7 +419,7 @@ def main(argv: list[str] | None = None, connect=None) -> int:
             kind = "all patients" if j["stream"] else "per patient" if j["per_patient"] else "lookup"
             log(f"query {j['key']} ({j['file']} sha256 {j['sha256']}) {kind}")
             if j["placeholder_allowlist"]:
-                log(f"  NOTE {j['key']}: user allowlist not signed off yet (ona CTE = -1) - no document excluded by ownership")
+                log(f"  NOTE {j['key']}: user allowlist not signed off yet (ona CTE = NULL) - no document excluded by ownership")
         db = Db(st.ask_password(a.os_auth, f"Password for {st.DB_USER} (not shown, not saved): "), connect)
         failed = []
         try:

@@ -1,4 +1,4 @@
-# Oregano — athenaFlow EHR clinical extraction: segments for client sign-off
+# Oregon — athenaFlow EHR clinical extraction: segments for client sign-off
 
 What we will read from the athenaFlow EHR (Oracle, schema `ML`, read-only login `ONASMARTLINKS`) and load into athenaOne.
 Files used for this sign-off (full pack layout in [README.md](README.md)):
@@ -47,7 +47,7 @@ secure messages, results), and the chart lists that athena imports as structured
 |---|---|
 | Patient scope | Only PM patients **included by the PM migration** are requested (gate 1, section 6), and only EHR charts linked to that PM PatientId (ID space MIK-NEUROLOGY), `ISPATIENT = Y`. A duplicate chart marked obsolete (`PSTATUS O`) is skipped when the patient has a live chart. |
 | Patient match | Every athena file carries `Record Number Category 1 = Legacy Patient ID`, `Client Record Number 1 = PM PatientId`, plus last/first name, DOB, sex. Address/SSN/phone are not repeated (minimum necessary; the patient already exists from Demographicsmatch). |
-| Current version only | `PROBLEM`, `MEDICATE`, `ALLERGY`, `OBS` keep a change history; only the current row is read (`XID = 1e35`) and rows filed in error (`CHANGE 10/11/12`) are skipped. |
+| Current version only | `PROBLEM`, `MEDICATE`, `ALLERGY`, `OBS` keep a change history; only the current row is read (`XID = 1e35`) and rows filed in error (`CHANGE 10/11/12`) are skipped. Problems, medications and allergies REMOVED from the list (last row `CHANGE 0`, no newer row) are read too, as inactive, with include_flag ASK (D2). |
 | Window | **Full history - no date limit** (decision 2026-11-20, replaces the earlier 5-year window). |
 | Nothing silently dropped | Every clinical row is returned. Rows athena cannot take as structured data (uncoded, supplies, declined vaccines, unsigned / unmapped / other-organization documents) come back with `include_flag N` + the reason and where they go (Notesfield or review). Only true non-data is left out: rows filed / entered in error, deleted rows, and superseded old versions of an edited entry (the new version is its own row). |
 | Dates | `MM/DD/YYYY`; document date/time `MM/DD/YYYY HH24:MI` (EMR clinical date = microseconds since 01/01/1960). |
@@ -110,8 +110,13 @@ Any document type not in this table is reported as `UNMAPPED` and not loaded unt
 | `4_ehr_audit/EHR_A4_patient_linkage.sql` | Link completeness: PM IDs on 2+ charts, charts with 2+ PM IDs, merged charts, non-patients; **possibly missed patients** (EHR patients with recent notes but no PM link) by location |
 | `4_ehr_audit/EHR_A7_document_users.sql` | A: every user who owns or signed documents of our patients, with our share of that user's documents → **document-user allowlist worksheet** (client fills `ours_y_n`). B: our patients by home location (expected ALL / MASS; other rows = patients to move) |
 | `4_ehr_audit/EHR_A8_document_file_types.sql` | Document types x note format x status; attached files by file extension; images stored in the database - sizes the document migration |
+| `4_ehr_audit/EHR_A9_code_values.sql` | The real values of every code column the extract queries filter on (catches dictionary differences) |
+| `4_ehr_audit/EHR_A10_current_rows_allergies.sql` | Current rows only: stop reasons and edit states of problems, medications and allergies; how allergies are coded; names of allergies without an NDC (11 or more patients) |
+| `4_ehr_audit/EHR_A11_removed_items.sql` | Whether removed / stopped problems, medications and allergies are reached by the current-row rule, and which stop reason current rows carry on the row before |
+| `4_ehr_audit/EHR_A12_appointments.sql` | Future appointments in the EHR by appointment book and location (compare with `2_pm_audit/PM_A4_appointment_results.sql`) |
 | `4_ehr_audit/EHR_A5_restricted_and_external_docs.sql` | Restricted / sensitive charts; documents by origin, confidentiality type and external sender |
 | `2_pm_audit/PM_A1_facility_scope.sql` | PM database. P1 patients per PM facility (included / obsolete); P2 cross-facility visits (home vs visit facility); P3 every PM facility in use |
+| `2_pm_audit/PM_A3_id_spaces.sql` | PM database. N1 every external ID space and how many migrated patients have an ID in it; N2 migrated patients only in other spaces (possibly missed); N3 which spaces. Compare with `EHR_A1` |
 | `2_pm_audit/PM_A2_ehr_link.sql` | Migration database. L1 EHR chart link per facility (one / none / 2+); L2 crosswalk orphans, excluded, final extract scope |
 
 **Extraction log (per batch, in the v3 datalogs):** for every segment, rows read = included + excluded (by reason), plus
@@ -129,7 +134,7 @@ asks for, the same way the PM ETL balances source = included + excluded = output
 | # | Question | Our default in the queries |
 |---|---|---|
 | D1 | Clinical window | full history, all segments (no date limit) |
-| D2 | Inactive problems / stopped medications / inactive allergies | all of them, all years (inactive allergies load as athena Allergy Status 0) |
+| D2 | Inactive problems / stopped medications / inactive allergies | stopped items still on the list: all years. **Removed medications: load as inactive (client 2026-11-26).** **Open for problems and allergies: items REMOVED from the list** (2026-11-25 EHR_A11: 868,960 medications, 87,293 problems incl. 79,626 resolved and 1,227 ruled out, 8,836 allergies) come back inactive with include_flag ASK and are not loaded until decided |
 | D3 | Problem code | SNOMED when present, else ICD-10; uncoded → Notesfield PROBLEMLIST |
 | D4 | Medication stop reasons / supplies | stop reason kept as EMR code until mapped to athena's list; supplies & equipment → Notesfield MEDICATIONLIST |
 | D5 | Food / environmental allergies (no NDC) | Notesfield ALLERGY as text (athena import has no SNOMED allergy code type) |

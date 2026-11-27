@@ -106,7 +106,7 @@ Parameters:
     Type: String
     Default: ''
     AllowedPattern: '^([A-Za-z][A-Za-z0-9_.-]{0,63}(/[A-Za-z][A-Za-z0-9_.-]{0,63}){0,3})?$'
-    Description: The client's folder in the data buckets (no leading or trailing slash), e.g. migration/Oregano. Set = the
+    Description: The client's folder in the data buckets (no leading or trailing slash), e.g. migration/Oregon. Set = the
       box may read that folder and write <folder>/extracts/ in DataBucketTest and DataBucketProd. Empty = no access.
   DataBucketTest:
     Type: String

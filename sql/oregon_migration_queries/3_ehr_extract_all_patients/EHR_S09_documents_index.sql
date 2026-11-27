@@ -31,9 +31,9 @@
    NOTE          : no ampersand character anywhere in this file (SQL Developer / SQL*Plus read it as a substitution
                    variable and prompt for a value): it is written as CHR(38).
    HOW TO RUN    : F5 on ONA0067, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only. */
-WITH ona AS (  -- the practice's users (document owners / signers). -1 = not signed off yet: replace with the PVIDs marked
-               -- ours_y_n = Y in the EHR_A7 worksheet.
-  SELECT PVID FROM ML.USR WHERE PVID IN (-1)),
+WITH ona AS (  -- the practice's users (document owners / signers). NULL = not signed off yet: replace with the PVIDs
+               -- marked ours_y_n = Y in the EHR_A7 worksheet. Not -1: users -1, -2 and -3 are real users here.
+  SELECT PVID FROM ML.USR WHERE PVID IN (NULL)),
 onaset AS (SELECT COUNT(*) AS n FROM ona),
 link AS (
   SELECT p.PID, p.PATIENTID AS ehr_mrn, TRIM(e.EXTERNALID) AS pm_patient_id, p.PSTATUS, p.ISPATIENT,

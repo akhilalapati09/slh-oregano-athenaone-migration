@@ -1,20 +1,20 @@
 /* ehr_mrn_check.sql - run in SQL Developer (Oracle EHR, connection cpoemr, login ONASMARTLINKS) on ONA0067. READ-ONLY.
-   Goal: find the link from the EHR patient (PERSON.PATIENTID = the chart MRN, e.g. 593779-2470001 - confirmed) to the
-   PM PatientId our files use (e.g. 3101451). PERSON.MEDRECNO / EXTERNALID are blank for that patient, so the link should
+   Goal: find the link from the EHR patient (PERSON.PATIENTID = the chart MRN, e.g. 999999-9999999 - format confirmed) to the
+   PM PatientId our files use (a number). PERSON.MEDRECNO / EXTERNALID are blank for that patient, so the link should
    be in EXTID (one row per patient per external system, e.g. the PM).
    Every result is a count, a Y/N or a format (9 = digit, A = letter) - no patient values - safe to send back.
-   Run as a script (F5). */
+   Run as a script (F5). Query A asks for :pm_patient_id and :ehr_mrn of one patient - never write them into this file. */
 
 -- A. The patient you found: every external ID the EHR holds for them, by system.
---    exact = the ID is 3101451; no_zeros = it is 3101451 once leading zeros/spaces are removed; format = its shape.
+--    exact = the ID is :pm_patient_id; no_zeros = it is :pm_patient_id once leading zeros/spaces are removed; format = its shape.
 SELECT NVL(s.DESCRIPTION, '<space not in EXTIDSPACE>') AS id_space, e.EXTERNALSPACE,
-       CASE WHEN TRIM(e.EXTERNALID) = '3101451' THEN 'Y' ELSE 'N' END AS exact,
-       CASE WHEN LTRIM(TRIM(e.EXTERNALID), '0') = '3101451' THEN 'Y' ELSE 'N' END AS no_zeros,
+       CASE WHEN TRIM(e.EXTERNALID) = :pm_patient_id THEN 'Y' ELSE 'N' END AS exact,
+       CASE WHEN LTRIM(TRIM(e.EXTERNALID), '0') = :pm_patient_id THEN 'Y' ELSE 'N' END AS no_zeros,
        REGEXP_REPLACE(REGEXP_REPLACE(TRIM(e.EXTERNALID), '[0-9]', '9'), '[A-Za-z]', 'A') AS format
   FROM ML.PERSON p
   JOIN ML.EXTID e ON e.INTERNALID = p.PID
   LEFT JOIN ML.EXTIDSPACE s ON s.EXTERNALSPACE = e.EXTERNALSPACE
- WHERE p.PATIENTID = '593779-2470001';
+ WHERE p.PATIENTID = :ehr_mrn;
 -- (no rows = this patient has no external IDs at all; then send B-D anyway)
 
 -- B. All external ID systems: how many EHR patients each links, and the most common ID format.
