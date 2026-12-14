@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pytest
 
+from oregon_sync.agent import config as cfg
 from oregon_sync.agent import main as m
 from oregon_sync.agent.config import load_config, load_secrets
 from oregon_sync.agent.handlers import AgentContext
@@ -88,7 +89,7 @@ class FakeEhr:
 def _fake_runtime(monkeypatch, sqs=None, pm=None, ehr=None, built=None):
     closed = []
 
-    def build(config, secrets):
+    def build(config, secrets, config_path=None):
         if built is not None:
             built.append((config, secrets))
         ctx = AgentContext(config.client, pm or FakePm(), ehr or FakeEhr(), None, None, None, config.work_dir,
@@ -233,6 +234,8 @@ def test_build_runtime_wires_real_clients_with_timeouts(files, monkeypatch):
         assert st.TNS_ALIAS == "test.world"
         assert not [v for v in SECRETS.values() if v in repr(runtime)]
         assert runtime.ctx.packs is None                     # no QUERY_PACK_KEY: run_report is refused
+        assert runtime.ctx.document_roots == m.load_document_roots() != ()                  # repo share list found
+        assert len(runtime.ctx.ehr.user_pvids) == 400                                          # repo user list found
     finally:
         runtime.close()
 
@@ -296,7 +299,7 @@ def test_run_refuses_to_start_while_another_agent_holds_the_lock(files, monkeypa
 
 
 def test_run_wiring_failure_is_logged_by_class_and_exits_2(files, monkeypatch):
-    def broken(config, secrets):
+    def broken(config, secrets, config_path=None):
         raise ImportError("No module named 'pytds' TESTPATIENT")
 
     monkeypatch.setattr(m, "build_runtime", broken)
@@ -359,6 +362,7 @@ def test_start_up_line_says_where_the_agent_is_connected(files, monkeypatch):
     assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
     text = (files.state / "agent.log").read_text(encoding="utf-8")
     assert "agent_started client=acme bucket=acme-sync pm=pmhost/PM pm_login=sql ehr=test.world window=19:00-06:00" in text
+    assert f"version={m.AGENT_VERSION} " in text and m.AGENT_VERSION.count(".") == 2       # the semantic version string
     assert not [v for v in SECRETS.values() if v in text]
 
 

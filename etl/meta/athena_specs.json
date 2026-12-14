@@ -967,5 +967,141 @@
     "max_len": null
    }
   }
+ },
+ "Document": {
+  "headers": [
+   "Last Name",
+   "First Name",
+   "Patient ID",
+   "Middle Name",
+   "Legal Sex",
+   "DOB",
+   "SSN",
+   "Address",
+   "Address Line 2",
+   "City",
+   "State",
+   "ZIP Code",
+   "Home Phone",
+   "Work Phone",
+   "Mobile Phone",
+   "Department",
+   "Document Date/Time",
+   "Document Category",
+   "Document Label",
+   "Document Link",
+   "Identity Name",
+   "Internal Notes/Description",
+   "Notes",
+   "Deleted Y/N",
+   "Record Number Category 1",
+   "Client Record Number 1"
+  ],
+  "columns": {
+   "Last Name": {
+    "requirement": "Recommended",
+    "max_len": 60
+   },
+   "First Name": {
+    "requirement": "Recommended",
+    "max_len": 35
+   },
+   "Patient ID": {
+    "requirement": null,
+    "max_len": 12
+   },
+   "Middle Name": {
+    "requirement": "Recommended",
+    "max_len": 25
+   },
+   "Legal Sex": {
+    "requirement": null,
+    "max_len": null
+   },
+   "DOB": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "SSN": {
+    "requirement": "Recommended",
+    "max_len": 13
+   },
+   "Address": {
+    "requirement": "Recommended",
+    "max_len": 100
+   },
+   "Address Line 2": {
+    "requirement": null,
+    "max_len": 100
+   },
+   "City": {
+    "requirement": "Recommended",
+    "max_len": 30
+   },
+   "State": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "ZIP Code": {
+    "requirement": "Recommended",
+    "max_len": 10
+   },
+   "Home Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Work Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Mobile Phone": {
+    "requirement": "Recommended",
+    "max_len": 20
+   },
+   "Department": {
+    "requirement": "Conditionally Required",
+    "max_len": 4000
+   },
+   "Document Date/Time": {
+    "requirement": "Required",
+    "max_len": 20
+   },
+   "Document Category": {
+    "requirement": "Required",
+    "max_len": 200
+   },
+   "Document Label": {
+    "requirement": "Recommended",
+    "max_len": 200
+   },
+   "Document Link": {
+    "requirement": "Required",
+    "max_len": 4000
+   },
+   "Identity Name": {
+    "requirement": "Recommended",
+    "max_len": 50
+   },
+   "Internal Notes/Description": {
+    "requirement": null,
+    "max_len": 4000
+   },
+   "Notes": {
+    "requirement": null,
+    "max_len": 4000
+   },
+   "Deleted Y/N": {
+    "requirement": null,
+    "max_len": null
+   },
+   "Record Number Category 1": {
+    "requirement": "Recommended",
+    "max_len": 50
+   },
+   "Client Record Number 1": {
+    "requirement": "Recommended",
+    "max_len": 50
+   }
+  }
  }
 }

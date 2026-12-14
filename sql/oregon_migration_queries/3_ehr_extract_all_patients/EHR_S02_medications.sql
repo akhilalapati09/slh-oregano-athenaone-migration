@@ -18,6 +18,8 @@
                    R5 Stop Reason exported as the EMR code (src_stop_reason) until mapped to athena's list (README D4).
                    R6 Supplies / equipment (MEDCATEGORY N) listed with include_flag N -> Notesfield MEDICATIONLIST
                       (athena's medication list is for drugs - README D4).
+   R7 a row entered in a note whose type is 'Filed in Error' -> include_flag N, 'note filed in error' (left out;
+                      2026-11-27 probe: 1 medication).
    Audit columns : src_entered_in_document / src_entered_location (the signed note the entry was made in and its
                    location of care), src_signed_by, src_db_created / src_db_updated (database timestamps).
    HOW TO RUN    : F5 on ONA0067, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only. */
@@ -57,14 +59,17 @@ SELECT /*csv*/
   TRIM(su.LASTNAME || ', ' || su.FIRSTNAME) AS src_signed_by,
   TO_CHAR(med.DB_CREATE_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_created,
   TO_CHAR(med.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
-  CASE WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'N'
+  CASE WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'N'
+       WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'N'
        WHEN med.MEDCATEGORY = 'N' OR NVL(med.rxnorm, med.ndc11) IS NULL THEN 'N' ELSE 'Y' END AS include_flag,
-  CASE WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'removed - entered in error'
+  CASE WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'note filed in error'
+       WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'removed - entered in error'
        WHEN med.MEDCATEGORY = 'N' THEN 'supply / equipment - Notesfield MEDICATIONLIST'
        WHEN NVL(med.rxnorm, med.ndc11) IS NULL THEN 'uncoded - Notesfield MEDICATIONLIST' END AS exclude_reason
 FROM med
 JOIN pat ON pat.PID = med.PID
 LEFT JOIN ML.DOCUMENT sd ON sd.SDID = med.SDID
+LEFT JOIN ML.DOCTYPES sdt ON sdt.DTID = sd.DOCTYPE
 LEFT JOIN ML.LOCREG sl  ON sl.LOCID = sd.LOCOFCARE
 LEFT JOIN ML.USR su     ON su.PVID = med.PUBUSER
 ORDER BY pat.ehr_mrn, med.is_active DESC, med.STARTDATE;

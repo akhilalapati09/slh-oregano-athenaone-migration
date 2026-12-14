@@ -2,12 +2,16 @@
 
     py -m oregon_sync.agent.main check --config agent_config.json      # PASS / FAIL <CODE> lines only; exit 0 = all pass
     pythonw -m oregon_sync.agent.main run --config agent_config.json   # long-poll SQS until %LOCALAPPDATA%\\oregon_sync\\STOP
+    py -m oregon_sync.agent.main selfcheck --config agent_config.json  # SELFCHECK_OK <bundle folder>: imports + config + wiring
 Options: --secrets FILE (default %LOCALAPPDATA%\\oregon_sync\\.env.config).
 
 run logs to %LOCALAPPDATA%\\oregon_sync\\agent.log (size-rotated) and prints nothing; it refuses to start while the STOP
 file exists (the operator deletes it before the next start) or while another agent holds agent.lock there (one agent per
 user). Exit codes: 0 normal stop / all checks pass, 1 a check failed / STOP present / already running / the agent stopped on
-an unexpected error, 2 config or secrets error or the runtime could not be wired (e.g. a package is missing).
+an unexpected error, 2 config or secrets error or the runtime could not be wired (e.g. a package is missing), 3
+(launcher.RESTART_EXIT) stopped after a successful update_agent so the launcher starts the new version (started without
+the launcher, the agent starts the launcher itself before exiting). selfcheck is what update_agent runs on a new version
+before switching to it; it connects to nothing.
 build_runtime is the only place that builds AWS clients and database connections; python-tds and oracledb are imported
 lazily (only when a connection is opened)."""
 from __future__ import annotations
@@ -16,6 +20,7 @@ import argparse
 import importlib.util
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Iterator, Sequence
@@ -28,15 +33,17 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent import config as cfg
-from oregon_sync.agent import tray
-from oregon_sync.agent.config import AgentConfig, ConfigError, Secrets
-from oregon_sync.agent.handlers import AGENT_VERSION, REGISTRY, AgentContext
+from oregon_sync.agent import launcher, tray
+from oregon_sync.agent.config import AgentConfig, ConfigError, Secrets, load_document_roots
+from oregon_sync.agent.handlers import REGISTRY, AgentContext
 from oregon_sync.agent.journal import Journal
 from oregon_sync.agent.loop import SqsQueue, run_forever
 from oregon_sync.agent.query_packs import PackStore
-from oregon_sync.agent.sources.ehr import EhrSource, EhrSourceError
+from oregon_sync.agent.sources.ehr import EhrSource, EhrSourceError, load_user_pvids
 from oregon_sync.agent.sources.pm import LOGIN_TIMEOUT_S, QUERY_TIMEOUT_S, PmSource, PmSourceError
+from oregon_sync.agent.updater import BUNDLE_DIR, SELFCHECK_OK, Updater
 from oregon_sync.agent.uploader import Uploader, UploadError
+from oregon_sync.agent.version import AGENT_VERSION
 from oregon_sync.common import query_pack
 
 log = logging.getLogger("oregon_sync.agent")
@@ -132,9 +139,10 @@ def pm_connect(config: AgentConfig, password: str, tls: bool) -> Callable[[], An
     return connect
 
 
-def build_runtime(config: AgentConfig, secrets: Secrets) -> Runtime:
+def build_runtime(config: AgentConfig, secrets: Secrets, config_path: Path | None = None) -> Runtime:
     """Real AWS clients (access key from the secrets file, timeouts, standard retries), PM and EHR sources. Connects nothing
-    yet: the EHR connection opens on first use and is closed by Runtime.close."""
+    yet: the EHR connection opens on first use and is closed by Runtime.close. With QUERY_PACK_KEY: the query pack store, and
+    the updater when config_path (the running agent_config.json, copied into a new version) is given."""
     import boto3
     from botocore.config import Config
 
@@ -145,12 +153,15 @@ def build_runtime(config: AgentConfig, secrets: Secrets) -> Runtime:
     s3 = session.client("s3", config=Config(**AWS_TIMEOUTS))
     clinical_extract.st.TNS_ALIAS = config.ehr_tns_alias  # the runner's connect() reads the alias from this module constant
     db = clinical_extract.Db(secrets.ehr_password)
+    key = query_pack.parse_key(secrets.query_pack_key) if secrets.query_pack_key else None
     ctx = AgentContext(
-        client=config.client, pm=PmSource(pm_connect(config, secrets.pm_password, tls)), ehr=EhrSource(db),
+        client=config.client, pm=PmSource(pm_connect(config, secrets.pm_password, tls)),
+        ehr=EhrSource(db, load_user_pvids()), document_roots=config.document_roots or load_document_roots(),
         attachments_root=config.attachments_root, manifest_file=config.manifest_file, uploader=Uploader(s3, config.bucket),
         work_dir=config.work_dir, window=config.window, now=datetime.now, started=datetime.now(),
-        packs=PackStore(s3, config.bucket, config.client, config.state_dir / "query-packs",
-                        query_pack.parse_key(secrets.query_pack_key)) if secrets.query_pack_key else None,
+        packs=PackStore(s3, config.bucket, config.client, config.state_dir / "query-packs", key) if key else None,
+        updater=Updater(s3, config.bucket, config.client, key, BUNDLE_DIR, config_path) if key and config_path else None,
+        release=launcher.release_of(BUNDLE_DIR) or "root",
     )
     return Runtime(ctx, sqs, db.close)
 
@@ -222,6 +233,32 @@ def _check(config_path: Path, secrets_path: Path) -> int:
     return 0 if all(results) else 1
 
 
+def _selfcheck(config_path: Path, secrets_path: Path) -> int:
+    """Run by update_agent on a new version (in its folder): every agent module imports, config and secrets load, the runtime
+    wires up (packages present). Prints SELFCHECK_OK <bundle folder> or SELFCHECK_FAIL <code>; connects to nothing."""
+    try:
+        config = cfg.load_config(config_path)
+        secrets = cfg.load_secrets(secrets_path, not config.pm_windows_auth)
+    except ConfigError as exc:
+        print(f"SELFCHECK_FAIL {exc.code}")
+        return 2
+    runtime, code = _attempt(lambda: build_runtime(config, secrets))
+    if runtime is None:
+        print(f"SELFCHECK_FAIL {code}")
+        return 1
+    runtime.close()
+    print(f"{SELFCHECK_OK} {BUNDLE_DIR}")
+    return 0
+
+
+def _spawn_launcher(root: Path) -> None:
+    """Start the launcher detached from this process (the agent was not started by it): it waits for agent.lock to be free,
+    then starts the version the pointer names."""
+    flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == "win32" else 0
+    subprocess.Popen([sys.executable, "-m", "oregon_sync.agent.launcher"], cwd=root, creationflags=flags, close_fds=True,
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def _setup_logging(state_dir: Path) -> list[logging.Handler]:
     """agent.log always; the same lines on the console when there is one (started by hand in a terminal - the scheduled
     task runs pythonw, which has no console)."""
@@ -257,7 +294,7 @@ def _run(config_path: Path, secrets_path: Path) -> int:
         with single_instance(config.state_dir / "agent.lock"):
             handlers = _setup_logging(config.state_dir)
             try:
-                return _serve(config, secrets, stop_file)
+                return _serve(config, secrets, stop_file, config_path)
             finally:
                 for handler in handlers:
                     logging.getLogger().removeHandler(handler)
@@ -267,15 +304,19 @@ def _run(config_path: Path, secrets_path: Path) -> int:
         return 1
 
 
-def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path) -> int:
+def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path, config_path: Path) -> int:
     try:
-        runtime = build_runtime(config, secrets)
+        runtime = build_runtime(config, secrets, config_path=config_path)
     except Exception as exc:  # noqa: BLE001 - e.g. ImportError for a missing package; class name / code only
         log.error("agent_not_started code=%s", error_code(exc))
         return 2
-    log.info("agent_started client=%s bucket=%s pm=%s/%s pm_login=%s ehr=%s window=%s-%s version=%d", config.client,
-             config.bucket, config.pm_server, config.pm_database, "windows" if config.pm_windows_auth else "sql",
-             config.ehr_tns_alias, f"{config.window[0]:%H:%M}", f"{config.window[1]:%H:%M}", AGENT_VERSION)
+    log.info("agent_started client=%s bucket=%s pm=%s/%s pm_login=%s ehr=%s window=%s-%s version=%s release=%s",
+             config.client, config.bucket, config.pm_server, config.pm_database,
+             "windows" if config.pm_windows_auth else "sql", config.ehr_tns_alias, f"{config.window[0]:%H:%M}",
+             f"{config.window[1]:%H:%M}", AGENT_VERSION, runtime.ctx.release)
+    launch_id = os.environ.get(launcher.LAUNCH_ENV)
+    if launch_id:                                   # tells the launcher this start succeeded (no rollback)
+        launcher.write_started(config.state_dir, launch_id, runtime.ctx.release or "root")
     log.info("log_file=%s stop_with=4_stop.cmd", config.state_dir / "agent.log")
     status = tray.TrayStatus(AGENT_VERSION)
     icon = tray.start_tray(status, on_open_logs=lambda: os.startfile(config.state_dir),
@@ -283,15 +324,20 @@ def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path) -> int:
     try:
         queue = tray.TrackedQueue(SqsQueue(runtime.sqs, config.command_queue_url, config.result_queue_url), status)
         run_forever(queue, Journal(config.state_dir / "journal.jsonl"), runtime.ctx, tray.tracked_registry(REGISTRY, status),
-                    stop=stop_file.exists)
-        log.info("agent_stopped reason=STOP")
-        return 0
+                    stop=lambda: stop_file.exists() or runtime.ctx.restart_requested)
     except Exception as exc:  # noqa: BLE001 - logged by class name only (driver messages can quote data)
         log.error("agent_stopped code=%s", error_code(exc))
         return 1
     finally:
         icon.close()
         runtime.close()
+    if not runtime.ctx.restart_requested:
+        log.info("agent_stopped reason=STOP")
+        return 0
+    log.info("agent_stopped reason=UPDATE")         # the update_agent result is already sent, journaled and deleted
+    if not os.environ.get(launcher.LAUNCH_ENV):
+        _spawn_launcher(launcher.install_root(BUNDLE_DIR))
+    return launcher.RESTART_EXIT
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -299,7 +345,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
     for name, help_text in (("check", "test config, secrets, queues, PM, EHR and the work folder"),
-                            ("run", "poll the command queue until the STOP file appears")):
+                            ("run", "poll the command queue until the STOP file appears"),
+                            ("selfcheck", "imports, config, secrets and runtime wiring only (run by update_agent)")):
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("--config", type=Path, default=Path("agent_config.json"))
         sub.add_argument("--secrets", type=Path, default=cfg.default_secrets_path())
@@ -307,7 +354,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "is-running":
         return _is_running()
-    return {"check": _check, "run": _run}[args.command](args.config, args.secrets)
+    return {"check": _check, "run": _run, "selfcheck": _selfcheck}[args.command](args.config, args.secrets)
 
 
 if __name__ == "__main__":

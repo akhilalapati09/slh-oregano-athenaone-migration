@@ -11,6 +11,8 @@
                       The metric copies (WEIGHT (KG), HEIGHT (CM)) are duplicates of the same reading -> not exported.
                    R4 Units exported as stored; athena requires units for height, weight, temperature, head / waist circ.
                    R5 non-numeric values (e.g. 'refused') -> include_flag N.
+                   R6 a reading entered in a note whose type is 'Filed in Error' -> include_flag N, 'note filed in error'
+                      (left out; 2026-11-27 probe: 70 vitals).
    Audit columns : src_entered_in_document / src_entered_location (the signed note the entry was made in and its
                    location of care), src_signed_by, src_db_created / src_db_updated (database timestamps).
    HOW TO RUN    : Query A: F5, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only.
@@ -67,12 +69,15 @@ SELECT /*csv*/
   TRIM(su.LASTNAME || ', ' || su.FIRSTNAME) AS src_signed_by,
   TO_CHAR(ao.DB_CREATE_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_created,
   TO_CHAR(ao.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
-  CASE WHEN REGEXP_LIKE(r.val, '^[0-9]+(\.[0-9]+)?(/[0-9]+(\.[0-9]+)?)?$') THEN 'Y' ELSE 'N' END AS include_flag,
-  CASE WHEN NOT REGEXP_LIKE(r.val, '^[0-9]+(\.[0-9]+)?(/[0-9]+(\.[0-9]+)?)?$') THEN 'value not numeric / BP half missing' END
+  CASE WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'N'
+       WHEN REGEXP_LIKE(r.val, '^[0-9]+(\.[0-9]+)?(/[0-9]+(\.[0-9]+)?)?$') THEN 'Y' ELSE 'N' END AS include_flag,
+  CASE WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'note filed in error'
+       WHEN NOT REGEXP_LIKE(r.val, '^[0-9]+(\.[0-9]+)?(/[0-9]+(\.[0-9]+)?)?$') THEN 'value not numeric / BP half missing' END
                                                                  AS exclude_reason
 FROM readings r JOIN pat ON pat.PID = r.PID
 JOIN ML.OBS ao ON ao.OBSID = r.OBSID
 LEFT JOIN ML.DOCUMENT sd ON sd.SDID = ao.SDID
+LEFT JOIN ML.DOCTYPES sdt ON sdt.DTID = sd.DOCTYPE
 LEFT JOIN ML.LOCREG sl  ON sl.LOCID = sd.LOCOFCARE
 LEFT JOIN ML.USR su     ON su.PVID = ao.PUBUSER
 ORDER BY pat.ehr_mrn, r.OBSDATE, r.vital;

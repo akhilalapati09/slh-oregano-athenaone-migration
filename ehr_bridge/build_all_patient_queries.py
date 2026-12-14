@@ -1,5 +1,5 @@
 """Builds version 2 of the clinical segment queries - ALL PATIENTS, no person condition - from version 1 (by person).
-    sql/oregon_migration_queries/3_ehr_extract/EHR_S00..S09  ->  sql/oregon_migration_queries/3_ehr_extract_all_patients/
+    sql/oregon_migration_queries/3_ehr_extract/EHR_S00..S09, S11  ->  sql/oregon_migration_queries/3_ehr_extract_all_patients/
 The only change is the patient filter in the shared link CTE:
     TRIM(e.EXTERNALID) = :pm_patient_id   ->   TRIM(e.EXTERNALID) IS NOT NULL
 so every rule, column and audit field stays identical to what the client signed off. Never edit the generated files:
@@ -34,7 +34,7 @@ def build(text: str, name: str) -> str:
 
 def outputs() -> dict[Path, str]:
     return {ce.ALL_DIR / f.name: build(f.read_text(encoding="utf-8"), f.name)
-            for f in sorted(ce.SEGMENT_DIR.glob("EHR_S0*.sql"))}
+            for f in ce.segment_files(ce.SEGMENT_DIR, [])}
 
 
 def main(argv: list[str]) -> int:

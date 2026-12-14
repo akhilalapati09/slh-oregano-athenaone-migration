@@ -198,12 +198,12 @@ EHR_OUTPUT_COLUMNS: dict[str, tuple[str, ...]] = {
         "Legal Sex", "Section Name", "Notes", "Note Date", "src_ehr_mrn", "src_table", "src_id"),
     "EHR_S08_surgical_history": _PERSON_COLS + (
         "Sex", "Procedure Code Type", "Procedure", "Surgery Date", "Note", "src_ehr_mrn", "src_problem_id",
-        "src_approx_date") + _FLAG_COLS,
+        "src_approx_date", "src_source") + _FLAG_COLS,
     "EHR_S09_documents_index": _PERSON_COLS + (
         "Legal Sex", "Department", "Document Date/Time", "Document Category", "Document Label", "Document Link",
         "Internal Notes/Description", "Notes", "Deleted Y/N", "src_ehr_mrn", "src_document_id", "src_doc_type",
         "src_category", "src_status", "src_mimetype", "src_location_id", "src_addenda", "src_signed_by",
-        "src_final_signature", "src_origin", "src_external_source", "src_external_doc_id", "src_confidentiality",
+        "src_final_signature", "src_owner_pvid", "src_signer_pvid", "src_origin", "src_external_source", "src_external_doc_id", "src_confidentiality",
         "src_visible_doc_id", "src_db_created", "src_db_updated", "practice_owned") + _FLAG_COLS,
 }
 VITALS_LOOKUP = ("WEIGHT", "HEIGHT", "BMI", "BP ", "BLOOD PRESS", "PULSE", "TEMP", "RESP", "O2", "OXIM", "SPO2", "HEAD CIRC",

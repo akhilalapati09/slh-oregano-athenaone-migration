@@ -8,13 +8,17 @@ EHR rows changed since a watermark (oregon_sync/agent/sql/ehr/changed_patients.s
     watermark = source.server_time()               # '2026-11-23T14:05:09', server clock: the next run's `since`
     ids = source.changed_patients(previous)        # sorted distinct PM PatientIds changed at or after `previous`
     source.extract(ids, Path("out/ehr_batch1"))    # S00..S09: EHR_Sxx_*.csv.gz -> {query key: rows}
+    EhrSource(db, user_pvids).extract(ids, out, DOCUMENT_SEGMENTS)   # S11 attached files, ona CTE bound to the user list
     db.close()
 
 Read-only: every statement goes through clinical_extract.Db.fetch - read-only login, SET TRANSACTION READ ONLY, the
 transaction ended after each query, call_timeout CALL_TIMEOUT_MS, transient faults retried with bounded backoff. Nothing is
 created or written in the source.
-Segments: extract runs S00..S09 by person (RUNNER_SEGMENTS, the default). S10 (document text and audit trail, per-document
-:sdid queries) is not extracted by the sync agent - an open follow-up; requesting it raises UNSUPPORTED_SEGMENT.
+Segments: extract runs S00..S09 by person (RUNNER_SEGMENTS, the default) and S11 (DOCUMENT_SEGMENTS, attached files - only
+extract_documents asks for it). S10 (document text and audit trail, per-document :sdid queries) is not extracted by the
+sync agent - an open follow-up; requesting it raises UNSUPPORTED_SEGMENT.
+User list: user_pvids (the client's users, PVIDs only) is bound into the ona CTE of S09 / S11 (owner OR signer rule); empty
+= the query's placeholder (practice_owned UNCONFIRMED, nothing excluded by ownership).
 PHI: extract files are written only in out_dir, a local folder (no UNC share / \\\\tsclient) that must be empty or not exist
 (one fresh folder per command, so a retry never mixes two runs); only EHR_Sxx_*.csv.gz files are left there.
 changed_patients drops ids that fail the PM PatientId rule (count logged, never the value).
@@ -39,8 +43,17 @@ from ehr_bridge import clinical_extract
 from oregon_sync.common import query_pack
 
 RUNNER_SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09")
+DOCUMENT_SEGMENTS = ("S11",)
+IMAGE_SEGMENTS = ("S12",)                             # images stored inside the database (extract_ehr_images, 2.7.0)
+IMAGE_SQL = "SELECT IMAGE FROM ML.DOCIMAGES WHERE PIC_ID = :pic_id AND SDID = :sdid"
+NOTE_TEXT_FILE = "EHR_S10_document_text_and_audit_trail.sql"   # Query A: note chunks; C / D: print signatures and header
+SIGN_ACTIONS = {6: "initial", 7: "final", 8: "additional"}       # DOCCONTB.CONTB_ACTION signature codes (Query C)
+NAME_PARTS = (("first", "first_name"), ("middle", "middle_name"), ("last", "last_name"), ("suffix", "name_suffix"))
 SERVER_TIME_SQL = """SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL"""
 CHANGED_PATIENTS_FILE = Path(__file__).resolve().parent.parent / "sql" / "ehr" / "changed_patients.sql"
+_ROOT = Path(__file__).resolve().parents[3]          # the bundle folder (or the repo root)
+USER_LIST_FILES = (_ROOT / "ref" / "ona_user_pvids.csv",                        # in the agent bundle
+                   _ROOT / "etl" / "ref" / "oregano" / "ona_user_pvids.csv")    # in the repo
 TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}")
 RUNNER_BOOKKEEPING = ("manifest.json", "manifest.tmp")   # clinical_extract.Progress resume state: not needed, removed
 COPY_BYTES = 1 << 20
@@ -91,13 +104,25 @@ def check_segments(segments: Sequence[str]) -> None:
     if not segments:
         raise EhrSourceError("NO_SEGMENTS")
     for seg in segments:
-        if seg not in RUNNER_SEGMENTS:
+        if seg not in RUNNER_SEGMENTS + DOCUMENT_SEGMENTS + IMAGE_SEGMENTS:
             raise EhrSourceError("UNSUPPORTED_SEGMENT", seg)
         if not clinical_extract.segment_files(clinical_extract.SEGMENT_DIR, [seg]):
             raise EhrSourceError("SEGMENT_QUERY_MISSING", seg)
 
 
 # ---------- I/O ----------
+
+def load_user_pvids(candidates: Sequence[Path] = USER_LIST_FILES) -> tuple[str, ...]:
+    """The client's user list (PVIDs only) from the first file that exists; () when none does (S09 / S11 keep their
+    placeholder and extract_documents is refused). A malformed file -> EhrSourceError USER_LIST_INVALID (never a value)."""
+    for path in candidates:
+        if path.is_file():
+            try:
+                return tuple(clinical_extract.read_user_pvids(path))
+            except (OSError, clinical_extract.ExtractError) as exc:
+                raise EhrSourceError("USER_LIST_INVALID", "ona", type(exc).__name__) from exc
+    return ()
+
 
 def _gzip_replace(plain: Path) -> None:
     """<name>.csv -> <name>.csv.gz (streamed, mtime 0, via .part renamed when complete); the plain file is removed always."""
@@ -121,8 +146,13 @@ def _single_statement(path: Path) -> str:
 
 
 class EhrSource:
-    def __init__(self, db: clinical_extract.Db):
+    def __init__(self, db: clinical_extract.Db, user_pvids: Sequence[str] = ()):
         self._db = db
+        self.user_pvids = tuple(user_pvids)
+
+    def limits(self, call_timeout_ms: int, max_attempts: int, total_s: float):
+        """Time limits for one command (context manager): see clinical_extract.Db.limits."""
+        return self._db.limits(call_timeout_ms, max_attempts, total_s)
 
     def extract(self, pm_patient_ids: Sequence[str], out_dir: Path,
                 segments: Sequence[str] = RUNNER_SEGMENTS) -> dict[str, int]:
@@ -136,7 +166,8 @@ class EhrSource:
             raise EhrSourceError("OUT_DIR_NOT_EMPTY")
         out_dir.mkdir(parents=True, exist_ok=True)
         try:
-            counts = clinical_extract.extract_for_ids(self._db, ids, out_dir, list(segments))
+            counts = clinical_extract.extract_for_ids(self._db, ids, out_dir, list(segments),
+                                                      user_pvids=list(self.user_pvids) or None)
             for plain in sorted(out_dir.glob("*.csv")):
                 _gzip_replace(plain)
         except clinical_extract.QueriesFailed as exc:
@@ -185,6 +216,62 @@ class EhrSource:
             raise
         _log.info("EHR report: %d rows", total)
         return total
+
+    def image(self, image_id: str, document_id: str, max_bytes: int) -> bytes | None:
+        """The stored bytes of one embedded image (ML.DOCIMAGES.IMAGE) as they are; None when the row or value is missing.
+        Ids are bound, never formatted into the SQL; a database fault -> EHR_IMAGE_READ_FAILED."""
+        if not (str(image_id).isdigit() and str(document_id).isdigit()):
+            raise EhrSourceError("INVALID_ID", "S12")
+        try:
+            return self._db.fetch_blob(IMAGE_SQL, {"pic_id": str(image_id), "sdid": str(document_id)}, max_bytes)
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_IMAGE_READ_FAILED", "S12", type(exc).__name__) from exc
+
+    def _note_statements(self, document_id: str) -> list[str]:
+        if not str(document_id).isdigit():
+            raise EhrSourceError("INVALID_ID", "S10")
+        path = clinical_extract.SEGMENT_DIR / NOTE_TEXT_FILE
+        stmts = clinical_extract.st.statements(path.read_text(encoding="utf-8")) if path.is_file() else []
+        if len(stmts) < 4:
+            raise EhrSourceError("SEGMENT_QUERY_MISSING", "S10")
+        return stmts
+
+    def note_text(self, document_id: str) -> list[tuple[str, str, str]]:
+        """The text of one note as stored (S10 Query A): (is_addendum '0' / '1', part document id, chunk text) in the
+        query's order - the note's chunks, then each signed addendum's. A database fault -> EHR_NOTE_READ_FAILED."""
+        stmts = self._note_statements(document_id)
+        try:
+            cols, rows = self._db.fetch(stmts[0], None, {"sdid": str(document_id)})
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_NOTE_READ_FAILED", "S10", type(exc).__name__) from exc
+        at = {c: cols.index(c) for c in ("is_addendum", "part_document_id", "chunk_text")}
+        return [(clinical_extract.cell(r[at["is_addendum"]]), clinical_extract.cell(r[at["part_document_id"]]),
+                 clinical_extract.cell(r[at["chunk_text"]])) for r in rows]
+
+    def note_print(self, document_id: str) -> dict:
+        """What the athenaFlow print adds around one stored note (agent 3.1.0, Stage 3 encounter PDF): the patient's home
+        phone and the owning provider's name parts (S10 Query D), and the note's and its signed addenda's signatures
+        in signing order (Query C) - {"home_phone", "provider": {first, middle, last, suffix} or {}, "signatures":
+        [{part, time, action initial|final|additional, first, middle, last, suffix}]}. A database fault ->
+        EHR_NOTE_PRINT_READ_FAILED."""
+        stmts = self._note_statements(document_id)
+        try:
+            sig_cols, sig_rows = self._db.fetch(stmts[2], None, {"sdid": str(document_id)})
+            head_cols, head_rows = self._db.fetch(stmts[3], None, {"sdid": str(document_id)})
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_NOTE_PRINT_READ_FAILED", "S10", type(exc).__name__) from exc
+
+        def names(cols: list[str], row) -> dict[str, str]:
+            return {k: clinical_extract.cell(row[cols.index(c)]) for k, c in NAME_PARTS}
+        signatures = [{"part": clinical_extract.cell(r[sig_cols.index("part_document_id")]),
+                       "time": clinical_extract.cell(r[sig_cols.index("sign_time")]),
+                       "action": SIGN_ACTIONS.get(int(r[sig_cols.index("sign_action")]), "other"), **names(sig_cols, r)}
+                      for r in sig_rows]
+        head = head_rows[0] if head_rows else None
+        provider = names(head_cols, head) if head is not None and any(
+            head[head_cols.index(c)] for _k, c in NAME_PARTS) else {}
+        return {"home_phone": clinical_extract.cell(head[head_cols.index("home_phone")]) if head is not None else "",
+                "provider": provider, "signatures": signatures}
 
     def server_time(self) -> str:
         try:

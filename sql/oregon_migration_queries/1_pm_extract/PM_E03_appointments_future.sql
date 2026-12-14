@@ -25,6 +25,7 @@ SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;   -- reporting read; never blo
 
 DECLARE @RecordCategory varchar(50) = 'Legacy Patient ID';                    -- must match PM_E01_demographicsmatch.sql
 DECLARE @FromDate       date = '2027-01-19';  -- client decision 2026-11-25: appointments from 01/19/2027
+DECLARE @CutoffDate date = '2026-11-30';   -- migration cutoff: patients registered in PM on or before this day (whole day)
 
 SELECT
   CAST(NULL AS varchar(12))                                              AS [Patient ID],
@@ -47,9 +48,10 @@ SELECT
                                                                          AS [Zip Code],
   NULLIF(LEFT(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(pp.Country, CHAR(13), ' '),
           CHAR(10), ' '), CHAR(9), ' '))), 50), '') AS [Country],
-  ph.home                                                                AS [Home Phone],
+  -- phones, rule A (ONA lead 12/11): same as PM_E01
+  CASE WHEN ph.home IS NOT NULL THEN COALESCE(ph.mobile, ph.other) WHEN ph.mobile IS NOT NULL THEN ph.other END AS [Home Phone],
   ph.work                                                                AS [Work Phone],
-  ph.mobile                                                              AS [Mobile Phone],
+  COALESCE(ph.home, ph.mobile, ph.other)                                 AS [Mobile Phone],
   fac.ListName                                                           AS [Department],        -- PM name, client maps
   prv.ListName                                                           AS [Provider Name],     -- PM name, client maps
   COALESCE(t.Name, a.Type)                                               AS [Appointment Type],  -- PM name, client maps
@@ -70,25 +72,41 @@ FROM dbo.Appointments a
 JOIN dbo.PatientProfile pp        ON pp.PatientProfileId = a.OwnerId
 LEFT JOIN dbo.MedLists st         ON st.MedListsId       = pp.PatientStatusMId
 LEFT JOIN dbo.DoctorFacility fac  ON fac.DoctorFacilityId = a.FacilityId
-LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
+-- a PM Resource (Type 6: VFT OCT, infusion chairs, EEG, Injections) is the calendar, not the doctor (ONA lead 12/11)
+LEFT JOIN dbo.DoctorFacility res  ON res.DoctorFacilityId = a.ResourceId
+LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
 LEFT JOIN dbo.ApptType t          ON t.ApptTypeId        = a.ApptTypeId
 CROSS APPLY (SELECT REPLACE(REPLACE(pp.SSN, '-', ''), ' ', '') AS d) s
 CROSS APPLY (SELECT NULLIF(LEFT(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(pp.Last, CHAR(13), ' '),
           CHAR(10), ' '), CHAR(9), ' '))), 60), '') AS last_name,
                     NULLIF(LEFT(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(pp.First, CHAR(13), ' '),
           CHAR(10), ' '), CHAR(9), ' '))), 35), '') AS first_name) n
-OUTER APPLY (SELECT MAX(CASE WHEN v.t LIKE 'Home%' THEN c.d END) AS home,
-                    MAX(CASE WHEN v.t LIKE 'Work%' OR v.t LIKE 'Business%' OR v.t LIKE 'Office%' THEN c.d END) AS work,
-                    MAX(CASE WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN c.d END) AS mobile
-               FROM (VALUES (pp.Phone1, pp.Phone1Type), (pp.Phone2, pp.Phone2Type), (pp.Phone3, pp.Phone3Type)) v(p, t)
-              CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(v.p, '(', ''), ')', ''), '-', ''),
-                                  ' ', ''), '.', ''), '+', '') AS r) x
-              CROSS APPLY (SELECT CASE WHEN LEN(x.r) = 11 AND LEFT(x.r, 1) = '1' THEN SUBSTRING(x.r, 2, 10) ELSE x.r END AS r) b
-              CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c) ph
+OUTER APPLY (  -- first valid number per kind (slot order); 'other' = first untyped / message / second home number
+  SELECT MAX(CASE WHEN o.k = 'home' AND o.rk = 1 THEN o.d END) AS home,
+         MAX(CASE WHEN o.k = 'work' AND o.rk = 1 THEN o.d END) AS work,
+         MAX(CASE WHEN o.k = 'mobile' AND o.rk = 1 THEN o.d END) AS mobile,
+         MAX(CASE WHEN o.oth = 1 AND o.ro = 1 THEN o.d END) AS other
+    FROM (SELECT z.*, ROW_NUMBER() OVER (PARTITION BY z.oth ORDER BY z.n) AS ro
+            FROM (SELECT y.*, CASE WHEN y.d IS NOT NULL AND (y.k IS NULL OR (y.k = 'home' AND y.rk > 1)) THEN 1 ELSE 0 END AS oth
+                    FROM (SELECT v.n, k.k, c.d,
+                                 ROW_NUMBER() OVER (PARTITION BY k.k ORDER BY CASE WHEN c.d IS NULL THEN 1 ELSE 0 END, v.n) AS rk
+                            FROM (VALUES (1, pp.Phone1, pp.Phone1Type), (2, pp.Phone2, pp.Phone2Type),
+                                         (3, pp.Phone3, pp.Phone3Type)) v(n, p, t)
+                           CROSS APPLY (SELECT CASE WHEN v.t LIKE 'Home%' THEN 'home'
+                                                    WHEN v.t LIKE 'Work%' OR v.t LIKE 'Business%' OR v.t LIKE 'Office%' THEN 'work'
+                                                    WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN 'mobile'
+                                                    WHEN ISNULL(v.t, '') LIKE 'Fax%' THEN 'fax' END AS k) k
+                           CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(v.p, '(', ''), ')', ''), '-', ''),
+                                               ' ', ''), '.', ''), '+', '') AS r) a
+                           CROSS APPLY (SELECT CASE WHEN LEN(a.r) = 11 AND LEFT(a.r, 1) = '1' THEN SUBSTRING(a.r, 2, 10)
+                                                    ELSE a.r END AS r) b
+                           CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c
+                         ) y) z) o) ph
 WHERE a.ApptKind = 1
   AND ISNULL(a.Canceled, 0) = 0
   AND a.ApptStart >= @FromDate
   AND ISNULL(st.Description, '') NOT LIKE 'Obsolete%'
   AND ISNULL(pp.pstatus, 'A') <> 'O'
   AND n.last_name IS NOT NULL AND n.first_name IS NOT NULL AND pp.Birthdate IS NOT NULL
+  AND pp.Created < DATEADD(day, 1, @CutoffDate)   -- same patients as PM_E01
 ORDER BY a.ApptStart, a.AppointmentsId;

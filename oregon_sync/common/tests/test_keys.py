@@ -86,3 +86,41 @@ def test_other_components_still_reject_a_path_separator():
                  lambda: keys.snapshot_key("acme", "r1", "a/b")):
         with pytest.raises(ValueError):
             call()
+
+
+# ---------- extract_documents: <client>/sync/documents/<patient id>/<document id>_<original file name> ----------
+
+@pytest.mark.parametrize("name, expected", [
+    ("Scan 2020 (1).PDF", "Scan_2020_1.pdf"),            # unsafe characters -> '_', runs collapsed, extension lower case
+    ("lab_result-03.04.2020.tif", "lab_result-03.04.2020.tif"),
+    ("README", "README"),
+    ("###.pdf", "file.pdf"),                              # nothing usable left -> 'file'
+    ("..", "file"),
+    (".hidden", "hidden"),
+    ("a.p df", "a.pdf"),
+])
+def test_patient_document_key_keeps_the_original_name_made_safe(name, expected):
+    assert keys.patient_document_key("migration/Oregon", "TP-1001", "48213977", name) == \
+        f"migration/Oregon/sync/documents/TP-1001/48213977_{expected}"
+
+
+def test_patient_document_key_takes_only_the_file_name_of_a_path():
+    assert keys.patient_document_key("acme", "TP-1", "9", r"\server\share\2019\..\Scan.pdf").endswith("/TP-1/9_Scan.pdf")
+    assert keys.patient_document_key("acme", "TP-1", "9", "a/b/c.jpg").endswith("/TP-1/9_c.jpg")
+
+
+def test_patient_document_key_with_an_attachment_id_tells_two_files_of_one_document_apart():
+    assert keys.patient_document_key("acme", "TP-1", "9", "Scan.pdf", attachment_id="7") == \
+        "acme/sync/documents/TP-1/9-7_Scan.pdf"
+
+
+def test_patient_document_key_caps_long_names():
+    key = keys.patient_document_key("acme", "TP-1", "9", "x" * 500 + ".pdf")
+    assert key.endswith(".pdf") and len(key.rsplit("/", 1)[1]) == len("9_") + keys.MAX_NAME_CHARS + len(".pdf")
+
+
+@pytest.mark.parametrize("patient, doc, att", [("", "9", ""), ("TP 1", "9", ""), ("TP-1", "a/b", ""), ("TP-1", "..", ""),
+                                               ("TP-1", "9", "x y")])
+def test_patient_document_key_refuses_bad_ids(patient, doc, att):
+    with pytest.raises(ValueError):
+        keys.patient_document_key("acme", patient, doc, "Scan.pdf", attachment_id=att)

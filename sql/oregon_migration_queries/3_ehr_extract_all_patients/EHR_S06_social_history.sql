@@ -10,9 +10,12 @@
    Source        : ML.OBS -> ML.OBSHEAD.
    Rules         : R1 current row only: XID = 1e35 AND CHANGE NOT IN (10,11,12).
                    R2 EVERY recorded value per item per patient, any date (full history - README D1); one note each.
-                   R3 items = the soc CTE list below (the ONE place to change it). Starts with SMOK STATUS (454k rows,
-                      the only social item in the top-40 observations); Query B lists other candidates for the client to
-                      pick (alcohol, drugs, occupation, exercise, ...) - README D7.
+                   R3 items = the soc CTE list below: RAW PULL (user 12/03) - every social-history term of the Q4 run
+                      2026-11-26 (tobacco, alcohol, drugs, caffeine, marital / education / occupation, exercise). The
+                      ETL builder keeps the basics (athena_clinical.SOCIAL_BASICS, client 12/02). Sexual history and
+                      abuse history are NOT pulled (never migrated - minimum necessary). Left out as not social
+                      history: counseling / education given, OT fields, lab values, exercise vitals, family-history
+                      items, pregnancy education, quality-measure flags. README D7.
                    R4 Notes = '<item description>: <value>', Note Date = observation date.
    HOW TO RUN    : Query A: F5, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only.
                    Query B: lookup table only (no patient data) - safe to share. */
@@ -25,7 +28,19 @@ WITH link AS (
     FROM ML.EXTID e JOIN ML.PERSON p ON p.PID = e.INTERNALID
    WHERE e.EXTERNALSPACE = 1488220451000640 AND TRIM(e.EXTERNALID) IS NOT NULL),
 pat AS (SELECT * FROM link WHERE ISPATIENT = 'Y' AND (NVL(PSTATUS, 'A') <> 'O' OR live_charts = 0)),
-soc AS (SELECT h.HDID, h.NAME, NVL(h.DESCRIPTION, h.NAME) AS label FROM ML.OBSHEAD h WHERE h.NAME IN ('SMOK STATUS')),
+soc AS (SELECT h.HDID, h.NAME, NVL(h.DESCRIPTION, h.NAME) AS label FROM ML.OBSHEAD h WHERE h.NAME IN (
+      'SMOK STATUS', 'PAS CIG SMOK', 'ORALTOBACUSE', 'CIGARET SMKG', 'SMOK YR ST', 'SMOK YR Q', 'CIGAR USE',
+      'TOBACCO USE', 'SMOK HX PPD', 'PSTSMKPPD', 'VAPE_USE', 'WHEN QUIT', 'CURPPD', 'SMOK HX TOTA', 'CIGARPIPEUSE',
+      '#YRSQUITSMKE', 'SMOKSTARTAGE', 'SMOKES', 'CIGARETTE/D', 'ORAL TOBAC/D', 'CIGS HX', '# YRS SMOKER', 'CIGARS WEEK',
+      'OTHR TOB USE', 'LCSYRSTSMOKN',
+      'AUDIT-CQ1', 'AUDIT-CQ2', 'ALCOHOL USE', 'ETOH 6PLUS', 'ETOH USE', 'CURETOHUSE', 'ALCOHOL COMM', 'ALCOHOL TYPE',
+      'ALCOHOL FREQ', '#DRINKS/OCCS', 'PMHALCOHOLSM', 'ETOH ABUSE', 'EH ETOHCOMM', 'ALCOHLYRQUIT', 'ALCHHXCMT',
+      'ETOH EYE OPN', 'ETOH CUTDOWN', 'ETOH GUILT', 'ETOH ANGER', 'CAGE SA Q#1', 'CAGE SA Q#2', 'CAGE SA#3', 'CAGE SA#4',
+      'DRUG USE', 'DRUGOFCHOICE', 'DRUGFREQ', 'DRUGUSECOMM', 'ILLDRUGUSECM', 'DRUGUSEQTDAT', 'SUBSALCHIRSK', 'SUBSSCRN',
+      'CRAFFT SCORE', 'CRAFFT_SCORE', 'CRAFFTQ1', 'CRAFFT12MOQ1', 'CRAFFT12MOQ2',
+      'CAFF_AMT', 'CAFFEINE USE', 'CAFFNUSECOMM', 'CAFFEINETYPE',
+      'MARITAL STAT', 'EDUCA LEVEL', 'OCCUPATION#1', 'OCCUPATION#2', 'OCC COMMENT',
+      'EXERCISE', 'EXERCISE TYP', 'EXERCISEFREQ', 'EXERCISE TIM', 'REGEXERCISE')),
 vals AS (
   SELECT o.PID, o.OBSDATE, o.OBSID, TRIM(o.OBSVALUE) AS val, s.NAME, s.label
     FROM ML.OBS o JOIN soc s ON s.HDID = o.HDID

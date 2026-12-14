@@ -7,6 +7,7 @@
                    R3 format by content, not by the MIMETYPE label (27% of 'text/rtf' rows are plain text):
                       starts with '{\rtf' -> RTF converted to text (striprtf, as in Allscripts); otherwise kept as is.
                    R4 size guard: documents over 50 chunks (~100 KB text; p99 is 9 chunks) are flagged for review.
+   Query C / D   : signatures and print header for the encounter PDF (agent 3.1.0, see below).
    Query B       : audit trail of the document (who created, edited, appended, signed it and when) from ML.DOCCONTB -
                    kept with the extract log as evidence of authorship; not sent to athena.
    HOW TO RUN    : F5 on ONA0067, enter :sdid. OUTPUT IS PHI (note text) - review on ONA0067 only. */
@@ -53,3 +54,27 @@ SELECT /*csv*/
 FROM ML.DOCCONTB c
 WHERE c.SDID = :sdid OR c.SDID IN (SELECT a.SDID FROM ML.DOCUMENT a WHERE a.XID = :sdid AND a.STATUS = 'S')
 ORDER BY c.CONTB_TIME, c.CONTBID;
+
+-- Query C (agent 3.1.0, Stage 3 encounter PDF). The signatures athenaFlow prints under a note ("Electronically Signed by
+-- <name> on <date> at <time>"): initial (6), final (7) and additional (8) signatures of the document and its signed
+-- addenda, in signing order, with the signer's name parts (ML.USR) as the print shows them.
+SELECT /*csv*/
+  c.SDID                                                         AS part_document_id,
+  TO_CHAR(c.CONTB_TIME, 'MM/DD/YYYY HH24:MI:SS')                 AS sign_time,
+  c.CONTB_ACTION                                                 AS sign_action,
+  u.FIRSTNAME AS first_name, u.MIDDLENAME AS middle_name, u.LASTNAME AS last_name, u.SUFFIXSTRING AS name_suffix
+FROM ML.DOCCONTB c
+LEFT JOIN ML.USR u ON u.PVID = c.USRID
+WHERE c.CONTB_ACTION IN (6, 7, 8)
+  AND (c.SDID = :sdid OR c.SDID IN (SELECT a.SDID FROM ML.DOCUMENT a WHERE a.XID = :sdid AND a.STATUS = 'S'))
+ORDER BY c.CONTB_TIME, c.CONTBID;
+
+-- Query D (agent 3.1.0). The print header of the same document: the patient's home phone (ML.PERSON.ALTPHONE - 'for
+-- patients, this is the home phone number', athenaFlow 25.0 data dictionary) and the owning provider's name parts.
+SELECT /*csv*/
+  p.ALTPHONE                                                     AS home_phone,
+  u.FIRSTNAME AS first_name, u.MIDDLENAME AS middle_name, u.LASTNAME AS last_name, u.SUFFIXSTRING AS name_suffix
+FROM ML.DOCUMENT d
+JOIN ML.PERSON p   ON p.PID = d.PID
+LEFT JOIN ML.USR u ON u.PVID = d.USRID
+WHERE d.SDID = :sdid;

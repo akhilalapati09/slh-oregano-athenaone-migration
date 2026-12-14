@@ -20,6 +20,7 @@ SET NOCOUNT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;
 
 DECLARE @RecordCategory varchar(50) = 'Legacy Patient ID';  -- must match PM_E01_demographicsmatch.sql
+DECLARE @CutoffDate date = '2026-11-30';   -- migration cutoff: patients registered in PM on or before this day (whole day)
 
 WITH pol AS (
   SELECT pi.*, ptype.InsType,
@@ -44,9 +45,10 @@ SELECT
   CONVERT(varchar(10), pp.Birthdate, 101)                                AS [DOB],
   CASE WHEN LEN(s.d) = 9 AND s.d NOT LIKE '%[^0-9]%'
         AND s.d NOT IN ('000000000', '999999999', '123456789') THEN s.d END AS [SSN],
-  ph.home                                                                AS [Home Phone],
+  -- phones, rule A (ONA lead 12/11): same as PM_E01
+  CASE WHEN ph.home IS NOT NULL THEN COALESCE(ph.mobile, ph.other) WHEN ph.mobile IS NOT NULL THEN ph.other END AS [Home Phone],
   ph.work                                                                AS [Work Phone],
-  ph.mobile                                                              AS [Mobile Phone],
+  COALESCE(ph.home, ph.mobile, ph.other)                                 AS [Mobile Phone],
   LEFT(LTRIM(RTRIM(pp.Address1)), 60)                                    AS [Address],
   LEFT(LTRIM(RTRIM(pp.Address2)), 60)                                    AS [Address Line 2],
   LEFT(LTRIM(RTRIM(pp.City)), 30)                                        AS [City],
@@ -58,7 +60,9 @@ SELECT
   pol.InsType                                                            AS [Insurance Type],
   CAST(NULL AS varchar(1))                                               AS [athena Insurance Package ID],
   CAST(NULL AS varchar(1))                                               AS [Insurance Company Name],
-  LEFT(LTRIM(RTRIM(ic.ECSPayorId)), 200)                                 AS [Insurance Company ID],
+  -- payer id (P9C live PM 12/11): ECSPayorId is blank everywhere; PayorTable covers ~92% of active policies
+  LEFT(COALESCE(NULLIF(LTRIM(RTRIM(ic.ECSPayorId)), ''), py.Payor, NULLIF(LTRIM(RTRIM(ic.OtherPayerIdNumber)), '')), 200)
+                                                                         AS [Insurance Company ID],
   LEFT(LTRIM(RTRIM(ic.Address1)), 100)                                   AS [Insurance Company Address 1],
   LEFT(LTRIM(RTRIM(ic.Address2)), 100)                                   AS [Insurance Company Address 2],
   LEFT(LTRIM(RTRIM(ic.City)), 30)                                        AS [Insurance Company City],
@@ -104,6 +108,9 @@ SELECT
 FROM pol
 JOIN dbo.PatientProfile pp       ON pp.PatientProfileId    = pol.PatientProfileId
 JOIN dbo.InsuranceCarriers ic    ON ic.InsuranceCarriersId = pol.InsuranceCarriersId
+OUTER APPLY (SELECT TOP 1 NULLIF(LTRIM(RTRIM(pt.Payor)), '') AS Payor FROM dbo.PayorTable pt
+              WHERE pt.InsuranceCarriersId = ic.InsuranceCarriersId AND NULLIF(LTRIM(RTRIM(pt.Payor)), '') IS NOT NULL
+              ORDER BY pt.PayorTableId) py
 LEFT JOIN dbo.MedLists st        ON st.MedListsId          = pp.PatientStatusMId
 LEFT JOIN dbo.MedLists ri        ON ri.MedListsId          = pol.PatRelToInsuredMId
 LEFT JOIN dbo.Guarantor gh       ON gh.GuarantorId         = pp.GuarantorId
@@ -128,15 +135,32 @@ CROSS APPLY (SELECT CASE
        WHEN ri.Description IS NOT NULL                                                THEN 'Other'
        WHEN ISNULL(pol.InsuredSameAsGuarantor, 0) <> 0 AND ISNULL(pp.PatientSameAsGuarantor, 0) <> 0 THEN 'Self'
        ELSE 'Unknown' END AS Relationship) rel
-OUTER APPLY (SELECT MAX(CASE WHEN v.t LIKE 'Home%' THEN c.d END) AS home,
-                    MAX(CASE WHEN v.t LIKE 'Work%' OR v.t LIKE 'Business%' OR v.t LIKE 'Office%' THEN c.d END) AS work,
-                    MAX(CASE WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN c.d END) AS mobile
-               FROM (VALUES (pp.Phone1, pp.Phone1Type), (pp.Phone2, pp.Phone2Type), (pp.Phone3, pp.Phone3Type)) v(p, t)
-              CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(v.p, '(', ''), ')', ''), '-', ''),
-                                  ' ', ''), '.', ''), '+', '') AS r) a
-              CROSS APPLY (SELECT CASE WHEN LEN(a.r) = 11 AND LEFT(a.r, 1) = '1' THEN SUBSTRING(a.r, 2, 10) ELSE a.r END AS r) b
-              CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c) ph
+OUTER APPLY (  -- first valid number per kind (slot order); 'other' = first untyped / message / second home number
+  SELECT MAX(CASE WHEN o.k = 'home' AND o.rk = 1 THEN o.d END) AS home,
+         MAX(CASE WHEN o.k = 'work' AND o.rk = 1 THEN o.d END) AS work,
+         MAX(CASE WHEN o.k = 'mobile' AND o.rk = 1 THEN o.d END) AS mobile,
+         MAX(CASE WHEN o.oth = 1 AND o.ro = 1 THEN o.d END) AS other
+    FROM (SELECT z.*, ROW_NUMBER() OVER (PARTITION BY z.oth ORDER BY z.n) AS ro
+            FROM (SELECT y.*, CASE WHEN y.d IS NOT NULL AND (y.k IS NULL OR (y.k = 'home' AND y.rk > 1)) THEN 1 ELSE 0 END AS oth
+                    FROM (SELECT v.n, k.k, c.d,
+                                 ROW_NUMBER() OVER (PARTITION BY k.k ORDER BY CASE WHEN c.d IS NULL THEN 1 ELSE 0 END, v.n) AS rk
+                            FROM (VALUES (1, pp.Phone1, pp.Phone1Type), (2, pp.Phone2, pp.Phone2Type),
+                                         (3, pp.Phone3, pp.Phone3Type)) v(n, p, t)
+                           CROSS APPLY (SELECT CASE WHEN v.t LIKE 'Home%' THEN 'home'
+                                                    WHEN v.t LIKE 'Work%' OR v.t LIKE 'Business%' OR v.t LIKE 'Office%' THEN 'work'
+                                                    WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN 'mobile'
+                                                    WHEN ISNULL(v.t, '') LIKE 'Fax%' THEN 'fax' END AS k) k
+                           CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(v.p, '(', ''), ')', ''), '-', ''),
+                                               ' ', ''), '.', ''), '+', '') AS r) a
+                           CROSS APPLY (SELECT CASE WHEN LEN(a.r) = 11 AND LEFT(a.r, 1) = '1' THEN SUBSTRING(a.r, 2, 10)
+                                                    ELSE a.r END AS r) b
+                           CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c
+                         ) y) z) o) ph
 WHERE pol.rn = 1
   AND ISNULL(st.Description, '') NOT LIKE 'Obsolete%'
   AND ISNULL(pp.pstatus, 'A') <> 'O'
+  -- same patients as PM_E01: last name, first name and DOB present, registered on or before the cutoff
+  AND NULLIF(LTRIM(RTRIM(pp.Last)), '') IS NOT NULL AND NULLIF(LTRIM(RTRIM(pp.First)), '') IS NOT NULL
+  AND pp.Birthdate IS NOT NULL
+  AND pp.Created < DATEADD(day, 1, @CutoffDate)
 ORDER BY pp.PatientProfileId, CASE pol.InsType WHEN 'Primary' THEN 1 WHEN 'Secondary' THEN 2 ELSE 3 END;

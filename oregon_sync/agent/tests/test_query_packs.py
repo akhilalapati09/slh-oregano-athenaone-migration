@@ -10,6 +10,7 @@ import pytest
 from botocore.exceptions import ClientError
 
 from oregon_sync.agent import query_packs as packs
+from oregon_sync.common import agent_release as ar
 from oregon_sync.common import query_pack as qp
 
 KEY = bytes(range(32))
@@ -150,6 +151,39 @@ def test_bad_names_are_refused_before_any_download(tmp_path, pack, report):
     assert err.value.code == "BAD_PARAMS" and s3.gets == []
 
 
+@pytest.mark.parametrize("pack", [ar.FOLDER, "2.0.1", f"{ar.FOLDER}/2.0.1"])
+def test_the_agent_release_folder_under_query_packs_is_never_read_as_a_pack(tmp_path, pack):
+    """Agent releases live in <client>/query-packs/agent-releases/<semver>/: neither the folder nor a release version
+    is a pack id, so run_report can never fetch or cache a release as a pack."""
+    s3 = FakeS3()
+    with pytest.raises(qp.PackError) as err:
+        _store(s3, tmp_path).query(pack, "Q1")
+    assert err.value.code == "BAD_PARAMS" and s3.gets == [] and not list(tmp_path.rglob("*"))
+    assert ar.release_prefix(CLIENT, "2.0.1").startswith(f"{CLIENT}/query-packs/{ar.FOLDER}/")
+
+
 def test_key_must_be_valid():
     with pytest.raises(qp.PackError):
         packs.PackStore(FakeS3(), BUCKET, CLIENT, None, b"short")
+
+
+# ---------- extract entries (agent 3.0.0) ----------
+def _entry(**over):
+    base = {"id": "PM_E01", "source": "pm", "file": "PM_E01.sql", "sha256": "ab" * 32, "after_hours": True,
+            "max_rows": 1000, "origin": "1_pm_extract/x.sql#1"}
+    return {**base, **over}
+
+
+def _manifest(entry) -> bytes:
+    return qp.manifest_bytes({"format": 1, "pack": "20261211.10", "created_at": "t", "queries": [entry]})
+
+
+def test_an_entry_without_kind_is_a_report():
+    assert qp.parse_manifest(_manifest(_entry())).queries[0].kind == "report"
+
+
+def test_an_extract_entry_must_run_on_pm():
+    assert qp.parse_manifest(_manifest(_entry(kind="extract"))).queries[0].kind == "extract"
+    for bad in (_entry(kind="extract", source="ehr"), _entry(kind="dump"), _entry(kind="report")):
+        with pytest.raises(qp.PackError):
+            qp.parse_manifest(_manifest(bad))

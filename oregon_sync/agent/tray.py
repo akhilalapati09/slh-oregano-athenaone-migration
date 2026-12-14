@@ -1,7 +1,7 @@
 """A small tray icon (next to the Windows clock) that shows the agent is running and what it is doing: the SmartLink Health
 logo (tray_logo.py) with a coloured status dot in its corner.
 
-    status = TrayStatus(agent_version=1)
+    status = TrayStatus(agent_version="2.0.0")
     icon = start_tray(status, on_open_logs=..., on_stop=...)       # WindowsTray, or NullTray when no tray can be shown
     queue = TrackedQueue(SqsQueue(...), status)                     # AWS reachable / not -> green / red
     registry = tracked_registry(REGISTRY, status)                   # command running / finished -> blue / green / amber
@@ -39,7 +39,7 @@ def _code(value: object) -> str:
 class TrayStatus:
     """What the icon shows. Thread-safe; listeners are called after every change (a failing listener is ignored)."""
 
-    def __init__(self, agent_version: int, now: Callable[[], datetime] = datetime.now):
+    def __init__(self, agent_version: str, now: Callable[[], datetime] = datetime.now):
         self._lock = threading.Lock()
         self._now = now
         self._version = agent_version

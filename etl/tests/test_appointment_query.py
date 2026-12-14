@@ -43,3 +43,17 @@ def test_results_query_is_counts_only():
     assert "COUNT(" in selected and not re.search(r"pp\.|AppointmentsId|Notes|SSN|PatientId", selected)
     assert len(re.findall(r"\nSELECT (?!a\.)", c)) == 6
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|EXEC)\b", c) and "INTO #appt" in c
+
+
+RESOURCE_RULE = "CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END"
+
+
+def test_a_pm_resource_is_the_calendar_when_the_appointment_has_one():
+    """ONA lead 12/11: VFT OCT / infusion chairs / EEG / Injections (DoctorFacility.Type 6) were sent to the doctor's
+    calendar because COALESCE(DoctorId, ResourceId) lets the doctor win. A Type 6 resource now wins."""
+    files = (E03, A4, ROOT / "etl" / "sql" / "10_src_views.sql")
+    for f in files:
+        c = re.sub(r"\s+", " ", code(f))
+        assert RESOURCE_RULE in c, f.name
+        assert "DoctorFacility res ON res.DoctorFacilityId = a.ResourceId" in c, f.name
+        assert c.count("COALESCE(a.DoctorId, a.ResourceId)") == c.count(RESOURCE_RULE), f.name

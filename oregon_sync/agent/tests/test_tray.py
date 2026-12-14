@@ -19,7 +19,7 @@ NOW = datetime(2026, 11, 27, 10, 42)
 
 
 def _status() -> tray.TrayStatus:
-    return tray.TrayStatus(agent_version=1, now=lambda: NOW)
+    return tray.TrayStatus(agent_version="2.0.1", now=lambda: NOW)
 
 
 def _cmd(kind: str = "run_report") -> Command:
@@ -166,7 +166,7 @@ def test_logo_pixels_unknown_size_falls_back_to_the_circle():
 
 
 def test_tooltip_names_smartlink():
-    assert _status().tooltip().startswith("SmartLink Health | Oregon Sync Agent v1")
+    assert _status().tooltip().startswith("SmartLink Health | Oregon Sync Agent v2.0.1")
 
 
 # ---------- start / fallback

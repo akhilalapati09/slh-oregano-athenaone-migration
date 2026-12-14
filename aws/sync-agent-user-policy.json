@@ -65,14 +65,14 @@
       "Resource": "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-results"
     },
     {
-      "Sid": "OperatorReadReports",
+      "Sid": "OperatorReadClientFolder",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject"
       ],
       "Resource": [
-        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/sync/reports/*",
-        "arn:aws:s3:::slh-rpa/migration/Oregon/sync/reports/*"
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregon/*"
       ]
     },
     {

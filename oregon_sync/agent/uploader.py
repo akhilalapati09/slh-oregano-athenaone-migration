@@ -60,7 +60,8 @@ class Uploader:
         self._bucket = bucket
         self._multipart_over = multipart_over
 
-    def put(self, path: Path, key: str, sha256_hex: str) -> None:
+    def put(self, path: Path, key: str, sha256_hex: str, ref: str = "") -> None:
+        """ref: what a refused upload logs instead of the key (ids only) - a document key holds the original file name."""
         try:
             if path.stat().st_size <= self._multipart_over:
                 self._put_object(path, key, sha256_hex)
@@ -70,20 +71,21 @@ class Uploader:
                     ExtraArgs={"ChecksumAlgorithm": "CRC64NVME", "Metadata": {"sha256": sha256_hex}},
                 )
         except bexc.ClientError as exc:
-            self._refused(key, _code(exc))
+            self._refused(ref or key, _code(exc))
             raise UploadError(_code(exc), is_transient(exc)) from exc
         except S3UploadFailedError as exc:  # upload_file wraps the ClientError; its text holds the local path, never surfaced
             cause = exc.__context__ or exc.__cause__
             if isinstance(cause, bexc.ClientError):
-                self._refused(key, _code(cause))
+                self._refused(ref or key, _code(cause))
                 raise UploadError(_code(cause), is_transient(cause)) from exc
             raise UploadError(type(exc).__name__, False) from exc
         except CONNECTION_ERRORS as exc:
             raise UploadError(type(exc).__name__, True) from exc
 
-    def _refused(self, key: str, code: str) -> None:
-        """Where the upload went and what AWS answered. Bucket and key are built from ids only (keys.py): no patient data."""
-        log.warning("upload_refused bucket=%s key=%s code=%s", self._bucket, key, code)
+    def _refused(self, where: str, code: str) -> None:
+        """Where the upload went and what AWS answered: an id-only key (keys.py) or, for a document, its ids - no patient
+        data."""
+        log.warning("upload_refused bucket=%s key=%s code=%s", self._bucket, where, code)
 
     def _put_object(self, path: Path, key: str, sha256_hex: str) -> None:
         checksum = base64.b64encode(bytes.fromhex(sha256_hex)).decode("ascii")

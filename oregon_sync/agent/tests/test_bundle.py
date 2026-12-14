@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from oregon_sync import build_agent_bundle as bb
+from oregon_sync.agent.version import AGENT_VERSION
 
 CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd", "5_uninstall.cmd",
         "6_restart.cmd")
@@ -54,7 +55,12 @@ def test_bundle_layout(bundle):
     assert not (folder / "oregon_sync" / "build_agent_bundle.py").exists()
     assert not (folder / "oregon_sync" / "agent" / "requirements.txt").exists()
     data = re.compile(r"\.(csv|gz|xlsx|log|jsonl|pem|key|txt)$", re.IGNORECASE)
-    assert not [p for p in folder.rglob("*") if data.search(p.name) and p.name not in ("MANIFEST.txt", "requirements.txt")]
+    allowed = ("MANIFEST.txt", "requirements.txt", "ona_user_pvids.csv", "document_roots.txt")
+    roots = (folder / "ref" / "document_roots.txt").read_text(encoding="utf-8").splitlines()       # share paths only
+    assert roots and all(r.startswith(("#", "\\\\")) for r in roots if r)
+    assert not [p for p in folder.rglob("*") if data.search(p.name) and p.name not in allowed]
+    users = (folder / "ref" / "ona_user_pvids.csv").read_text(encoding="utf-8").splitlines()   # user IDs only, no names
+    assert users[0] == "PVID" and all(u.isdigit() for u in users[1:]) and len(users) > 1
 
 
 def test_env_example_has_keys_without_values(bundle):
@@ -86,7 +92,8 @@ def test_cmds_do_what_the_readme_says(bundle):
     assert 'schtasks /Create /TN "Oregon Sync Agent" /XML "%TASKXML%" /F' in install and "/SC ONLOGON" not in install
     assert bb.RENDER_PY in install and r"%TEMP%" in install and 'del "%TASKXML%"' in install
     assert r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run" in install and "/v OregonSyncAgent" in install
-    assert "-m oregon_sync.agent.main run" in install and "scheduled task" in install and "startup entry" in install
+    assert "-m oregon_sync.agent.launcher" in install and "scheduled task" in install and "startup entry" in install
+    assert "-m oregon_sync.agent.main run" not in install          # autostart goes through the launcher (self-update)
     assert r"%LOCALAPPDATA%\oregon_sync\STOP" in text["4_stop.cmd"]
     uninstall = text["5_uninstall.cmd"]
     assert 'schtasks /Delete /TN "Oregon Sync Agent" /F' in uninstall and "reg delete" in uninstall
@@ -111,7 +118,7 @@ def test_task_xml_is_well_formed_and_escapes_values():
     assert settings.find("t:ExecutionTimeLimit", TASK_NS).text == "PT0S"
     exec_ = root.find("t:Actions/t:Exec", TASK_NS)
     assert exec_.find("t:Command", TASK_NS).text == r"C:\Py <3>\pythonw.exe"
-    assert exec_.find("t:Arguments", TASK_NS).text == "-m oregon_sync.agent.main run"
+    assert exec_.find("t:Arguments", TASK_NS).text == "-m oregon_sync.agent.launcher"
     assert exec_.find("t:WorkingDirectory", TASK_NS).text == r"C:\a&b"
 
 
@@ -147,6 +154,28 @@ def test_restart_cmd_stops_waits_clears_and_starts(bundle):
     text = (folder / "6_restart.cmd").read_text(encoding="utf-8")
     stop = text.index(r'type nul > "')
     order = [stop] + [text.index(s, stop) for s in (":wait", "is-running", ":stopped", r'del "', "schtasks /Run",
-                                                       "-m oregon_sync.agent.main run")]
+                                                       "-m oregon_sync.agent.launcher")]
     assert order == sorted(order)
     assert "GEQ 900" in text and r"oregon_sync\STOP" in text and "Oregon Sync Agent" in text and "@" not in text.replace("@echo", "")
+
+
+def test_check_cmd_checks_the_current_version(bundle):
+    folder, _ = bundle
+    text = (folder / "2_check.cmd").read_text(encoding="utf-8")
+    assert "-m oregon_sync.agent.launcher where" in text and "-m oregon_sync.agent.main check --config" in text
+    assert text.index("launcher where") < text.index("main check")
+
+
+def test_launcher_is_in_the_bundle_and_the_readme_explains_updates(bundle):
+    folder, _ = bundle
+    assert (folder / "oregon_sync" / "agent" / "launcher.py").is_file()
+    readme = (folder / "README.md").read_text(encoding="utf-8")
+    assert "versions" in readme and "current.json" in readme and "launcher.log" in readme
+
+
+def test_the_readme_and_manifest_name_the_agent_version(bundle):
+    folder, _ = bundle
+    readme = (folder / "README.md").read_text(encoding="utf-8")
+    assert f"Agent version {AGENT_VERSION}" in readme and "semantic" in readme      # Updates: how versions are named
+    assert f"agent version {AGENT_VERSION}" in (folder / "MANIFEST.txt").read_text(encoding="utf-8").splitlines()[0]
+    assert (folder / "oregon_sync" / "agent" / "version.py").is_file()

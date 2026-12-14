@@ -255,6 +255,145 @@ def test_health_lines_are_plain():
     report = Result("h", "checks", "ping", "partial", {"agent_version": 1, "uptime_min": 125, "free_gb": 40, "in_window": 0,
                     "pack_key": 1, "ehr_ok": 0, "pm_ok": 1}, data={"ehr_error": "EHR_SERVER_TIME_FAILED"}, finished_at="t")
     lines = tool.health_lines(report)
-    assert lines[0] == "agent RUNNING (version 1, up 2h05m)"
+    assert lines[:2] == ["agent RUNNING (up 2h05m)", "agent 1"]           # an agent before 2.0.0: integer in counts
     assert "EHR: FAILED EHR_SERVER_TIME_FAILED" in lines and "PM: ok" in lines and "query pack key: set" in lines
     assert "inside the night window: no" in lines and "free disk: 40 GB" in lines
+
+
+def test_heavy_ids_are_marked_and_the_key_is_written_only_when_true(tmp_path):
+    out = tool.build(_queries(tmp_path / "q"), tmp_path / "packs", "20261127.1", KEY, heavy={"A12", "Q5"})
+    manifest = qp.parse_manifest((out / "manifest.json").read_bytes())
+    assert {q.id: q.heavy for q in manifest.queries} == {"A0": False, "A12A": True, "A12B": True, "Q5": True}
+    raw = json.loads((out / "manifest.json").read_bytes())
+    assert [e.get("heavy") for e in raw["queries"] if e["id"] == "A0"] == [None]     # older agents still read it
+
+
+def test_build_refuses_unknown_heavy_ids(tmp_path):
+    with pytest.raises(tool.ToolError, match="Z9"):
+        tool.build(_queries(tmp_path / "q"), tmp_path / "packs", "20261127.1", KEY, heavy={"Z9"})
+
+
+def test_the_default_heavy_list_matches_the_agreed_reports():
+    assert tool.DEFAULT_HEAVY == ("A2", "A3", "A5", "A7", "A8", "A10", "A11", "Q5", "Q12", "Q13", "Q14", "Q30")
+
+
+def test_default_heavy_ids_keeps_the_agreed_reports_present_in_the_pack():
+    present = ["A0", "A8A", "A8B", "A12A", "Q5", "Q13A", "Q13B", "Q14", "Q50"]
+    assert tool.default_heavy_ids(present) == {"A8", "Q5", "Q13", "Q14"}   # file codes; Q50 is not Q5
+
+
+def test_cli_build_marks_the_default_heavy_reports(tmp_path):
+    out = tmp_path / "packs"
+    assert tool.main(["build", "--version", "20261127.1", "--queries", str(_queries(tmp_path / "q")),
+                      "--out", str(out), "--key-file", str(_key_file(tmp_path))]) == 0
+    manifest = qp.parse_manifest((out / "20261127.1" / qp.MANIFEST).read_bytes())
+    assert {q.id for q in manifest.queries if q.heavy} == {"Q5"}
+
+
+@pytest.mark.parametrize("folder", ["root", "2.0.1"])
+def test_health_lines_show_the_semantic_version_and_the_release_folder(folder):
+    version = "2.0.0" if folder == "root" else folder
+    report = Result("h", "checks", "ping", "ok", {"uptime_min": 5}, data={"agent_version": version, "release": folder},
+                    finished_at="t")
+    assert tool.health_lines(report)[:2] == ["agent RUNNING (up 0h05m)", f"agent {version} (release folder: {folder})"]
+
+
+def test_collect_and_build_mark_pm_reports_with_their_source(tmp_path):
+    root = _queries(tmp_path / "q")
+    (root / "7_pm_reports").mkdir()
+    (root / "7_pm_reports" / "P1_attached_files.sql").write_text(
+        "-- A\nSELECT c.name AS column_name FROM sys.columns c;\n-- B\nSELECT COUNT(*) AS n FROM sys.objects;\n",
+        encoding="utf-8")
+    found = {c.id: c for c in tool.collect(root)}
+    assert found["P1A"].source == found["P1B"].source == "pm" and found["Q5"].source == "ehr"
+    assert found["P1B"].origin == "7_pm_reports/P1_attached_files.sql#2"
+    out = tool.build(root, tmp_path / "packs", "20261204.1", KEY, daytime={"P1"}, now="2026-12-04T10:00:00Z")
+    queries = {q.id: q for q in qp.parse_manifest((out / "manifest.json").read_bytes()).queries}
+    assert queries["P1A"].source == "pm" and not queries["P1A"].after_hours and queries["A0"].source == "ehr"
+
+
+# ---------- extracts: signed patient-level PM queries (run_extract, agent 3.0.0) ----------
+EXTRACT_SQL = """/* header */
+SET NOCOUNT ON;
+SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;   -- reporting read
+DECLARE @RecordCategory varchar(50) = 'Legacy Patient ID';  -- category
+DECLARE @CutoffDate date = '2026-11-30';   -- cutoff
+SELECT pp.PatientProfileId AS [Patient ID], @RecordCategory AS [Record Number Category 1]
+  FROM dbo.PatientProfile pp
+ WHERE pp.Created < DATEADD(day, 1, @CutoffDate) AND pp.Last <> '@NotAVariable'
+ ORDER BY pp.PatientProfileId;
+"""
+
+
+def _with_extracts(root: Path) -> Path:
+    folder = root / "1_pm_extract"
+    folder.mkdir(parents=True)
+    (folder / "PM_E01_demographicsmatch.sql").write_text(EXTRACT_SQL, encoding="utf-8")
+    (folder / "PM_D01_appointment_debug_one_patient.sql").write_text(EXTRACT_SQL, encoding="utf-8")   # not allowed
+    return root
+
+
+def test_render_extract_inlines_declared_values_and_drops_session_settings():
+    sql = tool.render_extract(EXTRACT_SQL)
+    assert "DECLARE" not in sql and "SET NOCOUNT" not in sql and "ISOLATION" not in sql
+    assert "CAST('Legacy Patient ID' AS varchar(50)) AS [Record Number Category 1]" in sql
+    assert "DATEADD(day, 1, CAST('2026-11-30' AS date))" in sql
+    assert "'@NotAVariable'" in sql                                   # text inside a string literal is left alone
+    assert qp.check_read_only(sql)
+
+
+def test_render_extract_refuses_an_undeclared_variable():
+    with pytest.raises(tool.ToolError, match="undeclared"):
+        tool.render_extract("SELECT @Missing AS x;")
+
+
+def test_collect_takes_only_the_allowed_extracts_as_kind_extract(tmp_path):
+    root = _with_extracts(_queries(tmp_path / "q"))
+    found = {c.id: c for c in tool.collect(root)}
+    assert found["PM_E01"].kind == "extract" and found["PM_E01"].source == "pm"
+    assert found["PM_E01"].origin == "1_pm_extract/PM_E01_demographicsmatch.sql#1"
+    assert "PM_D01" not in found and found["Q5"].kind == "report"
+
+
+def test_build_marks_extracts_and_the_agent_store_returns_them(tmp_path):
+    out = tool.build(_with_extracts(_queries(tmp_path / "q")), tmp_path / "packs", "20261211.10", KEY,
+                     now="2026-12-11T10:00:00Z")
+    raw = json.loads((out / "manifest.json").read_bytes())
+    entries = {e["id"]: e for e in raw["queries"]}
+    assert entries["PM_E01"]["kind"] == "extract" and entries["PM_E01"]["max_rows"] == qp.MAX_ROWS_LIMIT
+    assert "kind" not in entries["Q5"]                         # written only for extracts: report entries stay as before
+    q = qp.parse_manifest((out / "manifest.json").read_bytes()).query("PM_E01")
+    assert q.kind == "extract" and q.source == "pm"
+
+
+def _extract_result(status="ok", error_code=None, key="migration/Oregon/sync/extracts/p/PM_E01/x.csv.gz"):
+    def make(sqs):
+        cmd = decode_command(sqs.sent[-1][1])
+        arts = (Artifact(key, "ab" * 32, 10, 2),) if status == "ok" else ()
+        return encode(Result(cmd.command_id, cmd.run_id, "run_extract", status, {"rows": 2} if status == "ok" else {},
+                             arts, data={}, error_code=error_code, finished_at="2026-12-11T10:00:00Z"))
+    return make
+
+
+def test_run_extract_sends_the_command_and_saves_the_file_outside_the_repo(tmp_path):
+    sqs, s3 = FakeSqs([[_extract_result()]]), FakeS3()
+    s3.objects["migration/Oregon/sync/extracts/p/PM_E01/x.csv.gz"] = gzip.compress(b"a,b\n1,2\n")
+    path = tool.run_extract(sqs, s3, BUCKET, "cmd-url", "res-url", "20261211.10", "PM_E01", tmp_path / "work",
+                            wait_s=60, clock=iter(range(0, 1000, 20)).__next__, stamp="20261211_100000")
+    cmd = decode_command(sqs.sent[0][1])
+    assert cmd.kind == "run_extract" and cmd.params == {"pack": "20261211.10", "report": "PM_E01"}
+    assert cmd.run_id == "extracts" and cmd.command_id == "ext-PM_E01-20261211_100000"
+    assert path == tmp_path / "work" / "PM_E01_20261211_100000.csv" and path.read_bytes() == b"a,b\n1,2\n"
+
+
+def test_run_extract_refuses_an_output_folder_inside_the_repo(tmp_path):
+    with pytest.raises(tool.ToolError, match="outside the repo"):
+        tool.run_extract(FakeSqs([]), FakeS3(), BUCKET, "c", "r", "20261211.10", "PM_E01", tool.APP / "query_results",
+                         wait_s=60, clock=iter(range(0, 1000, 20)).__next__)
+
+
+def test_run_extract_failure_reports_the_code(tmp_path):
+    sqs = FakeSqs([[_extract_result("failed", "QUERY_KIND_MISMATCH")]])
+    with pytest.raises(tool.ToolError, match="QUERY_KIND_MISMATCH"):
+        tool.run_extract(sqs, FakeS3(), BUCKET, "c", "r", "20261211.10", "PM_E01", tmp_path, wait_s=60,
+                         clock=iter(range(0, 1000, 20)).__next__)

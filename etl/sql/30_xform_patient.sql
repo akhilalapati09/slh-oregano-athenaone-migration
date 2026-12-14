@@ -11,10 +11,25 @@ SELECT patient_profile_id, MAX(CASE WHEN seq = 1 THEN race_desc END) AS r1, MAX(
 CREATE CLUSTERED INDEX cx ON #race (patient_profile_id);
 SELECT patient_profile_id, ethnicity_desc AS e1 INTO #eth FROM src.patient_ethnicity WHERE seq = 1;
 CREATE CLUSTERED INDEX cx ON #eth (patient_profile_id);
-SELECT c.*, ROW_NUMBER() OVER (PARTITION BY c.patient_profile_id, c.role ORDER BY c.list_order, c.relationship_id DESC) AS rn
+-- contacts (P8/P9 live PM 12/11): PM never sets the guardian / emergency flags; Type 5 rows are the personal contacts.
+-- Guardian: flagged, labelled Guardian, or a Parent / Mother / Father of a minor (under 18 on 11/30/2026).
+-- Emergency contact: the first named contact (a 'Y' flag first), not the patient themself; an 'N' flag is skipped.
+SELECT c.*, ROW_NUMBER() OVER (PARTITION BY c.patient_profile_id, c.role
+                               ORDER BY c.flagged DESC, c.list_order, c.relationship_id DESC) AS rn
   INTO #contact
-  FROM (SELECT pc.*, 'guardian' AS role FROM src.patient_contact pc WHERE pc.is_guardian = 'Y'
-        UNION ALL SELECT pc.*, 'emergency' FROM src.patient_contact pc WHERE pc.is_emergency_contact = 'Y') c;
+  FROM (SELECT pc.*, 'guardian' AS role, CASE WHEN pc.is_guardian = 'Y' THEN 1 ELSE 0 END AS flagged
+          FROM src.patient_contact pc
+          JOIN src.patient sp ON sp.patient_profile_id = pc.patient_profile_id
+         WHERE (pc.is_guardian = 'Y' OR pc.relationship_desc LIKE '%Guardian%'
+                OR (sp.birthdate > DATEADD(year, -18, '2026-11-30')
+                    AND (pc.relationship_desc LIKE '%Parent%' OR pc.relationship_desc LIKE '%Mother%'
+                         OR pc.relationship_desc LIKE '%Father%')))
+           AND ISNULL(pc.is_guardian, '') <> 'N'
+        UNION ALL
+        SELECT pc.*, 'emergency', CASE WHEN pc.is_emergency_contact = 'Y' THEN 1 ELSE 0 END
+          FROM src.patient_contact pc
+         WHERE ISNULL(pc.is_emergency_contact, '') <> 'N' AND ISNULL(pc.relationship_desc, '') <> 'Patient'
+           AND NULLIF(LTRIM(RTRIM(CONCAT(pc.first_name, pc.last_name))), '') IS NOT NULL) c;
 DELETE #contact WHERE rn > 1;
 CREATE CLUSTERED INDEX cx ON #contact (patient_profile_id, role);
 
@@ -32,14 +47,23 @@ SELECT
   xform.fn_text(p.address1, 60) AS address, xform.fn_text(p.address2, 60) AS address_line_2, xform.fn_text(p.city, 30) AS city,
   p.state AS state_src, xform.fn_state(p.state) AS state, p.zip AS zip_src, xform.fn_zip(p.zip) AS zip,
   xform.fn_text(p.country, 50) AS country,
-  ph.home_src AS home_phone_src, ph.home AS home_phone, ph.work_src AS work_phone_src, ph.work AS work_phone,
-  ph.mobile_src AS mobile_phone_src, ph.mobile AS mobile_phone,
+  -- phones, rule A (ONA lead 12/11): athena Mobile = PM home (else cell, else another number); athena Home = PM cell, else
+  -- another non-work number; Work stays Work
+  CASE WHEN ph.home IS NOT NULL THEN COALESCE(ph.mobile_src, ph.other_src) WHEN ph.mobile IS NOT NULL THEN ph.other_src END
+    AS home_phone_src,
+  CASE WHEN ph.home IS NOT NULL THEN COALESCE(ph.mobile, ph.other) WHEN ph.mobile IS NOT NULL THEN ph.other END AS home_phone,
+  ph.work_src AS work_phone_src, ph.work AS work_phone,
+  COALESCE(ph.home_src, ph.mobile_src, ph.other_src) AS mobile_phone_src,
+  COALESCE(ph.home, ph.mobile, ph.other) AS mobile_phone,
   -- coded values (PM description -> athena valid value)
   p.contact_by_desc AS contact_preference_src,
   CASE WHEN p.contact_by_desc LIKE '%Portal%' THEN 'Portal'
-       WHEN p.contact_by_desc LIKE '%Cell%' OR p.contact_by_desc LIKE '%Mobile%' THEN 'Mobile Phone'
+       -- preference follows the number (rule A, user 12/11): PM home number is in athena Mobile; the cell is in Home when
+       -- the patient also has a home number
+       WHEN p.contact_by_desc LIKE '%Cell%' OR p.contact_by_desc LIKE '%Mobile%'
+         THEN CASE WHEN ph.home IS NOT NULL AND ph.mobile IS NOT NULL THEN 'Home Phone' ELSE 'Mobile Phone' END
        WHEN p.contact_by_desc LIKE '%Work%' THEN 'Work Phone'
-       WHEN p.contact_by_desc LIKE '%Home%' OR p.contact_by_desc = 'Phone' THEN 'Home Phone'
+       WHEN p.contact_by_desc LIKE '%Home%' OR p.contact_by_desc = 'Phone' THEN 'Mobile Phone'
        WHEN p.contact_by_desc LIKE '%Mail%' AND p.contact_by_desc NOT LIKE '%E%mail%' THEN 'Mail' END AS contact_preference,
   p.sexual_orientation_desc AS sexual_orientation_src,
   CASE WHEN p.sexual_orientation_desc IN ('Something else, please describe', 'Bisexual', 'Lesbian, gay or homosexual',
@@ -51,7 +75,10 @@ SELECT
                                        'Gender non-conforming (neither exclusively male nor female)',
                                        'Additional gender category / other, please specify', 'Choose not to disclose', 'Unknown')
        THEN p.gender_identity_desc END AS gender_identity,
-  xform.fn_text(p.nickname, 35) AS first_name_used,
+  -- ONA lead 12/09: Centricity copies the first name into Nickname -> athena showed 'First (First) Last';
+  -- a preferred name equal to the first name (ignoring case / spaces) is left blank.
+  CASE WHEN UPPER(LTRIM(RTRIM(p.nickname))) = UPPER(LTRIM(RTRIM(p.first_name))) THEN NULL
+       ELSE xform.fn_text(p.nickname, 35) END AS first_name_used,
   p.pronoun_desc AS preferred_pronouns_src,
   CASE WHEN p.pronoun_desc LIKE 'he/him%' THEN 'he/him' WHEN p.pronoun_desc LIKE 'she/her%' THEN 'she/her'
        WHEN p.pronoun_desc LIKE 'they/them%' THEN 'they/them' END AS preferred_pronouns,
@@ -152,11 +179,22 @@ LEFT JOIN ref.crosswalk xr3 ON xr3.xw = 'race'            AND xr3.pm_value = LTR
 LEFT JOIN ref.crosswalk xe  ON xe.xw  = 'ethnicity'       AND xe.pm_value  = LTRIM(RTRIM(COALESCE(et.e1, p.ethnicity_desc)))
 LEFT JOIN ref.crosswalk xl  ON xl.xw  = 'language'        AND xl.pm_value  = LTRIM(RTRIM(COALESCE(p.language_desc, p.pref_language_desc)))
 LEFT JOIN ref.crosswalk xs  ON xs.xw  = 'referral_source' AND xs.pm_value  = LTRIM(RTRIM(p.referral_source_desc))
-OUTER APPLY (SELECT MAX(CASE WHEN k = 'home' THEN v END) AS home, MAX(CASE WHEN k = 'home' THEN raw END) AS home_src,
-                    MAX(CASE WHEN k = 'work' THEN v END) AS work, MAX(CASE WHEN k = 'work' THEN raw END) AS work_src,
-                    MAX(CASE WHEN k = 'mobile' THEN v END) AS mobile, MAX(CASE WHEN k = 'mobile' THEN raw END) AS mobile_src
-               FROM (VALUES (p.phone1, p.phone1_type), (p.phone2, p.phone2_type), (p.phone3, p.phone3_type)) x(raw, t)
-              CROSS APPLY (SELECT xform.fn_phone_kind(x.t) AS k, xform.fn_phone(x.raw) AS v) y) ph
+OUTER APPLY (  -- first valid number per kind (slot order); 'other' = first untyped / message / second home number
+  SELECT MAX(CASE WHEN o.k = 'home' AND o.rk = 1 THEN o.v END) AS home,
+         MAX(CASE WHEN o.k = 'home' AND o.rk = 1 THEN o.raw END) AS home_src,
+         MAX(CASE WHEN o.k = 'work' AND o.rk = 1 THEN o.v END) AS work,
+         MAX(CASE WHEN o.k = 'work' AND o.rk = 1 THEN o.raw END) AS work_src,
+         MAX(CASE WHEN o.k = 'mobile' AND o.rk = 1 THEN o.v END) AS mobile,
+         MAX(CASE WHEN o.k = 'mobile' AND o.rk = 1 THEN o.raw END) AS mobile_src,
+         MAX(CASE WHEN o.oth = 1 AND o.ro = 1 THEN o.v END) AS other,
+         MAX(CASE WHEN o.oth = 1 AND o.ro = 1 THEN o.raw END) AS other_src
+    FROM (SELECT z.*, ROW_NUMBER() OVER (PARTITION BY z.oth ORDER BY z.n) AS ro
+            FROM (SELECT y.*, CASE WHEN y.v IS NOT NULL AND (y.k IS NULL OR (y.k = 'home' AND y.rk > 1)) THEN 1 ELSE 0 END AS oth
+                    FROM (SELECT x.n, x.raw, c.k, c.v,
+                                 ROW_NUMBER() OVER (PARTITION BY c.k ORDER BY CASE WHEN c.v IS NULL THEN 1 ELSE 0 END, x.n) AS rk
+                            FROM (VALUES (1, p.phone1, p.phone1_type), (2, p.phone2, p.phone2_type),
+                                         (3, p.phone3, p.phone3_type)) x(n, raw, t)
+                           CROSS APPLY (SELECT xform.fn_phone_kind(x.t) AS k, xform.fn_phone(x.raw) AS v) c) y) z) o) ph
 OUTER APPLY (SELECT MAX(CASE WHEN k = 'home' THEN v END) AS home, MAX(CASE WHEN k = 'mobile' THEN v END) AS mobile,
                     MAX(CASE WHEN ISNULL(k, '') <> 'fax' THEN v END) AS anyphone
                FROM (VALUES (g.phone1, g.phone1_type), (g.phone2, g.phone2_type), (g.phone3, g.phone3_type)) x(raw, t)

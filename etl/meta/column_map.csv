@@ -15,15 +15,15 @@ Demographicsmatch,13,City,PatientProfile,City,"Trim, cut to athena length (30)",
 Demographicsmatch,14,State or Province,PatientProfile,State,"Trim; kept only if 2 letters, upper-cased (R-STATE)",mapped
 Demographicsmatch,15,Zip Code,PatientProfile,Zip,"Dashes, spaces and line breaks removed (R-ZIP)",mapped
 Demographicsmatch,16,Country,PatientProfile,Country,Trim,mapped
-Demographicsmatch,17,Home Phone,PatientProfile,Phone1..3 where Phone?Type = Home*,"Punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
+Demographicsmatch,17,Home Phone,PatientProfile,"Phone1..3: the Cell* number, else an untyped / message / second Home* number","Rule A (ONA lead 12/11): only when the PM home number went to Mobile (or the cell did); punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
 Demographicsmatch,18,Work Phone,PatientProfile,Phone1..3 where Phone?Type = Work*/Business*/Office*,Same phone rule,mapped
-Demographicsmatch,19,Mobile Phone,PatientProfile,Phone1..3 where Phone?Type = Cell*/Mobile*,Same phone rule,mapped
+Demographicsmatch,19,Mobile Phone,PatientProfile,"Phone1..3: the Home* number, else Cell*, else an untyped / message number",Rule A (ONA lead 12/11): PM home -> athena mobile; same phone rule,mapped
 Demographicsmatch,20,Contact Preference,PatientProfile -> MedLists,ContactByMId -> Description,Portal->Portal; Cell/Mobile->Mobile Phone; Work->Work Phone; Home/Phone->Home Phone; Mail->Mail; else blank,mapped
 Demographicsmatch,21,Provider Group,,,Blank - set in athena import parameters,blank
 Demographicsmatch,22,Sexual Orientation,PatientProfile -> MedLists,SexualOrientationID -> Description,Kept only if one of athena's 6 values,mapped
 Demographicsmatch,23,Gender Identity,PatientProfile -> MedLists,GenderIdentityID -> Description,Kept only if one of athena's 9 values,mapped
 Demographicsmatch,24,Assigned Sex at Birth,,,Blank - no PM source / set in athena,blank
-Demographicsmatch,25,First Name Used,PatientProfile,Nickname,"Trim, cut to athena length (35)",mapped
+Demographicsmatch,25,First Name Used,PatientProfile,Nickname,"Trim, cut to athena length (35); blank when equal to First Name (ONA lead 12/09)",mapped
 Demographicsmatch,26,Preferred Pronouns,PatientProfile -> MedLists,PronounMId -> Description,"he/him, she/her, they/them; else blank",mapped
 Demographicsmatch,27,Homeless,,,Blank - no PM source / set in athena,blank
 Demographicsmatch,28,Agricultural Worker,,,Blank - no PM source / set in athena,blank
@@ -79,7 +79,7 @@ Demographicsmatch,77,Emergency Contact Relationship,PatientRelationship -> MedLi
 Demographicsmatch,78,Emergency Contact Phone,PatientContacts,Phone1..3,"Home, else work, else any; phone rule",mapped
 Demographicsmatch,79,Emergency Contact Mobile Phone,PatientContacts,Phone1..3 where type Cell*/Mobile*,Phone rule,mapped
 Demographicsmatch,80,Email,PatientProfile,EMailAddress,"Trim, cut to athena length (50)",mapped
-Demographicsmatch,81,Notes,PatientProfile,ProfileNotes,"Line breaks/tabs -> spaces, cut to 4000",mapped
+Demographicsmatch,81,Notes,PatientProfile,AlertNotes,"'Patient Alert Notes' box (ONA lead 12/11); line breaks/tabs -> spaces, cut to 4000",mapped
 Demographicsmatch,82,Deceased Date,PatientProfile,DeathDate,Date -> MM/DD/YYYY,mapped
 Demographicsmatch,83,Homebound,,,Blank - no PM source / set in athena,blank
 Demographicsmatch,84,Notice of Privacy Given,PatientProfile -> MedLists,PrivacyPolicyAcknowledgementMId -> Description,"Y if starts with Y or contains 'Acknowledg', else blank",mapped
@@ -97,9 +97,9 @@ Patientinsurance,4,Middle Name,PatientProfile,Middle,"Trim, cut to athena length
 Patientinsurance,5,Legal Sex,PatientProfile,Sex,Kept only if M / F / U,mapped
 Patientinsurance,6,DOB,PatientProfile,Birthdate,Date -> MM/DD/YYYY,mapped
 Patientinsurance,7,SSN,PatientProfile,SSN,Digits only; must be 9 digits; placeholders 000000000/999999999/123456789 blanked,mapped
-Patientinsurance,8,Home Phone,PatientProfile,Phone1..3 where Phone?Type = Home*,"Punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
+Patientinsurance,8,Home Phone,PatientProfile,"Phone1..3: the Cell* number, else an untyped / message / second Home* number","Rule A (ONA lead 12/11): only when the PM home number went to Mobile (or the cell did); punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
 Patientinsurance,9,Work Phone,PatientProfile,Phone1..3 where Phone?Type = Work*/Business*/Office*,Same phone rule,mapped
-Patientinsurance,10,Mobile Phone,PatientProfile,Phone1..3 where Phone?Type = Cell*/Mobile*,Same phone rule,mapped
+Patientinsurance,10,Mobile Phone,PatientProfile,"Phone1..3: the Home* number, else Cell*, else an untyped / message number",Rule A (ONA lead 12/11): PM home -> athena mobile; same phone rule,mapped
 Patientinsurance,11,Address,PatientProfile,Address1,"Trim, cut to athena length (60)",mapped
 Patientinsurance,12,Address Line 2,PatientProfile,Address2,"Trim, cut to athena length (60)",mapped
 Patientinsurance,13,City,PatientProfile,City,"Trim, cut to athena length (30)",mapped
@@ -153,9 +153,9 @@ Appointment,10,City,PatientProfile,City,"Trim, cut to athena length (30)",mapped
 Appointment,11,State or Province,PatientProfile,State,"Trim; kept only if 2 letters, upper-cased (R-STATE)",mapped
 Appointment,12,Zip Code,PatientProfile,Zip,"Dashes, spaces and line breaks removed (R-ZIP)",mapped
 Appointment,13,Country,PatientProfile,Country,Trim,mapped
-Appointment,14,Home Phone,PatientProfile,Phone1..3 where Phone?Type = Home*,"Punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
+Appointment,14,Home Phone,PatientProfile,"Phone1..3: the Cell* number, else an untyped / message / second Home* number","Rule A (ONA lead 12/11): only when the PM home number went to Mobile (or the cell did); punctuation removed, leading 1 dropped, kept only if 7/10 digits",mapped
 Appointment,15,Work Phone,PatientProfile,Phone1..3 where Phone?Type = Work*/Business*/Office*,Same phone rule,mapped
-Appointment,16,Mobile Phone,PatientProfile,Phone1..3 where Phone?Type = Cell*/Mobile*,Same phone rule,mapped
+Appointment,16,Mobile Phone,PatientProfile,"Phone1..3: the Home* number, else Cell*, else an untyped / message number",Rule A (ONA lead 12/11): PM home -> athena mobile; same phone rule,mapped
 Appointment,17,Department,Appointments -> DoctorFacility,FacilityId -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
 Appointment,18,Provider Name,Appointments -> DoctorFacility,DoctorId (else ResourceId) -> ListName,PM name - NEEDS CROSSWALK,needs crosswalk
 Appointment,19,Appointment Type,Appointments -> ApptType,ApptTypeId -> Name (fallback Appointments.Type),PM name - NEEDS CROSSWALK,needs crosswalk

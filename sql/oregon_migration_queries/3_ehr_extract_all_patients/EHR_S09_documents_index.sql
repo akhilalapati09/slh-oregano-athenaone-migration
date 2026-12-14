@@ -12,12 +12,14 @@
                       -> listed with include_flag N for review (not a final record yet - README D9).
                    R2 any clinical date (full history - README D1). CLINICALDATE = microseconds since 01/01/1960.
                    R3 document type -> athena Document Category: the dmap CTE below is the ONE mapping (README section 4).
-                      DROP types (system / superseded / error documents) are listed with include_flag N; ASK types wait for the
-                      client's decision (README D9) and are listed with include_flag ASK.
+                      DROP types (system / superseded / error documents) are listed with include_flag N. Mapping per the
+                      client's answers in our mapping workbook (11/29, read 12/04): SKIP = types the client does not
+                      migrate (and types without a name, e.g. 'type 32') - include_flag N.
                    R4 'Append' documents (addenda) are not separate documents: their text is added to the parent note
                       (DOCUMENT.XID = parent SDID) by segment 10.
                    R5 Department = location of care name -> needs the same department crosswalk as the PM files.
-                   R6 Internal Notes/Description = '<EMR document type> - <summary>' (searchable in athena).
+                   R6 Internal Notes/Description = '<EMR document type> - <summary>' (searchable in athena); Office Visit adds the
+                      visit date: 'Office Visit MM/DD/YYYY - <summary>' (client 11/29).
                    R7 OWNERSHIP (client feedback 2026-11-24): a document is the practice's when a practice user OWNS it
                       (DOCUMENT.USRID, the responsible user) or SIGNED it (DOCUMENT.PUBUSER). The ona CTE = the user
                       allowlist signed off from the EHR_A7 worksheet. Location of care is NOT used: the practice's
@@ -31,8 +33,8 @@
    NOTE          : no ampersand character anywhere in this file (SQL Developer / SQL*Plus read it as a substitution
                    variable and prompt for a value): it is written as CHR(38).
    HOW TO RUN    : F5 on ONA0067, enter one PM PatientId for :pm_patient_id. OUTPUT IS PHI - review on ONA0067 only. */
-WITH ona AS (  -- the practice's users (document owners / signers). NULL = not signed off yet: replace with the PVIDs
-               -- marked ours_y_n = Y in the EHR_A7 worksheet. Not -1: users -1, -2 and -3 are real users here.
+WITH ona AS (  -- the practice's users (document owners / signers). IN (NULL) = no list: the extract runner binds the
+               -- client's user list here (etl/ref/oregano/ona_user_pvids.csv). Not -1: users -1, -2, -3 are real.
   SELECT PVID FROM ML.USR WHERE PVID IN (NULL)),
 onaset AS (SELECT COUNT(*) AS n FROM ona),
 link AS (
@@ -50,7 +52,9 @@ dmap AS (
              THEN 'Encounter Document - Progress Note'
            WHEN dt.DESCRIPTION IN ('Office Procedure', '6 Minute Walk')
              THEN 'Encounter Document - Procedure Documentation'
-           WHEN dt.DESCRIPTION IN ('Consult', 'Consultation Report', 'Clinic Consult')
+           WHEN dt.DESCRIPTION IN ('Clinic Consult')
+             THEN 'Encounter Document - Progress Note'
+           WHEN dt.DESCRIPTION IN ('Consult', 'Consultation Report')
              THEN 'Clinical Document - Consult Note'
            WHEN dt.DESCRIPTION IN ('Operative Report', 'Hospital Procedure Report')
              THEN 'Clinical Document - Operative Note'
@@ -60,8 +64,9 @@ dmap AS (
            WHEN dt.DESCRIPTION IN ('Emergency Report')
              THEN 'Clinical Document - Emergency/Urgent Care'
            WHEN dt.DESCRIPTION IN ('Hospital Progress Note', 'Home Care Report', 'Rehab Report', 'Social Work Report',
-                                   'Cancer Care Alliance', 'Internal Other', 'External Other', 'Note to Chart',
-                                   'Care Plan', 'Clinical Summary')
+                                   'Cancer Care Alliance', 'External Other', 'Note to Chart', 'Care Plan',
+                                   'Clinical Summary', 'Handout', 'Research Visit', 'Internal Correspondence',
+                                   'External Correspondence', 'Rx Refill', 'Medical Letters')
              THEN 'Clinical Document'
            WHEN dt.DESCRIPTION IN ('Lab Report', 'Pathology Report', 'Cytology Report', 'Outside Lab Reports')
              THEN 'Lab Result'
@@ -73,23 +78,23 @@ dmap AS (
              THEN 'Medical Record Document - Historical Medical Record'
            WHEN dt.DESCRIPTION IN ('Immunizations')
              THEN 'Medical Record Document - Vaccination Record'
-           WHEN dt.DESCRIPTION IN ('Phone Note', 'Secure Message', 'Rx Refill', 'Pharmacy Responses', 'Rx Cancel')
+           WHEN dt.DESCRIPTION IN ('Phone Note', 'Secure Message', 'Pharmacy Responses', 'Rx Cancel')
              THEN 'Phone Message'
-           WHEN dt.DESCRIPTION IN ('Prior Authorization')
-             THEN 'Prescription - Prior Authorization Request'
-           WHEN dt.DESCRIPTION IN ('Signed Consents', 'Medical Consents')
+           WHEN dt.DESCRIPTION IN ('Internal Other', 'Prior Authorization')
+             THEN 'Admin'
+           WHEN dt.DESCRIPTION IN ('Signed Consents', 'Medical Consents', 'Omnibus')
              THEN 'Admin - Consent'
-           WHEN dt.DESCRIPTION IN ('Letter', 'Medical Letters', 'Clinic Letter', 'Internal Correspondence',
-                                   'External Correspondence', 'Patient Education Correspondence', 'Patient Portal Eform',
+           WHEN dt.DESCRIPTION IN ('Letter', 'Clinic Letter', 'Patient Education Correspondence', 'Patient Portal Eform',
                                    'Disability', 'Workers Comp')
              THEN 'Admin - Signed Forms ' || CHR(38) || ' Letters'
            WHEN dt.DESCRIPTION IN ('Append')
              THEN 'APPEND'
            WHEN dt.DESCRIPTION IN ('Clinical Lists Update', 'Replaced Document', 'Filed in Error', 'Registration Update',
-                                   'ZZZ ERROR', 'zzDoNotUse', 'Printed EPCS', 'Omnibus', 'PCP - Referring Provider')
+                                   'ZZZ ERROR', 'zzDoNotUse', 'Printed EPCS', 'PCP - Referring Provider')
              THEN 'DROP'
-           WHEN dt.DESCRIPTION IN ('Preload', 'Handout', 'CHADIS', 'WCE', 'Research Visit', 'Photographs', 'ezAccess')
-             THEN 'ASK'
+           WHEN dt.DESCRIPTION IN ('Preload', 'ezAccess', 'WCE', 'CHADIS', 'Photographs')
+             THEN 'SKIP'
+           WHEN dt.DESCRIPTION IS NULL THEN 'SKIP'
            ELSE 'UNMAPPED' END AS category
     FROM ML.DOCTYPES dt)
 SELECT /*csv*/
@@ -98,32 +103,36 @@ SELECT /*csv*/
   pat.SEX AS "Legal Sex",
   l.NAME                                                         AS "Department",
   TO_CHAR(DATE '1960-01-01' + d.CLINICALDATE / 86400000000, 'MM/DD/YYYY HH24:MI') AS "Document Date/Time",
-  CASE WHEN m.category NOT IN ('DROP', 'ASK', 'UNMAPPED', 'APPEND') THEN m.category END AS "Document Category",
+  CASE WHEN m.category NOT IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN m.category END AS "Document Category",
   CAST(NULL AS VARCHAR2(200))                                    AS "Document Label",
   CAST(NULL AS VARCHAR2(400))                                    AS "Document Link",   -- set by the extractor (PDF in S3)
-  SUBSTR(NVL(m.doc_type, 'type ' || d.DOCTYPE) || CASE WHEN d.SUMMARY IS NOT NULL THEN ' - ' || d.SUMMARY END, 1, 4000)
+  SUBSTR(NVL(m.doc_type, 'type ' || d.DOCTYPE)
+         || CASE WHEN m.doc_type = 'Office Visit'
+                 THEN ' ' || TO_CHAR(DATE '1960-01-01' + d.CLINICALDATE / 86400000000, 'MM/DD/YYYY') END
+         || CASE WHEN d.SUMMARY IS NOT NULL THEN ' - ' || d.SUMMARY END, 1, 4000)
                                                                  AS "Internal Notes/Description",
   SUBSTR(TRIM(u.LASTNAME || ', ' || u.FIRSTNAME), 1, 4000)       AS "Notes",            -- responsible provider
   'N'                                                            AS "Deleted Y/N",
-  pat.ehr_mrn AS src_ehr_mrn, d.SDID AS src_document_id, m.doc_type AS src_doc_type, m.category AS src_category,
+  pat.ehr_mrn AS src_ehr_mrn, d.SDID AS src_document_id, m.doc_type AS src_doc_type, NVL(m.category, 'SKIP') AS src_category,
   d.STATUS AS src_status, d.MIMETYPE AS src_mimetype, d.LOCOFCARE AS src_location_id,
   (SELECT COUNT(*) FROM ML.DOCUMENT a WHERE a.XID = d.SDID AND a.PID = d.PID AND a.STATUS = 'S') AS src_addenda,
   TRIM(su.LASTNAME || ', ' || su.FIRSTNAME) AS src_signed_by, d.FINALSIGN AS src_final_signature,
+  d.USRID AS src_owner_pvid, d.PUBUSER AS src_signer_pvid,   -- user IDs: matched to the client's user list (owner OR signer)
   d.ORIGIN AS src_origin, d.SOURCENAME AS src_external_source, d.EXTDOCID AS src_external_doc_id,
   d.CONFTYPE AS src_confidentiality, d.VISDOCID AS src_visible_doc_id,
   TO_CHAR(d.DB_CREATE_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_created,
   TO_CHAR(d.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
   CASE WHEN os.n = 0 THEN 'UNCONFIRMED' WHEN ow.PVID IS NOT NULL AND sg.PVID IS NOT NULL THEN 'BOTH'
        WHEN ow.PVID IS NOT NULL THEN 'OWNER' WHEN sg.PVID IS NOT NULL THEN 'SIGNER' ELSE 'N' END AS practice_owned,
-  CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'N' WHEN m.category IN ('DROP', 'UNMAPPED', 'APPEND') THEN 'N'
-       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'N'
-       WHEN m.category = 'ASK' THEN 'ASK' ELSE 'Y' END             AS include_flag,
+  CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'N'
+       WHEN NVL(m.category, 'SKIP') IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN 'N'
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'N' ELSE 'Y' END             AS include_flag,
   CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'not signed (unsigned / on hold / in progress) - review'
        WHEN m.category = 'DROP' THEN 'system / superseded / error document type'
+       WHEN NVL(m.category, 'SKIP') = 'SKIP' THEN 'client decision: document type not migrated (mapping sheet 11/29)'
        WHEN m.category = 'APPEND' THEN 'addendum - added to parent'
        WHEN m.category = 'UNMAPPED' THEN 'document type not mapped'
-       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'document not owned or signed by a practice user'
-       WHEN m.category = 'ASK' THEN 'waiting for client decision' END AS exclude_reason
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'document not owned or signed by a practice user' END AS exclude_reason
 FROM ML.DOCUMENT d
 JOIN pat ON pat.PID = d.PID
 CROSS JOIN onaset os

@@ -10,7 +10,12 @@ Checks per file with an athena spec (Demographicsmatch, Patientinsurance, Appoin
   Required columns not blank, max length, formats (dates, sex, phone, state, ZIP, time, duration, NPI, literal 'NULL').
 Across files: every patient in insurance / appointments / encounters / CRN exists in Demographicsmatch, no duplicate match
 key, Record Number Category values, CRN Legacy EHR ID rows = Demographicsmatch pair 2, providers on future appointments
-present in the provider file with a valid NPI."""
+present in the provider file with a valid NPI.
+Documents files (documents/Documents_NNNN.csv from oregon_sync/controller/athena_documents.py, spec 'Document'): the spec
+checks plus Document Date/Time MM/DD/YYYY HH24:MI not in the future, category in etl/meta/athena_document_categories.csv,
+s3:// link to an accepted file type, no label for Encounter / Medical Record / Cover Sheet / Prescription categories,
+Department in the department crosswalk - while that crosswalk is empty: one warning DEPARTMENT_CROSSWALK_EMPTY, not per row.
+A folder with only Documents files (no demographicsmatch.csv) is validated as such."""
 from __future__ import annotations
 
 import collections
@@ -33,15 +38,18 @@ PATIENT_KEY = {"demographicsmatch.csv": "Client Record Number 1", "patientinsura
                "encounter_history.csv": "Client Record Number"}
 PM_CATEGORY, EHR_CATEGORY = "Legacy Patient ID", "Legacy EHR ID"
 # issues athena rejects the row for; everything else is reported as a warning (value dropped / informational)
-REJECTING = {"REQUIRED_BLANK", "BAD_DATE", "BAD_TIME", "BAD_INTEGER", "LITERAL_NULL"}
+REJECTING = {"REQUIRED_BLANK", "BAD_DATE", "BAD_TIME", "BAD_INTEGER", "LITERAL_NULL", "BAD_DATETIME", "FUTURE_DATE",
+             "BAD_CATEGORY", "BAD_LINK"}
 XW_DIR = Path(__file__).resolve().parent / "ref" / "oregano"
+DOCUMENT_CATEGORIES = Path(__file__).resolve().parent / "meta" / "athena_document_categories.csv"
+DOCUMENT_GLOBS = ("documents/Documents_*.csv", "Documents_*.csv")
 LOOKUPS = {  # (athena file, column) -> crosswalk whose athena values are the only accepted inputs
     ("Appointment", "Department"): "department", ("Appointment", "Provider Name"): "provider",
     ("Appointment", "Appointment Type"): "appt_type", ("Demographicsmatch", "Primary Department"): "department",
     ("Demographicsmatch", "Usual Provider"): "provider", ("Demographicsmatch", "Race"): "race",
     ("Demographicsmatch", "Race2"): "race", ("Demographicsmatch", "Race3"): "race",
     ("Demographicsmatch", "Ethnicity 1"): "ethnicity", ("Demographicsmatch", "Primary Language"): "language",
-    ("Demographicsmatch", "Referral Source"): "referral_source"}
+    ("Demographicsmatch", "Referral Source"): "referral_source", ("Document", "Department"): "department"}
 # athena values the ETL sends when PM has no value (30_xform_patient): valid without a crosswalk row
 DEFAULTS = {("Demographicsmatch", "Race"): "Patient Declined", ("Demographicsmatch", "Ethnicity 1"): "Patient Declined",
             ("Demographicsmatch", "Primary Language"): "Patient Declined"}
@@ -58,6 +66,15 @@ def crosswalk_values(xw: str) -> set[str]:
 def lookups_for(spec) -> dict[str, set[str]]:
     return {col: crosswalk_values(xw) | ({DEFAULTS[name, col]} if (name, col) in DEFAULTS else set())
             for (name, col), xw in LOOKUPS.items() if spec and name == spec.name}
+
+
+def document_categories() -> set[str]:
+    with DOCUMENT_CATEGORIES.open(newline="", encoding="utf-8-sig") as fh:
+        return {r["NAME"].strip() for r in csv.DictReader(fh) if (r.get("NAME") or "").strip()}
+
+
+def document_files(folder: Path) -> list[Path]:
+    return sorted({p for pattern in DOCUMENT_GLOBS for p in folder.glob(pattern)})
 
 
 def is_reject(spec, col: str, code: str) -> bool:
@@ -78,6 +95,7 @@ class FileResult:
     rows_rejected: int = 0
     has_spec: bool = True
     rejecting: set = field(default_factory=set)     # (column, code) pairs athena rejects the row for
+    warnings: list[str] = field(default_factory=list)   # file-level notes, e.g. DEPARTMENT_CROSSWALK_EMPTY
 
 
 @dataclass
@@ -103,12 +121,14 @@ class Report:
             out.append(f"  {name}: {f.rows:,} rows | rows athena would REJECT: {f.rows_rejected:,}")
             for h in f.headers:
                 out.append(f"     header  {h}")
+            for code in f.warnings:
+                out.append(f"     warn    {code} (reported once for the file, not per row)")
             for (col, code), n in sorted(f.issues.items(), key=lambda kv: -kv[1]):
                 tag = "REJECT" if (col, code) in f.rejecting else "warn  "
                 out.append(f"     {tag}  {col}: {code} {n:,}")
             if not f.has_spec:
                 out.append("     no athena import spec (agreed format) - checked across files only")
-            elif not f.headers and not f.issues:
+            elif not f.headers and not f.issues and not f.warnings:
                 out.append("     OK - headers match the spec, no issues")
         out.append("")
         out.append("== Across files")
@@ -129,17 +149,21 @@ def _read(path: Path):
     return fh, csv.DictReader(fh)
 
 
-def check_file(path: Path, spec) -> tuple[FileResult, list[dict]]:
+def check_file(path: Path, spec, extra=None) -> tuple[FileResult, list[dict]]:
+    """extra: row -> more (column, code) issues (the Documents rules)."""
     res, keep = FileResult(), []
     fh, rd = _read(path)
     with fh:
         res.headers = rules.header_issues(list(rd.fieldnames or []), spec) if spec else []
         res.has_spec = spec is not None
         lk = lookups_for(spec)
+        if spec is not None and spec.name == "Document" and not lk.get("Department"):
+            lk.pop("Department", None)
+            res.warnings.append("DEPARTMENT_CROSSWALK_EMPTY")
         for row in rd:
             res.rows += 1
             if spec:
-                issues = rules.row_issues(row, spec, lk)
+                issues = rules.row_issues(row, spec, lk) + (extra(row) if extra else [])
                 for i in issues:
                     res.issues[i] += 1
                     if is_reject(spec, *i):
@@ -152,9 +176,19 @@ def check_file(path: Path, spec) -> tuple[FileResult, list[dict]]:
     return res, keep
 
 
-def validate(folder: Path) -> Report:
+def validate_documents(folder: Path, rep: Report, specs, now: datetime.datetime) -> None:
+    categories = document_categories()
+    for path in document_files(folder):
+        res, _ = check_file(path, specs["Document"], lambda row: rules.document_issues(row, categories, now))
+        rep.files[path.relative_to(folder).as_posix()] = res
+
+
+def validate(folder: Path, now: datetime.datetime | None = None) -> Report:
     specs = load_specs()
     rep = Report(str(folder))
+    validate_documents(folder, rep, specs, now or datetime.datetime.now())
+    if not (folder / "demographicsmatch.csv").exists() and rep.files:
+        return rep                                   # a Documents-only folder
     keys: dict[str, list[dict]] = {}
     for name in list(SPEC_FILES) + ["encounter_history.csv"]:
         p = folder / name
@@ -213,8 +247,8 @@ def validate(folder: Path) -> Report:
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     folder = Path(argv[0]) if argv else None
-    if not folder or not (folder / "demographicsmatch.csv").exists():
-        print("usage: python etl\\validate_load.py <run folder with demographicsmatch.csv ...>")
+    if not folder or not ((folder / "demographicsmatch.csv").exists() or document_files(folder)):
+        print("usage: python etl\\validate_load.py <run folder with demographicsmatch.csv ... or documents/Documents_*.csv>")
         return 2
     rep = validate(folder)
     text = rep.render()

@@ -21,7 +21,7 @@ import re
 from dataclasses import dataclass
 
 FORMAT = 1
-SOURCES = ("ehr",)                      # v1: athenaFlow (Oracle) only; PM T-SQL with DECLARE is not supported yet
+SOURCES = ("ehr", "pm")                 # athenaFlow (Oracle); PM (SQL Server, single SELECT - agent 2.4.0 and later)
 KEY_BYTES = 32
 MAX_ROWS_LIMIT = 1_000_000
 DEFAULT_MAX_ROWS = 200_000
@@ -30,6 +30,8 @@ _VERSION = re.compile(r"\d{8}\.\d{1,3}")
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _ENTRY_KEYS = {"id", "source", "file", "sha256", "after_hours", "max_rows", "origin"}
+_OPTIONAL_KEYS = {"heavy", "kind"}  # heavy: longer time limits, written only when true; kind: written only for "extract"
+KINDS = ("report", "extract")       # extract (agent 3.0.0): a patient-level PM file for athena, run by run_extract only
 _DOC_KEYS = {"format", "pack", "created_at", "queries"}
 _BLOCKED = re.compile(
     r"\b(INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|RENAME|COMMIT|ROLLBACK|SAVEPOINT|EXEC|EXECUTE"
@@ -55,6 +57,8 @@ class Query:
     after_hours: bool
     max_rows: int
     origin: str
+    heavy: bool = False
+    kind: str = "report"
 
 
 @dataclass(frozen=True)
@@ -113,14 +117,19 @@ def is_report_id(value: object) -> bool:
 
 
 def _query(raw: object) -> Query:
-    if not isinstance(raw, dict) or set(raw) != _ENTRY_KEYS:
+    if not isinstance(raw, dict) or not _ENTRY_KEYS <= set(raw) <= _ENTRY_KEYS | _OPTIONAL_KEYS:
+        raise PackError("PACK_INVALID")
+    if not isinstance(raw.get("heavy", False), bool):
+        raise PackError("PACK_INVALID")
+    if "kind" in raw and (raw["kind"] != "extract" or raw["source"] != "pm"):    # written only for a PM extract
         raise PackError("PACK_INVALID")
     ok = (is_report_id(raw["id"]) and raw["source"] in SOURCES and raw["file"] == f"{raw['id']}.sql"
           and isinstance(raw["sha256"], str) and _SHA.fullmatch(raw["sha256"]) and isinstance(raw["after_hours"], bool)
           and type(raw["max_rows"]) is int and 0 < raw["max_rows"] <= MAX_ROWS_LIMIT and isinstance(raw["origin"], str))
     if not ok:
         raise PackError("PACK_INVALID")
-    return Query(raw["id"], raw["source"], raw["file"], raw["sha256"], raw["after_hours"], raw["max_rows"], raw["origin"])
+    return Query(raw["id"], raw["source"], raw["file"], raw["sha256"], raw["after_hours"], raw["max_rows"], raw["origin"],
+                 raw.get("heavy", False), raw.get("kind", "report"))
 
 
 def parse_manifest(data: bytes) -> Manifest:

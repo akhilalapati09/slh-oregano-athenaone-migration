@@ -10,16 +10,19 @@ sources, so it can never drift from what was reviewed (same approach as ehr_brid
       setup.cmd                    installs requirements into the user profile (no admin)
       1_set_secrets.cmd            creates %LOCALAPPDATA%\\oregon_sync\\.env.config (current user only) and opens it
       2_check.cmd                  PASS / FAIL check of config, secrets, queues, PM, EHR, work folder
-      3_install_task.cmd           autostart at logon: per-user scheduled task, else a HKCU ...\\Run startup entry
+      3_install_task.cmd           autostart at logon: per-user scheduled task, else a HKCU ...\\Run startup entry; both start
+                                   the launcher (oregon_sync.agent.launcher), which runs the current version (self-update)
       4_stop.cmd                   creates %LOCALAPPDATA%\\oregon_sync\\STOP - the agent stops after the current command
       5_uninstall.cmd              removes the scheduled task and the startup entry
       6_restart.cmd                stop, wait until the agent has exited, clear STOP, start again (one step)
       oregon_sync/                 agent + common package code (no tests, no controller code)
       ehr_bridge/                  clinical_extract.py + segment_test.py (the signed-off EHR runner the agent reuses)
       queries/3_ehr_extract/       the by-person EHR segment queries (segment_test.PACK resolves <bundle>/queries)
+      ref/ona_user_pvids.csv       the client's user list for the ona CTE of S09 / S11 (one column PVID - IDs, no names)
+      ref/document_roots.txt       the network share roots extract_documents may read (share paths only)
       MANIFEST.txt                 build time + sha256 of every file
 
-Contains code, queries and templates only - no data, no secrets file, no passwords.
+Contains code, queries, templates and the user ID list only - no patient data, no secrets file, no passwords.
     py -m oregon_sync.build_agent_bundle       -> dist/oregon_sync_agent/ + dist/oregon_sync_agent_<date>.zip"""
 from __future__ import annotations
 
@@ -31,6 +34,7 @@ from pathlib import Path
 from xml.sax.saxutils import escape
 
 from oregon_sync.agent.config import STATE_DIR_NAME
+from oregon_sync.agent.version import AGENT_VERSION
 
 HERE = Path(__file__).resolve().parent          # oregon_sync/
 ROOT = HERE.parent
@@ -42,9 +46,11 @@ SKIP_DIRS = {"tests", "__pycache__", ".pytest_cache"}
 TOP_LEVEL = ("requirements.txt", "agent_config.example.json", "env.config.example")  # from oregon_sync/agent/
 EHR_FILES = ("clinical_extract.py", "segment_test.py")
 SEGMENT_QUERIES = ROOT / "sql" / "oregon_migration_queries" / "3_ehr_extract"
+REFERENCE_FILES = ((ROOT / "etl" / "ref" / "oregano" / "ona_user_pvids.csv", "ref/ona_user_pvids.csv"),  # ehr.USER_LIST_FILES
+                   (ROOT / "etl" / "ref" / "oregano" / "document_roots.txt", "ref/document_roots.txt"))  # config.DOCUMENT_ROOT_FILES
 STATE = rf"%LOCALAPPDATA%\{STATE_DIR_NAME}"     # the agent's fixed state folder (config.local_app_dir), as cmd.exe writes it
 TASK_NAME = "Oregon Sync Agent"
-RUN_ARGS = "-m oregon_sync.agent.main run"
+RUN_ARGS = "-m oregon_sync.agent.launcher"      # the launcher starts `-m oregon_sync.agent.main run` from the current version
 TASK_TEMPLATE = "agent_task.xml"
 
 # Fills the task template at install time from environment variables (USERDOMAIN, USERNAME, PYW, APP), XML-escaped, and
@@ -62,7 +68,7 @@ rem Installs the Python packages of the sync agent into YOUR user profile (no ad
 rem Needs outbound HTTPS to pypi.org and files.pythonhosted.org this once.
 cd /d "%~dp0"
 py -m pip install --user --disable-pip-version-check -r requirements.txt || goto :failed
-py -c "import boto3, oracledb, pytds; print('OK - packages installed')" || goto :failed
+py -c "import boto3, oracledb, pytds, pypdf, PIL; print('OK - packages installed')" || goto :failed
 pause
 exit /b 0
 :failed
@@ -91,8 +97,12 @@ exit /b 1
 
 CHECK_CMD = r"""@echo off
 rem Checks settings, secrets, both queues, PM read-only login, EHR read and the work folder. PASS / FAIL lines only.
+rem Checks the version the agent runs: this folder, or versions\<version> after an update (current.json).
 cd /d "%~dp0"
-py -m oregon_sync.agent.main check --config "%~dp0agent_config.json"
+set "AGENTDIR=%~dp0."
+for /f "delims=" %%D in ('py -m oregon_sync.agent.launcher where') do set "AGENTDIR=%%D"
+cd /d "%AGENTDIR%"
+py -m oregon_sync.agent.main check --config "%AGENTDIR%\agent_config.json"
 pause
 """
 
@@ -159,7 +169,7 @@ del "@STATE@\STOP" >nul 2>&1
 schtasks /Run /TN "@TASK_NAME@" >nul 2>&1 && goto :started
 for /f "delims=" %%P in ('py -c "import os, sys; print(os.path.join(sys.exec_prefix, 'pythonw.exe'))"') do set "PYW=%%P"
 if not exist "%PYW%" goto :failed
-start "" /D "%~dp0." "%PYW%" -m oregon_sync.agent.main run
+start "" /D "%~dp0." "%PYW%" @RUN_ARGS@
 :started
 timeout /t 10 /nobreak >nul
 py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :failed
@@ -190,7 +200,7 @@ pause
 
 README = """# Oregon - sync agent package
 
-Built @BUILT@ from the project sources - see `MANIFEST.txt` for the checksum of every file.
+Agent version @VERSION@, built @BUILT@ from the project sources - see `MANIFEST.txt` for the checksum of every file.
 
 ## What the agent does
 It runs in your Windows session on this machine, asks an AWS queue (SQS) for work, and for each command reads the PM database
@@ -235,6 +245,16 @@ agent refuses to start with `PM_TLS_UNAVAILABLE` rather than log in unencrypted)
   The agent refuses to start while the STOP file exists or while another agent of yours is running.
 - Remove the autostart: **`5_uninstall.cmd`** (deletes the scheduled task and the startup entry, where present).
 
+## Updates
+Versions are semantic, MAJOR.MINOR.PATCH (this folder: @VERSION@): a new feature raises MAJOR, a minor enhancement
+MINOR, a bug fix PATCH. The tray tooltip and `agent.log` (`agent_started ... version=`) show the version running.
+The agent can update itself from signed releases (command `update_agent`, only to a newer version): a new version is
+installed next to this one in `versions\\<version>\\` (e.g. `versions\\2.0.1\\`, with a copy of `agent_config.json`),
+checked, and named in `current.json`; the autostart runs the launcher, which starts the version named there and goes back
+to the previous one if the new one does not start (`@STATE@\\launcher.log`). This folder is never changed by an update.
+After an update, change settings in `versions\\<version>\\agent_config.json` (`2_check.cmd` checks that one). Delete
+`current.json` to run this folder again.
+
 ## Where things are
 | Path | What |
 |---|---|
@@ -247,7 +267,7 @@ agent refuses to start with `PM_TLS_UNAVAILABLE` rather than log in unencrypted)
 
 def task_xml(user: str, pythonw: str, app: str) -> str:
     """Task Scheduler 1.2 definition: at logon of `user` only, running as that user (interactive token, least privilege), one
-    instance at a time, no execution time limit: `pythonw -m oregon_sync.agent.main run` in folder `app`. Values are
+    instance at a time, no execution time limit: `pythonw -m oregon_sync.agent.launcher` in folder `app`. Values are
     XML-escaped; the bundle ships it with @USER@ / @PYTHONW@ / @APP@ placeholders that RENDER_PY fills in at install time."""
     user, pythonw, app = escape(user), escape(pythonw), escape(app)
     return f"""<?xml version="1.0" encoding="UTF-16"?>
@@ -288,7 +308,7 @@ def task_xml(user: str, pythonw: str, app: str) -> str:
 
 def _fill(text: str, built: str = "") -> str:
     values = {"@STATE@": STATE, "@TASK_NAME@": TASK_NAME, "@TASK_TEMPLATE@": TASK_TEMPLATE, "@RUN_ARGS@": RUN_ARGS,
-              "@RENDER_PY@": RENDER_PY, "@BUILT@": built}
+              "@RENDER_PY@": RENDER_PY, "@BUILT@": built, "@VERSION@": AGENT_VERSION}
     for placeholder, value in values.items():
         text = text.replace(placeholder, value)
     return text
@@ -318,6 +338,7 @@ def files_to_copy() -> list[tuple[Path, str]]:
     out += [(AGENT / name, name) for name in TOP_LEVEL]
     out += [(ROOT / "ehr_bridge" / name, f"ehr_bridge/{name}") for name in EHR_FILES]
     out += [(p, f"queries/3_ehr_extract/{p.name}") for p in sorted(SEGMENT_QUERIES.glob("*.sql"))]
+    out += list(REFERENCE_FILES)
     return out
 
 
@@ -336,7 +357,7 @@ def build(dist: Path, today: str | None = None) -> tuple[Path, Path]:
         (target / rel).write_text(_fill(text, built), encoding="utf-8", newline=newline)
     template = task_xml("@USER@", "@PYTHONW@", "@APP@")  # utf-16-le + explicit BOM: byte order fixed whatever the host
     (target / TASK_TEMPLATE).write_text("\ufeff" + template, encoding="utf-16-le", newline="\r\n")
-    lines = [f"{NAME} built {built}", "sha256  path"]
+    lines = [f"{NAME} agent version {AGENT_VERSION} built {built}", "sha256  path"]
     for p in sorted(x for x in target.rglob("*") if x.is_file()):
         lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(target).as_posix()}")
     (target / "MANIFEST.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")

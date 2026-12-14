@@ -591,15 +591,18 @@ OPERATOR_ACTIONS = {"sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage"
 
 
 def _single_user_rules(doc, folder):
-    """One user runs the agent and our operator tools: it may read only query packs and reports, write only its sync/
-    uploads and query packs, list only those two prefixes, and never delete, purge or use wildcards."""
+    """One user runs the agent and our operator tools: it may read only inside the client folder (query packs, reports,
+    extract batches and other migration files), write only its sync/ uploads and query packs (agent releases included:
+    query-packs/agent-releases/), list only packs and reports, and never delete, purge or use wildcards."""
     grants = _grants(doc)
     allowed = {a for a, _ in grants}
     assert allowed <= AGENT_ACTIONS_COMMANDS | AGENT_ACTIONS_RESULTS | AGENT_ACTIONS_S3 | AGENT_ACTIONS_PACKS | OPERATOR_ACTIONS
     assert not allowed & {"s3:DeleteObject", "sqs:PurgeQueue", "sqs:DeleteQueue"} and all("*" not in a for a in allowed)
     assert all(r != "*" for _, r in grants)
     reads = [r for a, r in grants if a == "s3:GetObject"]
-    assert reads and all(r.endswith((f"{folder}/query-packs/*", f"{folder}/sync/reports/*")) for r in reads)
+    assert reads and all(r.endswith((f"{folder}/query-packs/*", f"{folder}/*")) for r in reads)
+    buckets = {r.split(":::")[1].split("/")[0] for r in reads if r.endswith(f"{folder}/*") and "query-packs" not in r}
+    assert buckets == {"slh-rpa-intg", "slh-rpa"}                                  # operator reads the whole client folder
     writes = [r for a, r in grants if a == "s3:PutObject"]
     assert writes and all(r.endswith((f"{folder}/sync/*", f"{folder}/query-packs/*")) for r in writes)
     for stmt in doc["Statement"]:
@@ -625,6 +628,20 @@ def test_agent_user_policy_is_agent_plus_operator_only():
     assert {r for a, r in grants if a == "sqs:SendMessage"} == {commands, results}
     for action in {a for a, _ in grants}:          # the boundary must allow everything the policy grants
         assert action in {a for a, _ in _grants(json.loads(AGENT_BOUNDARY_JSON.read_text(encoding="utf-8")))}
+
+
+def test_agent_releases_need_no_grant_of_their_own():
+    """Releases live under <client>/query-packs/agent-releases/ (agent_release.release_prefix): the existing query-packs
+    grants let the operator publish and list them and the agent read them, so no policy names agent-releases."""
+    for path in (AGENT_USER_JSON, AGENT_BOUNDARY_JSON):
+        assert "agent-releases" not in path.read_text(encoding="utf-8")
+    user = json.loads(AGENT_USER_JSON.read_text(encoding="utf-8"))
+    for action in ("s3:PutObject", "s3:GetObject"):
+        granted = {r for a, r in _grants(user) if a == action}
+        assert {f"arn:aws:s3:::{b}/migration/Oregon/query-packs/*" for b in ("slh-rpa-intg", "slh-rpa")} <= granted
+    listed = [s["Condition"]["StringLike"]["s3:prefix"] for s in user["Statement"] if "s3:ListBucket" in _actions(s)]
+    assert listed and all("migration/Oregon/query-packs/*" in prefixes for prefixes in listed)
+
 
 def test_deployer_cannot_touch_the_boundary_policy(deployer):
     for stmt in _allow_statements(deployer):

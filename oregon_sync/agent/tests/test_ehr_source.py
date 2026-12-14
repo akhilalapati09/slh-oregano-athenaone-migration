@@ -351,3 +351,37 @@ def test_report_refuses_a_network_path():
     with pytest.raises(EhrSourceError) as err:
         EhrSource(db).report("SELECT 1 FROM DUAL", Path("//server/share/r.csv.gz"), 10)
     assert err.value.code == "OUT_DIR_NOT_LOCAL"
+
+
+# ---------- attached files (S11) and the client user list ----------
+
+
+def test_document_segment_s11_is_accepted_and_binds_the_user_list(tmp_path):
+    from ehr_bridge.tests.test_s11_attached_files import ListCon
+    seen: list = []
+    source = EhrSource(ce.Db("pw", connect=lambda *a: ListCon(seen)), user_pvids=("1000000000000001",))
+    rows = source.extract(IDS, tmp_path / "o", segments=ehr.DOCUMENT_SEGMENTS)
+    assert list(rows) == ["EHR_S11_attached_files"] and source.user_pvids == ("1000000000000001",)
+    assert seen[0][1]["ona_pvids"] == ["1000000000000001"] and "TABLE(:ona_pvids)" in seen[0][0]
+
+
+def test_without_a_user_list_the_runner_keeps_the_placeholder(tmp_path):
+    from ehr_bridge.tests.test_s11_attached_files import ListCon
+    seen: list = []
+    EhrSource(ce.Db("pw", connect=lambda *a: ListCon(seen))).extract(IDS, tmp_path / "o", segments=("S09",))
+    assert "ona_pvids" not in seen[0][1] and ce.ONA_PLACEHOLDER in seen[0][0]
+
+
+def test_user_list_loads_from_the_first_existing_file(tmp_path):
+    bundled, repo = tmp_path / "ref.csv", tmp_path / "repo.csv"
+    repo.write_text("PVID\n1000000000000002\n", encoding="utf-8")
+    assert ehr.load_user_pvids([bundled, repo]) == ("1000000000000002",)
+    assert ehr.load_user_pvids([bundled]) == ()
+    bundled.write_text("PVID,staff_name\n1,X\n", encoding="utf-8")
+    with pytest.raises(EhrSourceError) as err:
+        ehr.load_user_pvids([bundled, repo])
+    assert err.value.code == "USER_LIST_INVALID"
+
+
+def test_the_repo_user_list_is_found():
+    assert len(ehr.load_user_pvids()) == 400

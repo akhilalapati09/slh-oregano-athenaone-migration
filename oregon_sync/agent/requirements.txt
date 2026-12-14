@@ -18,3 +18,7 @@ pycparser==3.12
 typing_extensions==4.16.0
 # PM database (SQL Server): pure-Python driver, no dependencies
 python-tds==1.17.1
+# extract_documents: page counts of attached files (athena limit 175 pages). pypdf is pure Python, no dependencies here
+# (Python >= 3.11); pillow has a cp315 win_amd64 wheel (checked with pip download --python-version 3.15, 2026-12-02)
+pypdf==7.2.0
+pillow==13.0.0

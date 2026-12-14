@@ -241,3 +241,42 @@ def test_query_pack_key_must_be_64_hex_characters(tmp_path, value):
         cfg.load_secrets(_secrets(tmp_path, _secrets_text(QUERY_PACK_KEY=value)))
     assert (err.value.code, err.value.key) == ("SECRETS_BAD_VALUE", "QUERY_PACK_KEY")
     assert value[:8] not in str(err.value)
+
+
+def test_document_roots_default_empty_and_typed(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "local"))
+    assert cfg.load_config(_config(tmp_path)).document_roots == ()
+    roots = [r"\\FILESERVER.TEST.LOCAL\SCANS$", "//fileserver2/docs/", str(tmp_path / "share")]
+    config = cfg.load_config(_config(tmp_path, document_roots=roots))
+    assert config.document_roots == (r"\\FILESERVER.TEST.LOCAL\SCANS$", r"\\fileserver2\docs", str(tmp_path / "share"))
+
+
+@pytest.mark.parametrize("value", [r"\\server\share", [], [""], [3], [r"relative\folder"], [r"\\server"], ["http://x/y"]])
+def test_document_roots_bad_values(tmp_path, value):
+    with pytest.raises(ConfigError) as err:
+        cfg.load_config(_config(tmp_path, document_roots=value))
+    assert (err.value.code, err.value.key) == ("CONFIG_BAD_VALUE", "document_roots")
+
+
+
+def test_bundled_document_roots_are_read_skipping_comments_and_blanks(tmp_path):
+    f = tmp_path / "document_roots.txt"
+    f.write_text("# shares the EHR references\n\\\\SRV.EXAMPLE\\DOCS$\n\n\\\\SRV\\SCANS\\\n", encoding="utf-8")
+    assert cfg.load_document_roots([tmp_path / "missing.txt", f]) == ("\\\\SRV.EXAMPLE\\DOCS$", "\\\\SRV\\SCANS")
+
+
+def test_a_bad_bundled_root_is_a_config_error(tmp_path):
+    f = tmp_path / "document_roots.txt"
+    f.write_text("relative\\folder\n", encoding="utf-8")
+    with pytest.raises(cfg.ConfigError):
+        cfg.load_document_roots([f])
+
+
+def test_no_bundled_roots_file_means_no_roots(tmp_path):
+    assert cfg.load_document_roots([tmp_path / "missing.txt"]) == ()
+
+
+def test_the_repo_roots_file_lists_both_server_names():
+    roots = cfg.load_document_roots([cfg.DOCUMENT_ROOT_FILES[-1]])
+    assert "\\\\NSCIMS01.NSC.LOCAL\\READDOCS1$" in roots and "\\\\NSCIMS01\\NSCPHREESIA" in roots
+    assert len(roots) == len(set(r.casefold() for r in roots))

@@ -82,7 +82,7 @@ def test_unknown_report_is_refused():
 
 
 @pytest.mark.parametrize("over", [
-    {"id": "../x"}, {"id": ""}, {"source": "pm"}, {"file": "..\\x.sql"}, {"file": "Q2.sql"}, {"sha256": "abc"},
+    {"id": "../x"}, {"id": ""}, {"source": "mysql"}, {"file": "..\\x.sql"}, {"file": "Q2.sql"}, {"sha256": "abc"},
     {"after_hours": "yes"}, {"max_rows": 0}, {"max_rows": qp.MAX_ROWS_LIMIT + 1}, {"max_rows": True}, {"extra": 1},
 ])
 def test_bad_entries_are_refused(over):
@@ -157,3 +157,21 @@ def test_identifying_columns_are_flagged(cols):
 
 def test_aggregate_columns_pass():
     assert qp.identifying_columns(["ALLERGY_NAME", "PATIENTS", "DOCUMENTS", "OBS_NAME", "LOGINNAME", "USER_NAME"]) == []
+
+
+def test_heavy_is_optional_and_must_be_a_boolean():
+    entry = {"id": "Q5", "source": "ehr", "file": "Q5.sql", "sha256": "ab" * 32, "after_hours": True, "max_rows": 10,
+             "origin": "x#1"}
+    doc = {"format": qp.FORMAT, "pack": "20261127.1", "created_at": "t", "queries": [entry]}
+    assert qp.parse_manifest(qp.manifest_bytes(doc)).queries[0].heavy is False
+    doc["queries"] = [{**entry, "heavy": True}]
+    assert qp.parse_manifest(qp.manifest_bytes(doc)).queries[0].heavy is True
+    doc["queries"] = [{**entry, "heavy": "yes"}]
+    with pytest.raises(qp.PackError):
+        qp.parse_manifest(qp.manifest_bytes(doc))
+
+
+def test_pm_source_entries_are_accepted():
+    """2.4.0: PM report queries (7_pm_reports) run on the PM database through the same signed pack."""
+    manifest = qp.parse_manifest(qp.manifest_bytes(_manifest(_entry(source="pm"))))
+    assert manifest.queries[0].source == "pm"

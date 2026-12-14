@@ -1,0 +1,44 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadMigratedDocumentsOnly",
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/sync/documents/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregon/sync/documents/*"
+      ]
+    },
+    {
+      "Sid": "ListDocumentsPrefixOnly",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg",
+        "arn:aws:s3:::slh-rpa"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": ["migration/Oregon/sync/documents/*"]
+        }
+      }
+    },
+    {
+      "Sid": "DenyInsecureTransport",
+      "Effect": "Deny",
+      "Action": ["s3:*"],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg",
+        "arn:aws:s3:::slh-rpa-intg/*",
+        "arn:aws:s3:::slh-rpa",
+        "arn:aws:s3:::slh-rpa/*"
+      ],
+      "Condition": {
+        "Bool": {
+          "aws:SecureTransport": "false"
+        }
+      }
+    }
+  ]
+}

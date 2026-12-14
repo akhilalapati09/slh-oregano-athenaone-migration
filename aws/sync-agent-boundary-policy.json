@@ -37,14 +37,14 @@
       ]
     },
     {
-      "Sid": "OperatorReadReports",
+      "Sid": "OperatorReadClientFolder",
       "Effect": "Allow",
       "Action": [
         "s3:GetObject"
       ],
       "Resource": [
-        "arn:aws:s3:::slh-rpa-intg/migration/*/sync/reports/*",
-        "arn:aws:s3:::slh-rpa/migration/*/sync/reports/*"
+        "arn:aws:s3:::slh-rpa-intg/migration/*/*",
+        "arn:aws:s3:::slh-rpa/migration/*/*"
       ]
     },
     {

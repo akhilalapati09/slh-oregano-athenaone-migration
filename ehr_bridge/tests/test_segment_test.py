@@ -107,7 +107,7 @@ def test_metrics_find_oracle_upper_cased_unquoted_columns():
 
 def test_every_real_query_file_splits_into_the_expected_statements():
     pack = st.PACK
-    expected = {"EHR_S05_vitals.sql": 2, "EHR_S06_social_history.sql": 2, "EHR_S10_document_text_and_audit_trail.sql": 2}
+    expected = {"EHR_S05_vitals.sql": 2, "EHR_S06_social_history.sql": 2, "EHR_S10_document_text_and_audit_trail.sql": 4}
     for f in sorted((pack / "3_ehr_extract").glob("*.sql")):
         stmts = st.statements(f.read_text(encoding="utf-8"))
         assert len(stmts) == expected.get(f.name, 1), f.name
@@ -272,4 +272,45 @@ def test_removed_medications_load_as_inactive():
         assert re.search(r"m[.]CHANGE = 0 AND m[.]XID <> 1e35 AND n[.]MID IS NULL", sql)
         assert "CASE WHEN m.CHANGE = 0 THEN 0 WHEN m.STOPDATE IS NULL" in sql                      # never active
         assert "'ASK'" not in sql and "waiting for client decision" not in sql
-        assert "CASE WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' THEN 'N'\n       WHEN med.MEDCATEGORY = 'N'" in sql
+        assert ("CASE WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'N'\n       WHEN med.CHANGE = 0 AND med.STOPREASON = 'E' "
+                "THEN 'N'\n       WHEN med.MEDCATEGORY = 'N'") in sql
+
+
+def _no_comments(path: Path) -> str:
+    return re.sub(r"/[*].*?[*]/", "", path.read_text(encoding="utf-8"), flags=re.S)
+
+
+def test_rows_entered_in_a_filed_in_error_note_are_left_out():
+    """2026-11-27 probe (encounter proposal 4b): 71 rows sit inside 'Filed in Error' notes (70 vitals, 1 medication)."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        for name in ("EHR_S02_medications.sql", "EHR_S05_vitals.sql"):
+            sql = _no_comments(st.PACK / folder / name)
+            assert "LEFT JOIN ML.DOCTYPES sdt ON sdt.DTID = sd.DOCTYPE" in sql, (folder, name)
+            assert "WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'N'" in sql, (folder, name)
+            assert "WHEN sdt.DESCRIPTION = 'Filed in Error' THEN 'note filed in error'" in sql, (folder, name)
+
+
+def _terms(sql: str, cte: str) -> set[str]:
+    body = re.search(cte + r" AS \(.*?h\.NAME IN \((.*?)\)\)", sql, flags=re.S).group(1)
+    return {x.strip() for x in body.split(",")}
+
+
+def test_surgical_history_pulls_every_past_surgical_history_observation():
+    """Raw pull (user 12/03): the extract takes every surgical-history item; the ETL builder keeps the basics."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        sql = _no_comments(st.PACK / folder / "EHR_S08_surgical_history.sql")
+        assert "UPPER(TRIM(pr.QUALIFIER)) = 'S/P'" in sql and "UNION ALL" in sql
+        surg = _terms(sql, "surg")
+        assert len(surg) == 31 and {"'PAST SURG HX'", "'CHOLECYSTECT'", "'GYN SURGERY'"} <= surg, folder
+        assert not {"'PSH REVIEWED'", "'MASS_LOC'", "'SXANES'", "'SURGEONNAME'"} & surg, folder
+        assert "'observation - Notesfield SURGICALHISTORY'" in sql
+        assert sql.count("AS src_source") == 2 and "'OBS ' || so.NAME" in sql
+
+
+def test_social_history_pulls_every_social_term_except_sexual_and_abuse_history():
+    """Raw pull (user 12/03), filtered in the ETL; sexual / abuse history never pulled (client: basics; minimum necessary)."""
+    for folder in ("3_ehr_extract", "3_ehr_extract_all_patients"):
+        sql = _no_comments(st.PACK / folder / "EHR_S06_social_history.sql")
+        soc = _terms(sql, "soc")
+        assert len(soc) == 75 and {"'SMOK STATUS'", "'CAFF_AMT'", "'EXERCISE'", "'CAGE SA#4'"} <= soc, folder
+        assert not {"'SEXUAL ACTIV'", "'STD'", "'SEXABUSEHX'", "'HXABUSECOM'", "'HIV RISK HET'"} & soc, folder

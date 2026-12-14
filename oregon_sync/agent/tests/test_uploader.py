@@ -9,11 +9,15 @@ import boto3
 import pytest
 from boto3.exceptions import S3UploadFailedError
 from botocore.exceptions import (
-    ClientError, ConnectionClosedError, ConnectTimeoutError, EndpointConnectionError, ReadTimeoutError,
+    ClientError,
+    ConnectionClosedError,
+    ConnectTimeoutError,
+    EndpointConnectionError,
+    ReadTimeoutError,
 )
 from botocore.stub import ANY, Stubber
 
-from oregon_sync.agent.uploader import UploadError, Uploader, is_transient, sha256_file
+from oregon_sync.agent.uploader import Uploader, UploadError, is_transient, sha256_file
 
 BUCKET = "bkt"
 KEY = "run1/c1/part1.csv"
@@ -185,3 +189,14 @@ def test_a_refused_upload_logs_bucket_key_and_aws_code(s3, payload, caplog):
         with pytest.raises(UploadError):
             Uploader(s3, "bucket-x").put(payload, "migration/Oregon/sync/r1/x.csv.gz", _sha(payload))
     assert "upload_refused bucket=bucket-x key=migration/Oregon/sync/r1/x.csv.gz code=AccessDenied" in caplog.messages
+
+
+def test_a_refused_document_upload_logs_its_ids_not_the_key_with_the_file_name(s3, payload, caplog):
+    import logging
+    key = "migration/Oregon/sync/documents/TP-1001/101_Scan_TESTPATIENT.pdf"
+    with Stubber(s3) as stub, caplog.at_level(logging.WARNING):
+        stub.add_client_error("put_object", "AccessDenied", http_status_code=403)
+        with pytest.raises(UploadError):
+            Uploader(s3, "bucket-x").put(payload, key, _sha(payload), ref="101:1")
+    assert "upload_refused bucket=bucket-x key=101:1 code=AccessDenied" in caplog.messages
+    assert not any("TESTPATIENT" in m for m in caplog.messages)
