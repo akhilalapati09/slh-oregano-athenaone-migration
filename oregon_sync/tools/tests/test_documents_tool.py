@@ -11,14 +11,7 @@ import json
 import pytest
 
 from oregon_sync.common.protocol import Artifact, Result, decode_command, encode
-from oregon_sync.controller.tests.test_athena_documents import (
-    KEY_A,
-    KEY_B,
-    SHA_A,
-    SHA_B,
-    meta,
-    write_part,
-)
+from oregon_sync.controller.tests.test_athena_documents import KEY_A, KEY_B, SHA_A, SHA_B, meta, write_part
 from oregon_sync.controller.tests.test_document_verify import FakeS3 as HeadS3
 from oregon_sync.tools import clinical_extract_tool as ext
 from oregon_sync.tools import documents_tool as dt
@@ -108,6 +101,16 @@ def test_note_text_run_carries_each_batchs_document_ids(tmp_path):
     cmds = [decode_command(body) for _, body in sqs.sent]
     assert [c.kind for c in cmds] == ["extract_note_text"] * 2
     assert cmds[0].params == {"batch_id": "b0001", "pm_patient_ids": ["P0"], "document_ids": ["301", "302"]}
+
+
+def test_note_text_run_asks_for_the_pdf_and_gives_the_clinic_lines(tmp_path):
+    places = tmp_path / "locations.csv"
+    places.write_text("location_id,address,phone\n5,Clinic 1 Main St,(555) 010-0199\n", encoding="utf-8")
+    options = dt.pdf_options(places)
+    ledger = ext.plan(tmp_path / "runs", "note9", ["P0"], kind="extract_note_text", documents={"P0": ["1"]}, options=options)
+    assert ledger["options"] == {"pdf": True, "locations": {"5": ["Clinic 1 Main St", "(555) 010-0199"]}}
+    assert ext.command_params(ledger, ledger["batches"][0]) == {
+        "batch_id": "b0001", "pm_patient_ids": ["P0"], "document_ids": ["1"], **options}
 
 
 def test_note_text_batch_closes_before_200_documents(tmp_path):

@@ -55,3 +55,8 @@ def test_two_rtf_blocks_and_an_unclosed_block_are_all_converted():
     raw = RTF + "\n---\n" + RTF + "\n" + RTF[:-1]          # last block lost its closing brace
     text = rn.note_text(raw)
     assert text.count("Synthetic note line one") == 3 and r"\par" not in text
+
+
+def test_text_stored_right_before_the_rtf_is_not_glued_to_its_first_line():
+    lines = rn.note_text("  Comment:  EMG{\\rtf1\\ansi Visit Type: new}").splitlines()
+    assert [line.strip() for line in lines] == ["Comment:  EMG", "Visit Type: new"]

@@ -12,7 +12,7 @@ from __future__ import annotations
 import ntpath
 import re
 
-SOURCES = ("pm", "ehr", "attachments", "control", "pm_files", "ehr_images", "note_text")
+SOURCES = ("pm", "ehr", "attachments", "control", "pm_files", "ehr_images", "note_text", "encounters")
 _ID = re.compile(r"[A-Za-z0-9_.-]+")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SUFFIX = re.compile(r"(\.[A-Za-z0-9]+)?")

@@ -18,39 +18,11 @@ from xml.sax.saxutils import escape
 from reportlab.lib.pagesizes import letter
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
-from striprtf.striprtf import rtf_to_text
+
+from oregon_sync.agent.note_text import note_text
 
 BANNER = "Sample for review - converted from athenaFlow note text (formatting not kept). Not a migration file."
 SUFFIXES = (".rtf", ".txt")
-
-
-RTF_START = "{\\rtf"
-
-
-def _rtf_end(raw: str, start: int) -> int:
-    """Index just past the brace that closes the RTF group opened at start (end of text when it never closes)."""
-    depth, i = 0, start
-    while i < len(raw):
-        ch = raw[i]
-        if ch == "\\":
-            i += 2                      # escaped character (\{ \} \\) or the first letter of a control word
-            continue
-        depth += (ch == "{") - (ch == "}")
-        i += 1
-        if depth == 0:
-            return i
-    return len(raw)
-
-
-def note_text(raw: str) -> str:
-    """The readable text of a stored note: every RTF group converted by striprtf (a note may start with a plain header
-    line before its RTF body - 12/08), the plain text around them kept as it is."""
-    out, pos = [], 0
-    while (start := raw.find(RTF_START, pos)) >= 0:
-        end = _rtf_end(raw, start)
-        out += [raw[pos:start], rtf_to_text(raw[start:end], errors="ignore")]
-        pos = end
-    return "".join(out) + raw[pos:]
 
 
 def render(src: Path, dst: Path, header: dict[str, str]) -> int:

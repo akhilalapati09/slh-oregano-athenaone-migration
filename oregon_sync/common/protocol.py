@@ -16,6 +16,7 @@ KINDS = (
     "ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark", "changed_ehr", "extract_pm", "extract_ehr",
     "extract_attachments", "run_report", "update_agent", "extract_documents", "extract_pm_files",
     "extract_ehr_images", "extract_note_text", "run_extract",
+    "encounter_run",                                     # 3.5.0: start / status / pause / resume / cancel of the saved job
 )
 RESULT_KINDS = KINDS + ("unknown",)  # a rejected command may carry a kind we do not know
 REASONS = (
@@ -31,6 +32,10 @@ REASONS = (
     "NOT_IN_SCOPE", "NOTE_EMPTY",
     # extract_note_text (3.1.0): the print fields (home phone, provider, signatures) of a note could not be read
     "NOTE_PRINT_FAILED",
+    # extract_note_text with pdf=true (3.4.0): the encounter PDF could not be built; a font it needs is not on the machine
+    "PDF_RENDER_FAILED", "PDF_FONT_MISSING",
+    # encounter_run (3.5.0): another run is open; there is none; nothing to do; a note listed under two patients
+    "JOB_OPEN", "NO_JOB", "NO_PATIENTS", "DOCUMENT_TWO_PATIENTS",
 )
 STATUSES = ("ok", "partial", "failed")
 MAX_BODY_BYTES = 240 * 1024

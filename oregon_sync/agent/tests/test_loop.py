@@ -450,3 +450,36 @@ def test_an_idle_agent_says_it_is_waiting_every_few_minutes(journal, caplog):
     waiting = [m for m in caplog.messages if m.startswith("waiting_for_commands")]
     # once at start, then every IDLE_LOG_S (300 s) without a command: 7 polls of 100 s = 700 s -> 2 more
     assert waiting == ["waiting_for_commands commands_handled=0"] * 3
+
+
+# ---------- background job (agent 3.5.0): one batch between two looks at the queue ----------
+
+class WaitQueue(FakeQueue):
+    def __init__(self, messages=()):
+        super().__init__(list(messages))
+        self.waits: list[int] = []
+
+    def receive(self, wait_s):
+        self.waits.append(wait_s)
+        return super().receive(wait_s)
+
+
+def _loop(queue, journal, background, rounds):
+    turns = iter(range(rounds))
+    run_forever(queue, journal, None, {"ping": _ok}, stop=lambda: next(turns, None) is None, sleep=lambda s: None,
+                background=background)
+
+
+def test_background_work_runs_only_when_the_queue_is_empty_and_shortens_the_wait(journal):
+    steps, queue = [], WaitQueue([_msg()])
+    _loop(queue, journal, lambda: steps.append(len(queue.waits)) or len(steps) < 3, 5)
+    assert steps == [2, 3, 4, 5]                            # the command first, then one batch per empty look
+    assert queue.waits == [20, 20, 1, 1, 20]                # no work left to do: back to the long wait
+
+
+def test_background_fault_does_not_stop_the_agent(journal, caplog):
+    def broken():
+        raise OSError(SECRET)
+    queue = WaitQueue()
+    _loop(queue, journal, broken, 2)
+    assert queue.waits == [20, 20] and "background_failed code=OSError" in caplog.messages and SECRET not in caplog.text

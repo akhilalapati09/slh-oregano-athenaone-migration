@@ -152,7 +152,8 @@ SELECT /*csv*/
        WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'document not owned or signed by a practice user' END END AS exclude_reason,
   d.USRID AS src_owner_pvid, d.PUBUSER AS src_signer_pvid,                             -- user IDs only (B3: who owns it)
   d.CONFTYPE AS src_confidentiality,                                                    -- ML.CONFTYPES id; 0 / blank = none
-  pd.SDID AS src_parent_document_id                                                     -- addendum files only: the parent SDID
+  pd.SDID AS src_parent_document_id,                                                    -- addendum files only: the parent SDID
+  SUBSTR(TRIM(x.DESCRIPTION), 1, 500) AS src_attachment_title                           -- the file's own name, e.g. NCV/EMG
 FROM ML.EXTREFERENCES x
 JOIN ML.DOCUMENT d ON d.SDID = x.DOCID
 JOIN pat ON pat.PID = d.PID

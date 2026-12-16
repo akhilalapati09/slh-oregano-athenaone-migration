@@ -107,7 +107,7 @@ def test_metrics_find_oracle_upper_cased_unquoted_columns():
 
 def test_every_real_query_file_splits_into_the_expected_statements():
     pack = st.PACK
-    expected = {"EHR_S05_vitals.sql": 2, "EHR_S06_social_history.sql": 2, "EHR_S10_document_text_and_audit_trail.sql": 4}
+    expected = {"EHR_S05_vitals.sql": 2, "EHR_S06_social_history.sql": 2, "EHR_S10_document_text_and_audit_trail.sql": 6}
     for f in sorted((pack / "3_ehr_extract").glob("*.sql")):
         stmts = st.statements(f.read_text(encoding="utf-8"))
         assert len(stmts) == expected.get(f.name, 1), f.name

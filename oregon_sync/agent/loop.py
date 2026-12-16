@@ -32,6 +32,7 @@ from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, d
 log = logging.getLogger(__name__)
 
 WAIT_S = 20
+BUSY_WAIT_S = 1                                       # between two batches of the background job
 MAX_BACKOFF_S = 300
 
 Handler = Callable[[Command, Any], Result]
@@ -206,9 +207,9 @@ def _status(body: str) -> str:
 
 
 def run_once(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], heartbeat_s: float = 60,
-             visibility_s: int = 900) -> str:
+             visibility_s: int = 900, wait_s: int = WAIT_S) -> str:
     try:
-        messages = queue.receive(WAIT_S)
+        messages = queue.receive(wait_s)
         if not messages:
             return "idle"
         return _handle(queue, journal, ctx, registry, messages[0], heartbeat_s, visibility_s)
@@ -219,14 +220,24 @@ def run_once(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Ha
         return "transient"
 
 
+def _background(step: Callable[[], bool]) -> bool:
+    try:
+        return step()
+    except Exception as exc:  # noqa: BLE001 - e.g. a full disk: the agent must still answer commands; tried again later
+        log.error("background_failed code=%s", type(exc).__name__)
+        return False
+
+
 def run_forever(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], stop: Callable[[], bool],
                 sleep: Callable[[float], None] = time.sleep,
                 jitter: Callable[[], float] = lambda: random.uniform(0, 1),
-                clock: Callable[[], float] = time.monotonic) -> None:
-    consecutive, handled, last_note = 0, 0, clock()
+                clock: Callable[[], float] = time.monotonic, background: Callable[[], bool] = lambda: False) -> None:
+    """background: does one piece of the saved job and says whether it did any; called only when no command is waiting."""
+    consecutive, handled, last_note, worked = 0, 0, clock(), False
     log.info("waiting_for_commands commands_handled=%d", handled)
     while not stop():
-        outcome = run_once(queue, journal, ctx, registry)
+        outcome = run_once(queue, journal, ctx, registry, wait_s=BUSY_WAIT_S if worked else WAIT_S)
+        worked = outcome == "idle" and _background(background)
         if outcome == "transient":
             consecutive += 1
             sleep(min(MAX_BACKOFF_S, 2**consecutive) + jitter())

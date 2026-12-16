@@ -6,6 +6,96 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.5.1 - 2026-12-16 - fix
+Encounter JSON: fixed order for equal dates
+
+- Encounter JSON: visits at the same date and time are ordered by document id, and problems with the same status and start date by
+  problem id (EHR_S01), so a repeated run gives identical files. Content unchanged.
+- Operator (not in the bundle): `encounter_run_tool fetch` reads the files by name; the AWS user may not list the bucket.
+- Verified: 3.5.0 run s3rev350a on the client, 118 notes: 102 PDFs, 118 JSONs, 0 failures; against 3.4.0 only the clinic lines of 12
+  PDFs and the order of equal entries in 6 JSON files differ.
+
+## 3.5.0 - 2026-12-16 - enhancement
+Encounter run entirely in the agent: picks the notes, builds PDFs and JSONs, resumes by itself
+
+- New command `encounter_run` (start / status / pause / resume / cancel): the agent does the whole encounter work itself. It lists the
+  PM patients, picks the visit notes (signed, ONA's own, the six visit types, every year), and delivers note text, PDF and one
+  encounter JSON per patient. The start must name its scope: every patient, or chosen documents.
+- The run is saved on disk and worked one batch (25 patients) at a time between commands, so ping and update_agent still work. After
+  a restart, an update or a crash it goes on with the first unfinished batch. It works only inside the agent's window.
+- Faults: a lost connection waits and repeats the batch; an unreadable note is reported and the rest goes on; a batch that fails 3
+  times is set aside; 5 set aside in a row pause the run. `resume` tries the batches set aside again.
+- A note listed under two patients is delivered once and reported (DOCUMENT_TWO_PATIENTS), never put in two charts.
+- Clinic address and phone of the PDF header are read from the EHR location table (ML.LOCREG); no address file any more. Outlying
+  clinics therefore change from the typed-in addresses to what the EHR holds.
+- Encounter JSONs are built by the agent with the rules of the operator tool (same code, moved); new library striprtf 0.0.29.
+- Reports per batch in S3 (counted by type, year and decision) and a progress file of the run; counts and codes only.
+- extract_note_text: a connection lost while the print fields are read now repeats the command instead of leaving a PDF out.
+- Operator: `encounter_run_tool start | status | pause | resume | cancel | fetch`.
+
+## 3.4.0 - 2026-12-16 - enhancement
+Encounter PDF built on the client machine (extract_note_text pdf=true), without Microsoft Word
+
+### Added
+- **`extract_note_text` with `pdf=true`: the encounter PDF is built on the client machine (user 12/16) and goes straight to the
+  patient's S3 folder as `<SDID>_encounter.pdf`.** Before, it was made on our workstation with Microsoft Word.
+  - `rtf_reader.py` reads the stored note, `note_page.py` holds the rules of the print, `note_pdf.py` places every line at the
+    positions measured on athenaFlow prints and writes the file with reportlab. No Word, no desktop session: works signed out.
+  - `locations` = {src_location_id: [address, phone]} gives the clinic lines of the page header (sent with the command).
+  - Five new columns at the END of the note part: `pdf_status` (uploaded / attached_file / failed), `pdf_reason`, `pdf_missing`,
+    `pdf_s3_key`, `pdf_sha256`; counts `pdf` and `pdf_failed`. Without `pdf` nothing changes but the five blank columns.
+  - A note that only points to an attached file gets no PDF (the file itself is it); an empty note gets none (NOTE_EMPTY); a note
+    whose print fields could not be read gets none (NOTE_PRINT_FAILED) - never an incomplete one.
+  - One note that fails (`PDF_RENDER_FAILED`, `PDF_FONT_MISSING`) is reported, the others go on. Same note, same day = same bytes.
+
+### Changed
+- **`requirements.txt`: + reportlab 5.1.3, + charset-normalizer 3.5.3.** The update installs them with pip (no admin needed).
+- `selfcheck` also checks the Arial and Courier New font files (`PDF_FONT_MISSING`), before the new version takes over.
+
+### Our side (not in the agent bundle)
+- `documents_tool plan --note-text X --pdf locations.csv`. `encounter_pdf.py` uses the agent's builder; the Word one is gone.
+
+### Deploy
+- `update` as usual. First self-update that runs pip: ONA0067 must reach the Python package site. If it cannot: UPDATE_PIP_FAILED
+  and the running version stays.
+
+### Verified
+- 5 athenaFlow prints: same text, line wraps and page breaks, every line within 1 pt. 108 review PDFs: no character lost against the
+  Word set. Bundle in a clean environment with only requirements.txt (Python 3.13): 102 PDFs, the same bytes. Full test suite passed.
+- NOT verified: tables, addenda and Courier-only notes against a print (no such print yet).
+
+## 3.3.0 - 2026-12-16 - enhancement
+Encounter PDF exactly as the athenaFlow print: header, insurance, signer and file-import fields; title of attached files
+
+### Added
+- **`extract_note_text`: everything the athenaFlow print shows around a note (user 12/16: the encounter PDF must be exactly the
+  same as the print, because it replaces an image-based printing flow).** Before, the insurance came from the PM visit and the
+  middle name, work phone and "Filed automatically" lines were missing. Compared with 5 athenaFlow prints.
+  - `print_header` - JSON {middle, work_phone, insurance: {name, plan, group}}: `ML.PERSON` MIDDLENAME / WORKPHONE and the chart's
+    primary plan (`ML.INSURANC` PSISTATE 'P' -> `ML.INSURECO` PLANCODE, `ML.BUSINESS` short name, else name). Insurance is empty
+    when the chart has no primary plan or two different ones - no guess.
+  - `print_filed` - JSON [{time, note}]: the LinkLogic imports of the attached files (`ML.DOCCONTB` action 3), for the line "Filed
+    automatically (without signature) on ..." under each attachment block.
+  - `print_signatures` entries gain `user` (the name stored at signing, which the print shows; the user record may have changed since)
+    and `note` (tells an automatic signature from a person's).
+  - Two new columns at the END of the note part, after `print_signatures`; blank on NOTE_EMPTY and on a print read fault.
+- **`extract_documents` (S11) and `extract_ehr_images` (S12): new column `src_attachment_title`** = the file's own description (`ML.EXTREFERENCES.DESCRIPTION`),
+  so two files of one visit can be told apart. athena's Internal Notes are unchanged until the user decides to use it.
+
+### Changed
+- S10 must hold at least six statements (A..F), else `SEGMENT_QUERY_MISSING`. Four print queries per note instead of two.
+
+### Our side (not in the agent bundle)
+- `encounter_pdf.py`: US Letter page, sizes, line spacing and page breaks measured on the prints; header fields from the EHR only
+  (`--pm` is gone); notes with several RTF bodies no longer show RTF code.
+
+### Deploy
+- `update` as usual. No step on ONA0067 and no query pack change needed.
+
+### Verified
+- Sources checked on the live EHR with read-only reports (5 printed documents, then the 112 review notes). Full test suite passed.
+- NOT verified: how the print words an automatic signature ("Automatically Signed by LinkLogic") and shows an addendum - no print seen yet.
+
 ## 3.2.0 - 2026-12-15 - enhancement
 24x7: task that runs signed out, from boot, retried every 5 minutes (7_always_on.cmd); document category decisions of 12/11
 

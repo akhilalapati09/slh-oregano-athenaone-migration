@@ -1,7 +1,7 @@
 """Stage 3 encounter notes: note text -> sections, note kind and the v3 encounter JSON. Synthetic text only."""
 import pytest
 
-from oregon_sync.tools import encounter_notes as en
+from oregon_sync.common import encounter_notes as en
 
 VISIT = """Visit Type: Follow-up
 Chief Complaint: Headache

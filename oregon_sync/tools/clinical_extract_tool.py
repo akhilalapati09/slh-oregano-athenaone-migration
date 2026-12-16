@@ -25,7 +25,7 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,13 +33,7 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError
 
 from oregon_sync.common import keys
-from oregon_sync.common.protocol import (
-    Command,
-    ProtocolError,
-    Result,
-    decode_result,
-    encode,
-)
+from oregon_sync.common.protocol import Command, ProtocolError, Result, decode_result, encode
 from oregon_sync.tools import query_console_core as core
 from oregon_sync.tools import query_pack_tool as tool
 
@@ -117,9 +111,11 @@ def save(runs: Path, ledger: dict) -> None:
 
 
 def plan(runs: Path, run_id: str, ids: list[str], batch_size: int = MAX_BATCH, segments: list[str] | None = None,
-         limit: int | None = None, kind: str = "extract_ehr", documents: dict[str, list[str]] | None = None) -> dict:
+         limit: int | None = None, kind: str = "extract_ehr", documents: dict[str, list[str]] | None = None,
+         options: dict[str, Any] | None = None) -> dict:
     """documents (extract_note_text only): PM PatientId -> the document ids to read; batches then also stop before their
-    document ids pass MAX_BATCH_DOCUMENTS and carry them ('document_ids'); a patient with more is split over batches."""
+    document ids pass MAX_BATCH_DOCUMENTS and carry them ('document_ids'); a patient with more is split over batches.
+    options: further command parameters, the same for every batch (extract_note_text: pdf, locations)."""
     if kind not in KINDS:
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
     if (kind == "extract_note_text") != bool(documents):
@@ -156,7 +152,7 @@ def plan(runs: Path, run_id: str, ids: list[str], batch_size: int = MAX_BATCH, s
                 **({"document_ids": [d for docs in group.values() for d in docs]} if documents else {})}
                for n, group in enumerate(groups, start=1)]
     ledger = {"run_id": run_id, "kind": kind, "segments": segments, "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-              "patients": len(ids), "batches": batches}
+              "patients": len(ids), "batches": batches, **({"options": options} if options else {})}
     save(runs, ledger)
     return ledger
 
@@ -210,6 +206,15 @@ def summary(ledger: dict) -> dict[str, int]:
     return out
 
 
+def command_params(ledger: Mapping[str, Any], batch: Mapping[str, Any]) -> dict[str, Any]:
+    params = {"batch_id": batch["batch_id"], "pm_patient_ids": batch["ids"], **ledger.get("options", {})}
+    if ledger.get("kind", "extract_ehr") == "extract_ehr":
+        params["segments"] = ledger["segments"]
+    if batch.get("document_ids"):
+        params["document_ids"] = batch["document_ids"]
+    return params
+
+
 def send(sqs: Any, command_url: str, result_url: str, runs: Path, run_id: str, wait_s: int = 3600,
          clock: Callable[[], float] = time.monotonic, max_batches: int | None = None,
          on_progress: Callable[[str], None] = lambda _m: None) -> dict[str, int]:
@@ -226,12 +231,8 @@ def send(sqs: Any, command_url: str, result_url: str, runs: Path, run_id: str, w
     pending = [b for b in ledger["batches"] if b["status"] == "pending"]
     for batch in pending[:max_batches] if max_batches is not None else pending:
         kind = ledger.get("kind", "extract_ehr")
-        params = {"batch_id": batch["batch_id"], "pm_patient_ids": batch["ids"]}
-        if kind == "extract_ehr":
-            params["segments"] = ledger["segments"]
-        if batch.get("document_ids"):
-            params["document_ids"] = batch["document_ids"]
-        command = Command(f"ext-{run_id}-{batch['batch_id']}-{uuid.uuid4().hex[:12]}", run_id, kind, params, tool._issued())
+        command = Command(f"ext-{run_id}-{batch['batch_id']}-{uuid.uuid4().hex[:12]}", run_id, kind,
+                          command_params(ledger, batch), tool._issued())
         sqs.send_message(QueueUrl=command_url, MessageBody=encode(command))
         batch.update(status="waiting", command_id=command.command_id)
         save(runs, ledger)

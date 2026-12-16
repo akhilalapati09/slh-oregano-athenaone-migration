@@ -148,6 +148,7 @@ def test_circle_pixels_shape():
 
 def test_logo_pixels_keep_the_logo_and_add_the_status_dot():
     import base64
+
     from oregon_sync.agent.tray_logo import LOGO_BGRA_B64
     for size in (16, 32):
         base = base64.b64decode("".join(LOGO_BGRA_B64[size]))

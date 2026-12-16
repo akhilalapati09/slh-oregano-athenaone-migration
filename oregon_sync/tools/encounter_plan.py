@@ -15,37 +15,15 @@ import argparse
 import csv
 import sys
 from collections import Counter
-from collections.abc import Mapping
 from pathlib import Path
 
+from oregon_sync.common.encounter_scope import PULL, decision
 from oregon_sync.tools.clinical_extract_tool import ToolError
 from oregon_sync.tools.encounter_build import read_gz
 
 INDEX_FILE = "EHR_S09_documents_index.csv.gz"
 NOTES_FILE = "visit_notes.csv"
 REPORT_FILE = "visit_notes_report.csv"
-VISIT_TYPES = frozenset({"Office Visit", "Telehealth", "Office Procedure", "Consult", "Clinic Consult", "Virtual Check In"})
-NOT_PULLED = {"Research Visit": "ASK_ONA",               # a visit or a document? - ONA decides
-              "Progress Note - Exp": "SUMMARY_EXPORT"}   # 'Transition of Care' XML export, no note text (12/15)
-ONA_OWNED = frozenset({"OWNER", "SIGNER", "BOTH"})
-PULL = "PULL"
-
-
-def decision(row: Mapping[str, str]) -> str:
-    """PULL, or the reason this document is not pulled as a visit note."""
-    if row["practice_owned"] == "UNCONFIRMED":
-        raise ToolError("the document list was made without the ONA user list - extract it again")
-    if row["src_doc_type"] in NOT_PULLED:
-        return NOT_PULLED[row["src_doc_type"]]
-    if row["src_doc_type"] not in VISIT_TYPES:
-        return "NOT_A_VISIT"
-    if row["src_status"] != "S":
-        return "NOT_SIGNED"
-    if row["practice_owned"] not in ONA_OWNED:
-        return "NOT_ONA"
-    return PULL if row["Client Record Number 1"].strip() else "NO_PM_ID"
-
-
 def build(index: Path, out: Path) -> Counter[str]:
     patient_of: dict[str, str] = {}
     pull: list[tuple[str, str]] = []
@@ -58,7 +36,10 @@ def build(index: Path, out: Path) -> Counter[str]:
                     raise ToolError("a document is listed under two patients - check the patient links before pulling")
                 continue
             patient_of[doc] = pm
-            what = decision(row)
+            try:
+                what = decision(row)
+            except ValueError:
+                raise ToolError("the document list was made without the ONA user list - extract it again") from None
             report[(row["src_doc_type"], row["Document Date/Time"][6:10] or "no date", what)] += 1
             if what == PULL:
                 pull.append((pm, doc))

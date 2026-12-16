@@ -3,12 +3,11 @@ temporary folder with a synthetic manifest (TESTPATIENT, DOB 01/15/1970). Nothin
    py -m pytest oregon_sync/agent/tests/test_handlers.py -q"""
 from __future__ import annotations
 
-from contextlib import contextmanager
-
 import csv
 import gzip
 import hashlib
 import io
+from contextlib import contextmanager
 from datetime import datetime, time
 from pathlib import Path
 
@@ -16,8 +15,8 @@ import pytest
 
 from oregon_sync.agent import handlers as h
 from oregon_sync.agent.loop import TransientFailure
-from oregon_sync.agent.sources.attachments import COLUMNS
 from oregon_sync.agent.sources import ehr as ehr_source
+from oregon_sync.agent.sources.attachments import COLUMNS
 from oregon_sync.agent.sources.ehr import RUNNER_SEGMENTS, EhrSourceError
 from oregon_sync.agent.sources.pm import PM_REFERENCE, PM_TABLES, PatientRef, PmSourceError
 from oregon_sync.agent.uploader import UploadError

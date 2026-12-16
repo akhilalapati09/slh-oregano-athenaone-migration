@@ -184,6 +184,14 @@ def test_selfcheck_builds_the_runtime_and_reports_its_folder(files, monkeypatch,
     assert not [v for v in SECRETS.values() if v in out]
 
 
+def test_selfcheck_stops_a_version_whose_pdf_fonts_are_missing(files, monkeypatch, capsys):
+    def missing():
+        raise m.note_pdf.FontsMissing("FONT_MISSING:arial.ttf")
+    monkeypatch.setattr(m.note_pdf, "check_fonts", missing)
+    assert m.main(["selfcheck", "--config", str(files.config), "--secrets", str(files.secrets)]) == 1
+    assert capsys.readouterr().out.strip() == "SELFCHECK_FAIL PDF_FONT_MISSING"
+
+
 def test_selfcheck_failure_prints_a_code_only(files, monkeypatch, capsys):
     def build(config, secrets, config_path=None):
         raise ImportError("No module named oracledb TESTPATIENT")

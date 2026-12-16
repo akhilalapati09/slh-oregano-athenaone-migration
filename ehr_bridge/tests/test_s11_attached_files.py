@@ -22,7 +22,8 @@ S11_COLUMNS = [
     "Department", "Document Date/Time", "Document Category", "Document Label", "Internal Notes/Description", "Notes",
     "src_ehr_mrn", "src_document_id", "src_extref_id", "src_master_document_id", "src_reference_type", "src_file_ref",
     "src_file_extension", "src_doc_type", "src_status", "practice_owned", "include_flag", "exclude_reason",
-    "src_owner_pvid", "src_signer_pvid", "src_confidentiality", "src_parent_document_id"]
+    "src_owner_pvid", "src_signer_pvid", "src_confidentiality", "src_parent_document_id",
+    "src_attachment_title"]
 USER_FILE = REPO / "etl" / "ref" / "oregano" / "ona_user_pvids.csv"
 
 
@@ -105,6 +106,7 @@ def test_s11_one_row_per_file_and_file_columns():
     sql = text(ce.SEGMENT_DIR / S11)
     assert "FROM ML.EXTREFERENCES x\nJOIN ML.DOCUMENT d ON d.SDID = x.DOCID" in sql
     assert "TRIM(x.MONIKER) AS src_file_ref" in sql and "x.EXTREFID AS src_extref_id" in sql
+    assert "SUBSTR(TRIM(x.DESCRIPTION), 1, 500) AS src_attachment_title" in sql
     assert "OUTPUT IS PHI" in sql and "&" not in sql
 
 

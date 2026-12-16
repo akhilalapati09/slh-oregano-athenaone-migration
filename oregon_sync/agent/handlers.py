@@ -28,7 +28,10 @@ from pathlib import Path
 from typing import Any
 
 from ehr_bridge import clinical_extract
+from oregon_sync.agent import encounter_job, note_pdf
+from oregon_sync.agent.encounter_job import JobError
 from oregon_sync.agent.loop import Handler, TransientFailure, log_ids
+from oregon_sync.agent.note_page import Location, page_of
 from oregon_sync.agent.query_packs import PackUnavailable
 from oregon_sync.agent.sources import attachments, document_files, ehr
 from oregon_sync.agent.sources import pm as pm_source
@@ -37,15 +40,7 @@ from oregon_sync.agent.updater import ReleaseUnavailable
 from oregon_sync.agent.uploader import UploadError, is_transient, sha256_file
 from oregon_sync.agent.version import AGENT_VERSION
 from oregon_sync.common import agent_release, keys, query_pack
-from oregon_sync.common.protocol import (
-    REASONS,
-    Artifact,
-    Command,
-    Item,
-    ProtocolError,
-    Result,
-    encode,
-)
+from oregon_sync.common.protocol import REASONS, Artifact, Command, Item, ProtocolError, Result, encode
 
 log = logging.getLogger(__name__)
 
@@ -111,6 +106,7 @@ class AgentContext:
     restart_requested: bool = False   # set by update_agent: the loop stops after answering, the launcher starts the new one
     document_roots: tuple[str, ...] = ()   # file share roots extract_documents may read (empty = command refused)
     root_probe: Any = field(default_factory=lambda: document_files.RootProbe())   # share reachability, remembered 15 min
+    job: Any = None            # encounter_job.EncounterJob, the saved encounter run (encounter_run refused without it)
     free_bytes: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free     # work drive free space (DISK_LOW)
 
 
@@ -841,7 +837,9 @@ def _extract_ehr_images(command: Command, ctx: AgentContext, work: Path) -> Outc
 NOTE_QUERY = "EHR_S09_documents_index"
 MAX_NOTE_DOCUMENTS = 200
 NOTE_PART_EXTRA = ("src_part_document_id", "src_note_format", "src_note_chunks")
-NOTE_PRINT_EXTRA = ("print_home_phone", "print_provider", "print_signatures")  # what the athenaFlow print adds (3.1.0)
+NOTE_PRINT_EXTRA = ("print_home_phone", "print_provider", "print_signatures",  # what the athenaFlow print adds (3.1.0)
+                    "print_header", "print_filed")                             # exact print (3.3.0)
+NOTE_PDF_EXTRA = ("pdf_status", "pdf_reason", "pdf_missing", "pdf_s3_key", "pdf_sha256")     # encounter PDF (3.4.0)
 IN_SCOPE_OWNERS = ("OWNER", "SIGNER", "BOTH")
 
 
@@ -854,14 +852,72 @@ def _note_parts(chunks: list[tuple[str, str, str]]) -> list[tuple[str, str, int]
     return [(pid, "".join(texts), len(texts)) for pid, texts in parts.items()]
 
 
+def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bool, names: dict[str, str],
+              places: dict[str, Location], files: Path, counts: dict[str, int], items: list[Item],
+              lines: list[list[str]]) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    """Reads one note and uploads its parts (and its PDF) -> its (part document id, text) and its print / PDF cells; both
+    empty for an empty note. Adds the note's lines, counts and items."""
+    doc_id = row["src_document_id"]
+    with _limits(ctx, DOCUMENT_LIMITS):
+        parts = _note_parts(ctx.ehr.note_text(doc_id))
+    if not parts or not any(text.strip() for _p, text, _n in parts):
+        counts["rows"] += 1
+        counts["rejected"] += 1
+        items.append(Item(doc_id, "rejected", "NOTE_EMPTY"))
+        lines.append([row.get(c, "") for c in header] + [doc_id, "", "0", "", "", "", "", "rejected", "NOTE_EMPTY"]
+                     + [""] * len(NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA))
+        return [], {}
+    printed = _note_print_cells(ctx, doc_id, counts, items)
+    made = [""] * len(NOTE_PDF_EXTRA)
+    if pdf:
+        cells = row | dict(zip(NOTE_PRINT_EXTRA, printed, strict=True))
+        made = _note_pdf_cells(ctx, cells, [text for _p, text, _n in parts], names, places, files, counts, items)
+    for part_id, text, n in parts:
+        fmt = "rtf" if text.lstrip().startswith("{\\rtf") else "txt"
+        counts["rows"] += 1
+        try:
+            key = keys.patient_document_key(ctx.client, row["Client Record Number 1"].strip(), doc_id, f"note.{fmt}",
+                                            attachment_id="" if part_id == doc_id else part_id)
+        except ValueError:
+            result = _FileResult("rejected", "DOCUMENT_KEY_INVALID")
+        else:
+            local = files / f"n{part_id}.{fmt}"
+            local.write_bytes(text.encode("utf-8"))
+            try:
+                up = _upload_document(ctx, local, lambda _sha, k=key: k, ref=f"{doc_id}:{part_id}")
+            finally:
+                local.unlink(missing_ok=True)
+            size = str(len(text.encode("utf-8")))
+            result = _FileResult(up.status, up.reason, up.s3_key, up.sha256, size if up.s3_key else "")
+        counts[result.status] += 1
+        if result.status in ("rejected", "failed"):
+            items.append(Item(f"{doc_id}:{part_id}"[:MAX_REF_CHARS], result.status, result.reason))
+        lines.append([row.get(c, "") for c in header] + [part_id, fmt, str(n), result.s3_key, result.sha256,
+                                                         result.size, result.pages, result.status, result.reason]
+                     + printed + made)
+    return ([(part_id, text) for part_id, text, _n in parts],
+            dict(zip(NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA, printed + made, strict=True)))
+
+
+def write_note_lines(ctx: AgentContext, command_run: str, batch_id: str, work: Path, header: list[str],
+                     lines: list[list[str]]) -> Artifact:
+    part = work / "documents.csv.gz"
+    written = _write_csv_gz(part, header + list(NOTE_PART_EXTRA) + list(METADATA_DOC_EXTRA) + list(NOTE_PRINT_EXTRA)
+                            + list(NOTE_PDF_EXTRA), lines)
+    return _upload(ctx, part, keys.part_key(ctx.client, command_run, batch_id, "note_text", "documents.csv.gz"), written)
+
+
 def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outcome:
     """The note text of chosen documents (document_ids, at most 200) of a batch of patients, AS STORED: one file per part
     (.rtf when it starts with '{\\rtf', else .txt) under <patient>/<SDID>_note.<ext> (an addendum: <SDID>-<addendum
     SDID>_note.<ext>). A document is read only when the batch's S09 list holds it, signed, owned or signed by a practice
     user (the user list must be loaded); anything else is NOT_IN_SCOPE and never read. One part per batch: the S09 columns
-    + NOTE_PART_EXTRA + METADATA_DOC_EXTRA. No conversion here: the PDF samples are rendered by the operator's tool."""
+    + NOTE_PART_EXTRA + METADATA_DOC_EXTRA + NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA. The text itself is never converted.
+    pdf=true (3.4.0) also builds each note's encounter PDF as athenaFlow prints it -> <patient>/<SDID>_encounter.pdf;
+    locations = {src_location_id: [address, phone]} gives the clinic lines of its header."""
     params = command.params
-    _check_keys(params, ("batch_id", "pm_patient_ids", "document_ids"), ("phase",))
+    _check_keys(params, ("batch_id", "pm_patient_ids", "document_ids"), ("phase", "pdf", "locations"))
+    pdf, places = _flag(params, "pdf"), _locations(params.get("locations", {}))
     batch_id, ids = _batch_id(params), _id_list(params["pm_patient_ids"], str)
     wanted = params["document_ids"]
     if (not isinstance(wanted, list) or not 0 < len(wanted) <= MAX_NOTE_DOCUMENTS
@@ -886,7 +942,9 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
         docs = {r["src_document_id"]: r for r in reader if r.get("src_document_id") in set(wanted)}
     files = work / "files"
     files.mkdir()
-    counts = {"rows": 0, "uploaded": 0, "excluded": 0, "rejected": 0, "failed": 0, "print_failed": 0}
+    counts = {"rows": 0, "uploaded": 0, "excluded": 0, "rejected": 0, "failed": 0, "print_failed": 0,
+              **({"pdf": 0, "pdf_failed": 0} if pdf else {})}
+    names = {r["src_signer_pvid"]: r["src_signed_by"] for r in docs.values() if r.get("src_signer_pvid") and r.get("src_signed_by")}
     items: list[Item] = []
     lines: list[list[str]] = []
     for doc_id in dict.fromkeys(wanted):
@@ -895,58 +953,68 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
             counts["excluded"] += 1
             items.append(Item(doc_id, "excluded", "NOT_IN_SCOPE"))
             continue
-        with _limits(ctx, DOCUMENT_LIMITS):
-            parts = _note_parts(ctx.ehr.note_text(doc_id))
-        if not parts or not any(text.strip() for _p, text, _n in parts):
-            counts["rows"] += 1
-            counts["rejected"] += 1
-            items.append(Item(doc_id, "rejected", "NOTE_EMPTY"))
-            lines.append([row.get(c, "") for c in header] + [doc_id, "", "0", "", "", "", "", "rejected", "NOTE_EMPTY"]
-                         + ["", "", ""])
-            continue
-        printed = _note_print_cells(ctx, doc_id, counts, items)
-        for part_id, text, n in parts:
-            fmt = "rtf" if text.lstrip().startswith("{\\rtf") else "txt"
-            counts["rows"] += 1
-            try:
-                key = keys.patient_document_key(ctx.client, row["Client Record Number 1"].strip(), doc_id, f"note.{fmt}",
-                                                attachment_id="" if part_id == doc_id else part_id)
-            except ValueError:
-                result = _FileResult("rejected", "DOCUMENT_KEY_INVALID")
-            else:
-                local = files / f"n{part_id}.{fmt}"
-                local.write_bytes(text.encode("utf-8"))
-                try:
-                    up = _upload_document(ctx, local, lambda _sha, k=key: k, ref=f"{doc_id}:{part_id}")
-                finally:
-                    local.unlink(missing_ok=True)
-                size = str(len(text.encode("utf-8")))
-                result = _FileResult(up.status, up.reason, up.s3_key, up.sha256, size if up.s3_key else "")
-            counts[result.status] += 1
-            if result.status in ("rejected", "failed"):
-                items.append(Item(f"{doc_id}:{part_id}"[:MAX_REF_CHARS], result.status, result.reason))
-            lines.append([row.get(c, "") for c in header] + [part_id, fmt, str(n), result.s3_key, result.sha256,
-                                                             result.size, result.pages, result.status, result.reason]
-                         + printed)
-    part = work / "documents.csv.gz"
-    written = _write_csv_gz(part, header + list(NOTE_PART_EXTRA) + list(METADATA_DOC_EXTRA) + list(NOTE_PRINT_EXTRA), lines)
-    artifact = _upload(ctx, part, keys.part_key(ctx.client, command.run_id, batch_id, "note_text", "documents.csv.gz"),
-                       written)
+        move_note(ctx, row, header, pdf, names, places, files, counts, items, lines)
+    artifact = write_note_lines(ctx, command.run_id, batch_id, work, header, lines)
     return Outcome(counts, [artifact], items, partial=bool(items))
 
 
+def _locations(value: object) -> dict[str, Location]:
+    if not isinstance(value, dict) or not all(
+            isinstance(k, str) and k.isdigit() and isinstance(v, list) and len(v) == len(Location._fields)
+            and all(isinstance(x, str) for x in v) for k, v in value.items()):
+        raise Refused("BAD_PARAMS")
+    return {k: Location(*v) for k, v in value.items()}
+
+
+def _note_pdf_cells(ctx: AgentContext, row: dict[str, str], texts: list[str], names: dict[str, str],
+                    places: dict[str, Location], files: Path, counts: dict[str, int], items: list[Item]) -> list[str]:
+    """Builds and uploads the encounter PDF of one note -> its NOTE_PDF_EXTRA cells. A note that only points to an attached
+    file gets none (attached_file): the file itself is its PDF. A fault fails this PDF only; the note text is still moved."""
+    doc_id = row["src_document_id"]
+    local, missing = files / f"p{doc_id}.pdf", ""
+    if not row["print_signatures"]:                   # the print fields were not read (already flagged): never an incomplete PDF
+        counts["pdf_failed"] += 1
+        return ["failed", "NOTE_PRINT_FAILED", "", "", ""]
+    try:
+        page = page_of(row, texts, names, places)
+        if page is None:
+            return ["attached_file", "", "", "", ""]
+        unknown = note_pdf.PdfRenderer(ctx.now().date()).render(page, local)
+        missing = " ".join([*page.missing, *(["characters"] if unknown else [])])
+        key = keys.patient_document_key(ctx.client, row["Client Record Number 1"].strip(), doc_id, "encounter.pdf")
+        up = _upload_document(ctx, local, lambda _sha: key, ref=f"{doc_id}:pdf")
+    except UploadError:
+        raise                                         # transient: the whole command is retried
+    except note_pdf.FontsMissing:
+        up = _DocResult("failed", "PDF_FONT_MISSING")
+    except Exception as exc:  # noqa: BLE001 - one bad note must not stop the batch; its text may be in the message
+        log.warning("encounter pdf not built: %s", type(exc).__name__)
+        up = _DocResult("failed", "PDF_RENDER_FAILED")
+    finally:
+        local.unlink(missing_ok=True)
+    if up.status == "uploaded":
+        counts["pdf"] += 1
+        return [up.status, "", missing, up.s3_key, up.sha256]
+    counts["pdf_failed"] += 1
+    items.append(Item(f"{doc_id}:pdf"[:MAX_REF_CHARS], up.status, up.reason))
+    return [up.status, up.reason or "", missing, "", ""]
+
+
 def _note_print_cells(ctx: AgentContext, doc_id: str, counts: dict[str, int], items: list[Item]) -> list[str]:
-    """The NOTE_PRINT_EXTRA cells of one note (home phone, provider and signatures as JSON). A read fault blanks them and
+    """The NOTE_PRINT_EXTRA cells of one note (home phone; the others as JSON). A read fault blanks them and
     is flagged (<doc>:print, print_failed) - the note text itself is still moved."""
     try:
         with _limits(ctx, DOCUMENT_LIMITS):
             got = ctx.ehr.note_print(doc_id)
     except ehr.EhrSourceError as exc:
+        if _source_transient(exc):
+            raise                                     # connection lost: the batch is repeated, never a PDF left out
         log.warning("note print fields not read: %s", exc.code)
         counts["print_failed"] += 1
         items.append(Item(f"{doc_id}:print"[:MAX_REF_CHARS], "failed", "NOTE_PRINT_FAILED"))
-        return ["", "", ""]
-    return [got["home_phone"], json.dumps(got["provider"]) if got["provider"] else "", json.dumps(got["signatures"])]
+        return [""] * len(NOTE_PRINT_EXTRA)
+    return [got["home_phone"], json.dumps(got["provider"]) if got["provider"] else "", json.dumps(got["signatures"]),
+            json.dumps(got["header"]), json.dumps(got["filed"])]
 
 
 REPORT_GUARDS = ("REPORT_TOO_MANY_ROWS", "REPORT_IDENTIFIES_PATIENTS")
@@ -1035,6 +1103,57 @@ def _update_agent(command: Command, ctx: AgentContext, work: Path) -> Outcome:
     return Outcome({"pip_ran": int(installed.pip)}, data={"old_version": installed.old, "new_version": installed.new})
 
 
+def _encounter_run(command: Command, ctx: AgentContext, work: Path) -> Outcome:
+    """The saved encounter run (encounter_job.py): action start / status / pause / resume / cancel; answers at once, the work
+    is done between commands. start needs its scope said out loud: scope "all" (every PM patient that is not obsolete) or
+    documents {PM patient id: [document ids]}; batch_size = patients per batch. Counts and codes only."""
+    params = command.params
+    action = params.get("action")
+    if ctx.job is None:
+        raise Refused("NO_JOB")
+    try:
+        if action == "start":
+            return _job_outcome(_start_encounters(command, ctx))
+        _check_keys(params, ("action",))
+        if action not in ("status", "pause", "resume", "cancel"):
+            raise Refused("BAD_PARAMS")
+        return _job_outcome(getattr(ctx.job, action)())
+    except JobError as exc:
+        raise Refused(str(exc)) from None
+
+
+def _start_encounters(command: Command, ctx: AgentContext) -> dict:
+    params = command.params
+    _check_keys(params, ("action",), ("scope", "documents", "batch_size"))
+    size = params.get("batch_size", encounter_job.BATCH_SIZE)
+    if ("scope" in params) == ("documents" in params) or type(size) is not int or not 0 < size <= MAX_BATCH_IDS:
+        raise Refused("BAD_PARAMS")
+    chosen = params.get("documents")
+    if chosen is None and params["scope"] != "all":
+        raise Refused("BAD_PARAMS")
+    if chosen is not None and not (isinstance(chosen, dict) and chosen and all(
+            isinstance(docs, list) and docs and all(isinstance(d, str) and d.isdigit() and len(d) <= 38 for d in docs)
+            for docs in chosen.values())):
+        raise Refused("BAD_PARAMS")
+    if not ctx.ehr.user_pvids:
+        raise Refused("USER_LIST_MISSING")
+    if chosen is None:
+        listed = {r.patient_id.strip() for r in ctx.pm.list_patients() if r.included and r.patient_id}
+        patients = {p: None for p in sorted(p for p in listed if clinical_extract.st.valid_pm_id(p) and keys.is_id(p))}
+        if len(patients) != len(listed):
+            log.warning("encounter_run patients_with_unusable_id=%d", len(listed) - len(patients))
+    else:
+        patients = chosen
+        if not all(clinical_extract.st.valid_pm_id(p) and keys.is_id(p) for p in patients):
+            raise Refused("BAD_PARAMS")
+    return ctx.job.start(command.run_id, patients, size)
+
+
+def _job_outcome(status: dict) -> Outcome:
+    counts = {k: status[k] for k in ("patients", "batches", "batches_done", "batches_failed") if k in status}
+    return Outcome(counts, data=status)
+
+
 REGISTRY: dict[str, Handler] = {
     "ping": _handler(_ping),
     "list_patients": _handler(_list_patients),
@@ -1051,4 +1170,5 @@ REGISTRY: dict[str, Handler] = {
     "extract_pm_files": _handler(_extract_pm_files),
     "extract_ehr_images": _handler(_extract_ehr_images),
     "extract_note_text": _handler(_extract_note_text),
+    "encounter_run": _handler(_encounter_run),
 }

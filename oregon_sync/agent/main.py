@@ -33,7 +33,7 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent import config as cfg
-from oregon_sync.agent import launcher, tray
+from oregon_sync.agent import encounter_batch, launcher, note_pdf, tray
 from oregon_sync.agent.config import AgentConfig, ConfigError, Secrets, load_document_roots
 from oregon_sync.agent.handlers import REGISTRY, AgentContext
 from oregon_sync.agent.journal import Journal
@@ -163,6 +163,7 @@ def build_runtime(config: AgentConfig, secrets: Secrets, config_path: Path | Non
         updater=Updater(s3, config.bucket, config.client, key, BUNDLE_DIR, config_path) if key and config_path else None,
         release=launcher.release_of(BUNDLE_DIR) or "root",
     )
+    ctx.job = encounter_batch.build_job(ctx, config.state_dir)
     return Runtime(ctx, sqs, db.close)
 
 
@@ -242,6 +243,11 @@ def _selfcheck(config_path: Path, secrets_path: Path) -> int:
     except ConfigError as exc:
         print(f"SELFCHECK_FAIL {exc.code}")
         return 2
+    try:
+        note_pdf.check_fonts()
+    except note_pdf.FontsMissing:
+        print("SELFCHECK_FAIL PDF_FONT_MISSING")
+        return 1
     runtime, code = _attempt(lambda: build_runtime(config, secrets))
     if runtime is None:
         print(f"SELFCHECK_FAIL {code}")
@@ -324,7 +330,8 @@ def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path, config_path: 
     try:
         queue = tray.TrackedQueue(SqsQueue(runtime.sqs, config.command_queue_url, config.result_queue_url), status)
         run_forever(queue, Journal(config.state_dir / "journal.jsonl"), runtime.ctx, tray.tracked_registry(REGISTRY, status),
-                    stop=lambda: stop_file.exists() or runtime.ctx.restart_requested)
+                    stop=lambda: stop_file.exists() or runtime.ctx.restart_requested,
+                    background=runtime.ctx.job.step if runtime.ctx.job else lambda: False)
     except Exception as exc:  # noqa: BLE001 - logged by class name only (driver messages can quote data)
         log.error("agent_stopped code=%s", error_code(exc))
         return 1

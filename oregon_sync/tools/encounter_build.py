@@ -25,18 +25,17 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from oregon_sync.agent.note_page import provider_name
+from oregon_sync.common.encounter_notes import REPORT_COLUMNS, encounter, report_line, sort_key
+from oregon_sync.agent.note_text import note_text
 from oregon_sync.tools import clinical_extract_tool as ext
 from oregon_sync.tools import query_console_core as core
 from oregon_sync.tools import query_pack_tool as tool
 from oregon_sync.tools.documents_tool import part_files
-from oregon_sync.tools.encounter_notes import WANTED, encounter
-from oregon_sync.tools.render_note_samples import note_text
 
 PARTS_FOLDER = "parts"
 FETCH_THREADS = 16
 REPORT_FILE = "encounter_report.csv"
-REPORT_COLUMNS = ("pm_id", "document_id", "document_type", "date", "note_kind", "status", "reason", "empty_sections",
-                  "unplaced_characters", "addenda", "dob", "sex", "department")
 Row = dict[str, str]
 
 
@@ -102,29 +101,10 @@ def part_raw(notes: Path, row: Mapping[str, str]) -> str:
     return data.decode("utf-8", errors="replace")
 
 
-def full_name(parts: Mapping[str, str]) -> str:
-    """'First Middle Last Suffix' as the athenaFlow print shows a user; some last names already end in the suffix."""
-    name = " ".join(v for k in ("first", "middle", "last") if (v := (parts.get(k) or "").strip()))
-    suffix = (parts.get("suffix") or "").strip()
-    return f"{name} {suffix}" if suffix and not name.upper().endswith(suffix.upper()) else name
-
-
-def display_name(signed_by: str) -> str:
-    """'Last Suffix, First' (signer name of the note list) -> 'First Last Suffix'."""
-    last, _, first = signed_by.partition(",")
-    return f"{first.strip()} {last.strip()}".strip()
-
-
 def user_names(notes: Mapping[str, list[Row]]) -> dict[str, str]:
     """PVID -> name, from the signer of every note read."""
     return {r["src_signer_pvid"]: r["src_signed_by"] for rows in notes.values() for r in rows[:1]
             if r["src_signer_pvid"] and r["src_signed_by"]}
-
-
-def provider_name(row: Mapping[str, str], names: Mapping[str, str]) -> str:
-    """The note owner, as printed by athenaFlow; the signer when the owner has no name."""
-    printed = full_name(json.loads(row["print_provider"])) if row.get("print_provider") else ""
-    return printed or display_name(names.get(row["src_owner_pvid"]) or row["src_signed_by"])
 
 
 def _problems(ehr: Path | None) -> dict[str, list[Row]]:
@@ -142,23 +122,6 @@ def _encounter_of(notes: Path, rows: list[Row], problems: list[Row], names: Mapp
     texts = [note_text(part_raw(notes, r)) for r in rows]
     addenda = [(r["src_part_document_id"], t) for r, t in zip(rows[1:], texts[1:])]
     return encounter(head, texts[0], addenda, problems, provider_name(head, names))
-
-
-def _sort_key(enc: Mapping[str, Any]) -> tuple[str, str, str]:
-    when = enc["encounterNotes"]["encounter_details"]["date"]           # MM/DD/YYYY HH:MM
-    return when[6:10], when[:5], when[11:]
-
-
-def _report_line(row: Mapping[str, str], enc: Mapping[str, Any] | None, reason: str) -> dict[str, Any]:
-    line = {"pm_id": row["Client Record Number 1"].strip(), "document_id": row["src_document_id"],
-            "document_type": row["src_doc_type"], "date": row["Document Date/Time"], "status": "JSON" if enc else "FAILED",
-            "reason": reason, "dob": row["DOB"], "sex": row["Legal Sex"], "department": row.get("Department", "")}
-    if enc:
-        source = enc["source"]
-        line |= {"note_kind": source["note_kind"], "unplaced_characters": len(source["unplaced_text"]),
-                 "empty_sections": " ".join(k for k in WANTED if not enc["encounterNotes"][k]["raw"]),
-                 "addenda": len(source["addenda"])}
-    return line
 
 
 def build(notes: Path, ehr: Path | None, out: Path) -> dict[str, int]:
@@ -189,11 +152,11 @@ def build(notes: Path, ehr: Path | None, out: Path) -> dict[str, int]:
                 except Exception as exc:  # noqa: BLE001 - one bad note must not stop the batch
                     reason = f"BUILD_ERROR:{type(exc).__name__}"
                 counts["json" if enc else "failed"] += 1
-                writer.writerow(_report_line(rows[0], enc, reason))
+                writer.writerow(report_line(rows[0], enc, reason))
             if done:
                 counts["patients"] += 1
                 (folder / f"{pm_id}_encounters.json").write_text(
-                    json.dumps({"encounters": sorted(done, key=_sort_key)}, indent=2), encoding="utf-8")
+                    json.dumps({"encounters": sorted(done, key=sort_key)}, indent=2), encoding="utf-8")
     if counts["json"] + counts["failed"] != counts["notes"]:
         raise ext.ToolError("notes read and notes reported differ")
     return dict(counts)

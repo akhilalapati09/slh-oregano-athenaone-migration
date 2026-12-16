@@ -140,6 +140,7 @@ SELECT /*csv*/
   d.USRID AS src_owner_pvid, d.PUBUSER AS src_signer_pvid,                             -- user IDs only (B3: who owns it)
   d.CONFTYPE AS src_confidentiality,                                                    -- ML.CONFTYPES id; 0 / blank = none
   pd.SDID AS src_parent_document_id,                                                    -- addendum notes only: the parent SDID
+  SUBSTR(TRIM(x.TITLE), 1, 200) AS src_attachment_title,                                -- same column as S11: the image title
   x.PIC_ID AS src_image_id, x.IMAGE_SZ AS src_image_bytes, SUBSTR(TRIM(x.TITLE), 1, 200) AS src_image_title
 FROM ML.DOCIMAGES x
 JOIN ML.DOCUMENT d ON d.SDID = x.SDID

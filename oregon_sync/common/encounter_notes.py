@@ -194,3 +194,26 @@ def encounter(row: Mapping[str, str], text: str, addenda: Iterable[tuple[str, st
                    "unplaced_text": found.unplaced if kind == "SECTIONS" else "",
                    "addenda": [{"document_id": i, "raw": t.strip()} for i, t in addenda if t.strip()]},
     }
+
+
+# ---------- report ----------
+
+REPORT_COLUMNS = ("pm_id", "document_id", "document_type", "date", "note_kind", "status", "reason", "empty_sections",
+                  "unplaced_characters", "addenda", "dob", "sex", "department")
+
+
+def sort_key(enc: Mapping[str, Any]) -> tuple[str, str, str, int]:
+    when = enc["encounterNotes"]["encounter_details"]["date"]           # MM/DD/YYYY HH:MM
+    return when[6:10], when[:5], when[11:], int(enc["encounterId"])
+
+
+def report_line(row: Mapping[str, str], enc: Mapping[str, Any] | None, reason: str) -> dict[str, Any]:
+    line = {"pm_id": row["Client Record Number 1"].strip(), "document_id": row["src_document_id"],
+            "document_type": row["src_doc_type"], "date": row["Document Date/Time"], "status": "JSON" if enc else "FAILED",
+            "reason": reason, "dob": row["DOB"], "sex": row["Legal Sex"], "department": row.get("Department", "")}
+    if enc:
+        source = enc["source"]
+        line |= {"note_kind": source["note_kind"], "unplaced_characters": len(source["unplaced_text"]),
+                 "empty_sections": " ".join(k for k in WANTED if not enc["encounterNotes"][k]["raw"]),
+                 "addenda": len(source["addenda"])}
+    return line

@@ -34,7 +34,7 @@ S12 = BASE + ["src_extref_id", "src_master_document_id", "src_reference_type", "
               "src_signer_pvid", "src_confidentiality", "src_parent_document_id", "src_image_id", "src_image_bytes",
               "src_image_title"]
 S09 = BASE + ["src_doc_type", "src_category", "src_status", "src_owner_pvid", "src_signer_pvid", "src_confidentiality",
-              "src_visible_doc_id", "practice_owned", "include_flag", "exclude_reason"]
+              "src_visible_doc_id", "practice_owned", "include_flag", "exclude_reason", "src_location_id", "src_signed_by"]
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 24
 JPG = b"\xff\xd8\xff\xe0" + b"\x00" * 24
 ODD = b"GEIMG\x00\x01" + b"\x00" * 24          # not a format we know: shipped as .bin, rejected UNSUPPORTED_FORMAT
@@ -73,7 +73,7 @@ class FakeEhr:
 
     def note_print(self, document_id: str) -> dict:
         self.calls.append(f"print:{document_id}")
-        value = self.prints.get(document_id, {"home_phone": "", "provider": {}, "signatures": []})
+        value = self.prints.get(document_id, {"home_phone": "", "provider": {}, "signatures": [], "header": {}, "filed": []})
         if isinstance(value, Exception):
             raise value
         return value
@@ -231,7 +231,9 @@ def test_unsigned_document_is_not_read(tmp_path):
 
 PRINT = {"home_phone": "(555)010-0001", "provider": {"first": "Testa", "middle": "N", "last": "Provider", "suffix": "MD"},
          "signatures": [{"part": "301", "time": "06/08/2017 15:52:10", "action": "final", "first": "Testa", "middle": "N",
-                         "last": "Provider", "suffix": "MD"}]}
+                         "last": "Provider", "suffix": "MD"}],
+         "header": {"middle": "Q", "work_phone": "(555)010-0002", "insurance": {"name": "Medicare", "plan": "10", "group": ""}},
+         "filed": [{"time": "06/08/2017 16:00:00", "note": "Attachment: scan"}]}
 
 
 def test_note_print_fields_ride_on_every_part_row_of_the_note(tmp_path):
@@ -242,6 +244,8 @@ def test_note_print_fields_ride_on_every_part_row_of_the_note(tmp_path):
     assert [r["print_home_phone"] for r in part] == ["(555)010-0001"] * 2
     assert all(json.loads(r["print_provider"]) == PRINT["provider"] for r in part)
     assert all(json.loads(r["print_signatures"]) == PRINT["signatures"] for r in part)
+    assert all(json.loads(r["print_header"]) == PRINT["header"] for r in part)
+    assert all(json.loads(r["print_filed"]) == PRINT["filed"] for r in part)
     assert result.status == "ok" and result.counts["uploaded"] == 2
 
 
@@ -254,6 +258,7 @@ def test_note_print_failure_keeps_the_note_and_flags_it(tmp_path):
     assert result.counts["uploaded"] == 1 and result.counts["print_failed"] == 1
     assert [(i.ref, i.reason) for i in result.items] == [("301:print", "NOTE_PRINT_FAILED")]
     assert part[0]["print_home_phone"] == "" and part[0]["print_signatures"] == ""
+    assert part[0]["print_header"] == "" and part[0]["print_filed"] == ""
 
 
 def test_empty_note_reads_no_print_fields(tmp_path):

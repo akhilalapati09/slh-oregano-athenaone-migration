@@ -40,6 +40,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ehr_bridge import clinical_extract
+from oregon_sync.agent.note_page import Location, clinic_location
 from oregon_sync.common import query_pack
 
 RUNNER_SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08", "S09")
@@ -49,6 +50,9 @@ IMAGE_SQL = "SELECT IMAGE FROM ML.DOCIMAGES WHERE PIC_ID = :pic_id AND SDID = :s
 NOTE_TEXT_FILE = "EHR_S10_document_text_and_audit_trail.sql"   # Query A: note chunks; C / D: print signatures and header
 SIGN_ACTIONS = {6: "initial", 7: "final", 8: "additional"}       # DOCCONTB.CONTB_ACTION signature codes (Query C)
 NAME_PARTS = (("first", "first_name"), ("middle", "middle_name"), ("last", "last_name"), ("suffix", "name_suffix"))
+LOCATION_PARTS = ("line_1", "line_2", "city", "state", "zip", "phone", "fax")
+LOCATIONS_SQL = """SELECT TO_CHAR(LOCID) AS location_id, ADDRESS1 AS line_1, ADDRESS2 AS line_2, CITY AS city, STATE AS state, ZIP AS zip,
+       PRIMPHONE AS phone, FAXPHONE AS fax FROM ML.LOCREG"""                 # practice data, no patient
 SERVER_TIME_SQL = """SELECT TO_CHAR(SYSTIMESTAMP, 'YYYY-MM-DD"T"HH24:MI:SS') FROM DUAL"""
 CHANGED_PATIENTS_FILE = Path(__file__).resolve().parent.parent / "sql" / "ehr" / "changed_patients.sql"
 _ROOT = Path(__file__).resolve().parents[3]          # the bundle folder (or the repo root)
@@ -232,7 +236,7 @@ class EhrSource:
             raise EhrSourceError("INVALID_ID", "S10")
         path = clinical_extract.SEGMENT_DIR / NOTE_TEXT_FILE
         stmts = clinical_extract.st.statements(path.read_text(encoding="utf-8")) if path.is_file() else []
-        if len(stmts) < 4:
+        if len(stmts) < 6:
             raise EhrSourceError("SEGMENT_QUERY_MISSING", "S10")
         return stmts
 
@@ -248,30 +252,52 @@ class EhrSource:
         return [(clinical_extract.cell(r[at["is_addendum"]]), clinical_extract.cell(r[at["part_document_id"]]),
                  clinical_extract.cell(r[at["chunk_text"]])) for r in rows]
 
+    def locations(self) -> dict[str, Location]:
+        """The clinic lines of the encounter header per location id (agent 3.5.0). A fault -> EHR_LOCATIONS_READ_FAILED."""
+        try:
+            _cols, rows = self._db.fetch(LOCATIONS_SQL, None, {})
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_LOCATIONS_READ_FAILED", "locations", type(exc).__name__) from exc
+        return {clinical_extract.cell(r[0]): clinic_location(
+            dict(zip(LOCATION_PARTS, map(clinical_extract.cell, r[1:]), strict=True))) for r in rows}
+
     def note_print(self, document_id: str) -> dict:
         """What the athenaFlow print adds around one stored note (agent 3.1.0, Stage 3 encounter PDF): the patient's home
         phone and the owning provider's name parts (S10 Query D), and the note's and its signed addenda's signatures
         in signing order (Query C) - {"home_phone", "provider": {first, middle, last, suffix} or {}, "signatures":
-        [{part, time, action initial|final|additional, first, middle, last, suffix}]}. A database fault ->
-        EHR_NOTE_PRINT_READ_FAILED."""
+        [{part, time, action initial|final|additional, user (the name at signing), note, first, middle, last, suffix}]}.
+        Agent 3.3.0 adds "filed": [{time, note}], the imports of the attached files (Query E), and "header": {middle,
+        work_phone, insurance: {name, plan, group}} (D, F); insurance is {} without one clear primary plan.
+        A database fault -> EHR_NOTE_PRINT_READ_FAILED."""
         stmts = self._note_statements(document_id)
         try:
             sig_cols, sig_rows = self._db.fetch(stmts[2], None, {"sdid": str(document_id)})
             head_cols, head_rows = self._db.fetch(stmts[3], None, {"sdid": str(document_id)})
+            filed_cols, filed_rows = self._db.fetch(stmts[4], None, {"sdid": str(document_id)})
+            plan_cols, plan_rows = self._db.fetch(stmts[5], None, {"sdid": str(document_id)})
         except clinical_extract.ExtractError as exc:
             raise EhrSourceError("EHR_NOTE_PRINT_READ_FAILED", "S10", type(exc).__name__) from exc
 
+        def cells(cols: list[str], row, **wanted: str) -> dict[str, str]:
+            return {k: clinical_extract.cell(row[cols.index(c)]) for k, c in wanted.items()}
+
         def names(cols: list[str], row) -> dict[str, str]:
-            return {k: clinical_extract.cell(row[cols.index(c)]) for k, c in NAME_PARTS}
+            return cells(cols, row, **dict(NAME_PARTS))
         signatures = [{"part": clinical_extract.cell(r[sig_cols.index("part_document_id")]),
                        "time": clinical_extract.cell(r[sig_cols.index("sign_time")]),
-                       "action": SIGN_ACTIONS.get(int(r[sig_cols.index("sign_action")]), "other"), **names(sig_cols, r)}
+                       "action": SIGN_ACTIONS.get(int(r[sig_cols.index("sign_action")]), "other"),
+                       **cells(sig_cols, r, user="user_name", note="sign_note"), **names(sig_cols, r)}
                       for r in sig_rows]
         head = head_rows[0] if head_rows else None
         provider = names(head_cols, head) if head is not None and any(
             head[head_cols.index(c)] for _k, c in NAME_PARTS) else {}
+        plans = [cells(plan_cols, r, name="plan_name", plan="plan_code", group="group_no") for r in plan_rows]
+        person = (cells(head_cols, head, middle="patient_middle", work_phone="work_phone") if head is not None
+                  else {"middle": "", "work_phone": ""})
         return {"home_phone": clinical_extract.cell(head[head_cols.index("home_phone")]) if head is not None else "",
-                "provider": provider, "signatures": signatures}
+                "provider": provider, "signatures": signatures,
+                "filed": [cells(filed_cols, r, time="filed_time", note="filed_note") for r in filed_rows],
+                "header": {**person, "insurance": plans[0] if plans and all(p == plans[0] for p in plans) else {}}}
 
     def server_time(self) -> str:
         try:

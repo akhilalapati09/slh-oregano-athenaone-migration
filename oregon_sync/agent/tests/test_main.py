@@ -4,7 +4,6 @@ EHR are fakes (boto3 clients are built but never called); synthetic values only.
 from __future__ import annotations
 
 import dataclasses
-
 import json
 import logging
 import sys
@@ -14,7 +13,6 @@ from pathlib import Path
 
 import pytest
 
-from oregon_sync.agent import config as cfg
 from oregon_sync.agent import main as m
 from oregon_sync.agent.config import load_config, load_secrets
 from oregon_sync.agent.handlers import AgentContext

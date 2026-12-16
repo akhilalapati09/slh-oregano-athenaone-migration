@@ -16,7 +16,7 @@ openpyxl>=3.1
 pillow>=10
 # agent document checks (PDF page counts) - the agent pins its own version in oregon_sync/agent/requirements.txt
 pypdf>=5
-# note text samples for client review as PDFs (tools/render_note_samples.py, user 12/08 - workstation only, not the agent)
+# encounter PDFs (the agent pins its own version) and, with striprtf, the note samples for client review
 reportlab>=4
 striprtf>=0.0.26
 # query console Start menu shortcut with its own taskbar identity (tools/make_console_shortcut.py, Windows only)

@@ -32,6 +32,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
+from oregon_sync.agent.note_page import Location
 from oregon_sync.controller import athena_documents
 from oregon_sync.controller.document_verify import verify_documents
 from oregon_sync.controller.row_hash import LoadError
@@ -213,6 +214,17 @@ def documents_from_file(path: Path) -> dict[str, list[str]]:
     return {pm: list(docs) for pm, docs in out.items()}
 
 
+def read_locations(path: Path) -> dict[str, Location]:
+    """location_id, address, phone of the clinics: the two address lines of the encounter PDF header."""
+    with path.open(newline="", encoding="utf-8-sig") as fh:
+        return {r["location_id"]: Location(r["address"], r["phone"]) for r in csv.DictReader(fh)}
+
+
+def pdf_options(locations: Path) -> dict[str, Any]:
+    """The extract_note_text parameters that also make the encounter PDFs."""
+    return {"pdf": True, "locations": {k: list(v) for k, v in read_locations(locations).items()}}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -232,6 +244,9 @@ def main(argv: list[str] | None = None) -> int:
                       help="the images stored inside athenaFlow (extract_ehr_images, agent 2.7.0)")
     what.add_argument("--note-text", type=Path, default=None, metavar="DOCS_CSV",
                       help="note text of these documents (extract_note_text, agent 2.7.0): CSV with pm_id, document_id")
+    sub.choices["plan"].add_argument("--pdf", type=Path, default=None, metavar="LOCATIONS_CSV",
+                                     help="with --note-text: the agent also builds each note's encounter PDF (agent 3.4.0); "
+                                          "CSV with location_id, address, phone for the clinic lines of the page header")
     for name in ("send", "fetch", "verify", "build"):
         sub.choices[name].add_argument("--bucket", default=tool.DEFAULTS["bucket"])
     for name in ("send", "fetch", "verify"):
@@ -248,10 +263,13 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "plan":
+            if a.pdf and not a.note_text:
+                raise ext.ToolError("--pdf needs --note-text")
             ids = ext.pm_patient_ids(a.crn) if a.crn else ext.ids_from_file(a.ids_file)
             kind = PM_FILES_KIND if a.pm_files else IMAGES_KIND if a.ehr_images else NOTES_KIND if a.note_text else KIND
             documents = documents_from_file(a.note_text) if a.note_text else None
-            ledger = ext.plan(a.runs, a.run_id, ids, a.batch_size, limit=a.limit, kind=kind, documents=documents)
+            ledger = ext.plan(a.runs, a.run_id, ids, a.batch_size, limit=a.limit, kind=kind, documents=documents,
+                              options=pdf_options(a.pdf) if a.pdf else None)
             print(*ext.status_lines(ledger), sep="\n")
         elif a.cmd == "status":
             print(*ext.status_lines(ext.load(a.runs, a.run_id)), sep="\n")

@@ -152,36 +152,57 @@ def test_killed_or_idle_sessions_are_retried_as_transient():
 # ---------- note_print (agent 3.1.0): what the athenaFlow print adds around the stored note ----------
 
 NAMES = ["FIRST_NAME", "MIDDLE_NAME", "LAST_NAME", "NAME_SUFFIX"]   # as Oracle returns the unquoted aliases
-SIG_COLS = ["PART_DOCUMENT_ID", "SIGN_TIME", "SIGN_ACTION", *NAMES]
-HEAD_COLS = ["HOME_PHONE", *NAMES]
+SIG_COLS = ["PART_DOCUMENT_ID", "SIGN_TIME", "SIGN_ACTION", "USER_NAME", "SIGN_NOTE", *NAMES]
+HEAD_COLS = ["HOME_PHONE", "WORK_PHONE", "PATIENT_MIDDLE", *NAMES]
+FILED_COLS, PLAN_COLS = ["FILED_TIME", "FILED_NOTE"], ["PLAN_NAME", "PLAN_CODE", "GROUP_NO"]
 
 
-def _print_respond(sigs, head):
+def _print_respond(sigs, head, filed=(), plans=()):
     def respond(sql, params, log):
-        return (SIG_COLS, sigs) if "DOCCONTB" in sql else (HEAD_COLS, head)
+        if "ML.INSURANC " in sql:
+            return PLAN_COLS, list(plans)
+        if "filed_time" in sql:
+            return FILED_COLS, list(filed)
+        return (SIG_COLS, sigs) if "sign_action" in sql else (HEAD_COLS, head)
     return respond
 
 
 def test_note_print_reads_signatures_and_header_with_the_document_bound():
-    sigs = [(301, "06/08/2017 15:52:10", 7, "Testa", "N", "Provider", "MD"),
-            (305, "06/09/2017 08:01:00", 8, "Testb", None, "Nurse", None)]
-    src, con = _source(_print_respond(sigs, [("(555)010-0001", "Testa", "N", "Provider", "MD")]))
+    sigs = [(301, "06/08/2017 15:52:10", 7, "Testa Provider MD", "Initial & Final Signature", "Testa", "N", "Provider", "MD"),
+            (305, "06/09/2017 08:01:00", 8, "Testb Nurse", None, "Testb", None, "Nurse", None)]
+    src, con = _source(_print_respond(sigs, [("(555)010-0001", "(555)010-0002", "Q", "Testa", "N", "Provider", "MD")],
+                                      [("06/08/2017 16:00:00", "Attachment: scan")], [("Medicare", "10", "G1")]))
     assert src.note_print("301") == {
         "home_phone": "(555)010-0001",
+        "header": {"middle": "Q", "work_phone": "(555)010-0002", "insurance": {"name": "Medicare", "plan": "10", "group": "G1"}},
+        "filed": [{"time": "06/08/2017 16:00:00", "note": "Attachment: scan"}],
         "provider": {"first": "Testa", "middle": "N", "last": "Provider", "suffix": "MD"},
         "signatures": [
             {"part": "301", "time": "06/08/2017 15:52:10", "action": "final",
+             "user": "Testa Provider MD", "note": "Initial & Final Signature",
              "first": "Testa", "middle": "N", "last": "Provider", "suffix": "MD"},
             {"part": "305", "time": "06/09/2017 08:01:00", "action": "additional",
-             "first": "Testb", "middle": "", "last": "Nurse", "suffix": ""}]}
+             "user": "Testb Nurse", "note": "", "first": "Testb", "middle": "", "last": "Nurse", "suffix": ""}]}
     queries = [(s, p) for s, p in con.log if isinstance(s, str) and s.lstrip().upper().startswith(("WITH", "SELECT"))]
-    assert len(queries) == 2 and all(p == {"sdid": "301"} for _s, p in queries)
+    assert len(queries) == 4 and all(p == {"sdid": "301"} for _s, p in queries)
     assert all("PASSWORD" not in s.upper() for s, _p in queries)
 
 
 def test_note_print_of_a_document_without_signatures_or_owner_row():
     src, _ = _source(_print_respond([], []))
-    assert src.note_print("301") == {"home_phone": "", "provider": {}, "signatures": []}
+    assert src.note_print("301") == {
+        "home_phone": "", "provider": {}, "signatures": [], "filed": [],
+        "header": {"middle": "", "work_phone": "", "insurance": {}}}
+
+
+def test_note_print_gives_no_insurance_when_the_chart_has_two_different_primary_plans():
+    src, _ = _source(_print_respond([], [], plans=[("Medicare", "10", None), ("Regence", "42", None)]))
+    assert src.note_print("301")["header"]["insurance"] == {}
+
+
+def test_note_print_takes_one_plan_listed_twice():
+    src, _ = _source(_print_respond([], [], plans=[("Medicare", "10", None), ("Medicare", "10", None)]))
+    assert src.note_print("301")["header"]["insurance"] == {"name": "Medicare", "plan": "10", "group": ""}
 
 
 def test_note_print_refuses_a_non_numeric_id():
@@ -196,3 +217,12 @@ def test_note_print_database_error_is_typed_without_driver_text():
     with pytest.raises(EhrSourceError) as err:
         src.note_print("301")
     assert err.value.code == "EHR_NOTE_PRINT_READ_FAILED" and "TESTPATIENT" not in str(err.value)
+
+
+def test_clinic_locations_read_from_the_location_table():
+    class Db:
+        def fetch(self, sql, ids, binds):
+            assert "ML.LOCREG" in sql and not binds
+            return ["LOCATION_ID", "line_1", "line_2", "city", "state", "zip", "phone", "fax"], [
+                ("5", "Clinic", "1 Main Way", "Testville", "OR", "90000", "(555) 010-0100", None)]
+    assert ehr.EhrSource(Db()).locations() == {"5": ("Clinic 1 Main Way  Testville, OR 90000", "(555) 010-0100")}
