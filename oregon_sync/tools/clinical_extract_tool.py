@@ -119,15 +119,13 @@ def save(runs: Path, ledger: dict) -> None:
 def plan(runs: Path, run_id: str, ids: list[str], batch_size: int = MAX_BATCH, segments: list[str] | None = None,
          limit: int | None = None, kind: str = "extract_ehr", documents: dict[str, list[str]] | None = None) -> dict:
     """documents (extract_note_text only): PM PatientId -> the document ids to read; batches then also stop before their
-    document ids pass MAX_BATCH_DOCUMENTS and carry them ('document_ids')."""
+    document ids pass MAX_BATCH_DOCUMENTS and carry them ('document_ids'); a patient with more is split over batches."""
     if kind not in KINDS:
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
     if (kind == "extract_note_text") != bool(documents):
         raise ToolError("a note text run needs a document list, and only a note text run takes one")
     if documents:
         ids = [i for i in ids if documents.get(i)]
-        if any(len(documents[i]) > MAX_BATCH_DOCUMENTS for i in ids):
-            raise ToolError(f"more than {MAX_BATCH_DOCUMENTS} documents for one patient")
     segments = list(segments or SEGMENTS) if kind == "extract_ehr" else []
     if not keys.is_id(run_id) or len(run_id) > 40:
         raise ToolError("run id: letters, digits, '-', '_' only, e.g. clin20261202")
@@ -142,15 +140,20 @@ def plan(runs: Path, run_id: str, ids: list[str], batch_size: int = MAX_BATCH, s
     if _ledger_path(runs, run_id).exists():
         raise ToolError(f"run '{run_id}' exists - runs are never overwritten; pick a new run id")
     ids = ids[:limit] if limit else ids
-    groups: list[list[str]] = []
-    for pm in ids:                     # by batch size; a note text batch also closes before 200 document ids
-        if (not groups or len(groups[-1]) >= batch_size
-                or (documents and sum(len(documents[p]) for p in groups[-1]) + len(documents[pm]) > MAX_BATCH_DOCUMENTS)):
-            groups.append([])
-        groups[-1].append(pm)
-    batches = [{"batch_id": f"b{n:04d}", "ids": group, "status": "pending", "command_id": "",
+    groups: list[dict[str, list[str]]] = []      # batch: patient -> its document ids (none but for a note text run)
+    size = 0
+    for pm in ids:
+        docs = documents[pm] if documents else []
+        for start in range(0, max(len(docs), 1), MAX_BATCH_DOCUMENTS):
+            chunk = docs[start:start + MAX_BATCH_DOCUMENTS]
+            if not groups or len(groups[-1]) >= batch_size or size + len(chunk) > MAX_BATCH_DOCUMENTS:
+                groups.append({})
+                size = 0
+            groups[-1][pm] = chunk
+            size += len(chunk)
+    batches = [{"batch_id": f"b{n:04d}", "ids": list(group), "status": "pending", "command_id": "",
                 "counts": {}, "artifacts": [], "error_code": "", "finished_at": "",
-                **({"document_ids": [d for p in group for d in documents[p]]} if documents else {})}
+                **({"document_ids": [d for docs in group.values() for d in docs]} if documents else {})}
                for n, group in enumerate(groups, start=1)]
     ledger = {"run_id": run_id, "kind": kind, "segments": segments, "created": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
               "patients": len(ids), "batches": batches}

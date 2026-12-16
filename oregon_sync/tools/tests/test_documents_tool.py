@@ -118,6 +118,14 @@ def test_note_text_batch_closes_before_200_documents(tmp_path):
     assert all(len(b["document_ids"]) <= ext.MAX_BATCH_DOCUMENTS for b in ledger["batches"])
 
 
+def test_patient_with_more_than_200_notes_is_split_over_batches(tmp_path):
+    documents = {"P0": [str(i) for i in range(450)], "P1": ["999"]}
+    ledger = ext.plan(tmp_path / "runs", "note3", ["P0", "P1"], batch_size=25, kind="extract_note_text", documents=documents)
+    assert [(b["ids"], len(b["document_ids"])) for b in ledger["batches"]] == [(["P0"], 200), (["P0"], 200), (["P0", "P1"], 51)]
+    assert [d for b in ledger["batches"] for d in b["document_ids"]] == [*documents["P0"], "999"]
+    assert ledger["patients"] == 2
+
+
 def test_note_text_needs_a_document_list_and_only_it_takes_one(tmp_path):
     with pytest.raises(ext.ToolError):
         ext.plan(tmp_path / "r", "n1", ["P0"], kind="extract_note_text")

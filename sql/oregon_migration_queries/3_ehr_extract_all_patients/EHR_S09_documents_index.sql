@@ -78,7 +78,7 @@ dmap AS (
              THEN 'Medical Record Document - Historical Medical Record'
            WHEN dt.DESCRIPTION IN ('Immunizations')
              THEN 'Medical Record Document - Vaccination Record'
-           WHEN dt.DESCRIPTION IN ('Phone Note', 'Secure Message', 'Pharmacy Responses', 'Rx Cancel')
+           WHEN dt.DESCRIPTION IN ('Phone Note', 'Secure Message', 'Rx Cancel')
              THEN 'Phone Message'
            WHEN dt.DESCRIPTION IN ('Internal Other', 'Prior Authorization')
              THEN 'Admin'
@@ -92,7 +92,7 @@ dmap AS (
            WHEN dt.DESCRIPTION IN ('Clinical Lists Update', 'Replaced Document', 'Filed in Error', 'Registration Update',
                                    'ZZZ ERROR', 'zzDoNotUse', 'Printed EPCS', 'PCP - Referring Provider')
              THEN 'DROP'
-           WHEN dt.DESCRIPTION IN ('Preload', 'ezAccess', 'WCE', 'CHADIS', 'Photographs')
+           WHEN dt.DESCRIPTION IN ('Preload', 'ezAccess', 'WCE', 'CHADIS', 'Photographs', 'Pharmacy Responses')
              THEN 'SKIP'
            WHEN dt.DESCRIPTION IS NULL THEN 'SKIP'
            ELSE 'UNMAPPED' END AS category
@@ -103,7 +103,10 @@ SELECT /*csv*/
   pat.SEX AS "Legal Sex",
   l.NAME                                                         AS "Department",
   TO_CHAR(DATE '1960-01-01' + d.CLINICALDATE / 86400000000, 'MM/DD/YYYY HH24:MI') AS "Document Date/Time",
-  CASE WHEN m.category NOT IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN m.category END AS "Document Category",
+  -- Document Category: External Other titled 'Friends and Family Release' -> Admin - HIPAA/Privacy (decision #15, 12/11)
+  CASE WHEN m.doc_type = 'External Other' AND UPPER(TRIM(d.SUMMARY)) = 'FRIENDS AND FAMILY RELEASE'
+         THEN 'Admin - HIPAA/Privacy'
+       WHEN m.category NOT IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN m.category END AS "Document Category",
   CAST(NULL AS VARCHAR2(200))                                    AS "Document Label",
   CAST(NULL AS VARCHAR2(400))                                    AS "Document Link",   -- set by the extractor (PDF in S3)
   SUBSTR(NVL(m.doc_type, 'type ' || d.DOCTYPE)

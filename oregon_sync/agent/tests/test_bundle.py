@@ -17,7 +17,7 @@ from oregon_sync import build_agent_bundle as bb
 from oregon_sync.agent.version import AGENT_VERSION
 
 CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd", "5_uninstall.cmd",
-        "6_restart.cmd")
+        "6_restart.cmd", "7_always_on.cmd")
 TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
 
@@ -179,3 +179,31 @@ def test_the_readme_and_manifest_name_the_agent_version(bundle):
     assert f"Agent version {AGENT_VERSION}" in readme and "semantic" in readme      # Updates: how versions are named
     assert f"agent version {AGENT_VERSION}" in (folder / "MANIFEST.txt").read_text(encoding="utf-8").splitlines()[0]
     assert (folder / "oregon_sync" / "agent" / "version.py").is_file()
+
+
+def test_always_on_task_runs_signed_out_from_boot_and_retries_every_five_minutes():
+    root = ET.fromstring(bb.task_xml(r"DOM\user", "pythonw.exe", r"C:\agent", always_on=True))
+    principal = root.find("t:Principals/t:Principal", TASK_NS)
+    assert principal.find("t:LogonType", TASK_NS).text == "Password"          # S4U would have no access to the file shares
+    assert principal.find("t:RunLevel", TASK_NS).text == "LeastPrivilege"
+    assert root.find("t:Triggers/t:BootTrigger/t:Enabled", TASK_NS).text == "true"
+    repeat = root.find("t:Triggers/t:TimeTrigger/t:Repetition", TASK_NS)
+    assert repeat.find("t:Interval", TASK_NS).text == "PT5M" and repeat.find("t:Duration", TASK_NS) is None   # no end
+    assert root.find("t:Triggers/t:LogonTrigger", TASK_NS) is None
+    assert root.find("t:Settings/t:MultipleInstancesPolicy", TASK_NS).text == "IgnoreNew"
+
+
+def test_always_on_cmd_registers_first_then_swaps_the_running_agent(bundle):
+    folder, _ = bundle
+    text = (folder / "7_always_on.cmd").read_text(encoding="utf-8")
+    order = [text.index(s) for s in (r"oregon_sync\.env.config", "schtasks /Create", "if errorlevel 1 goto :refused",
+                                     "reg delete", 'type nul > "', "\n:wait", "\n:stopped", "schtasks /Run")]
+    assert order == sorted(order)                                # a refused registration leaves the old setup running
+    assert '/RU "%USERDOMAIN%\\%USERNAME%" /RP *' in text          # Windows asks for the password: never in the file or a log
+    assert "agent_task_always_on.xml" in text and bb.RENDER_PY in text
+    assert (folder / "agent_task_always_on.xml").read_bytes().startswith(b"\xff\xfe")
+
+
+def test_always_on_cmd_uses_the_fixed_folder_when_started_from_an_installed_version(bundle):
+    text = (bundle[0] / "7_always_on.cmd").read_text(encoding="utf-8")
+    assert 'if /i "%%~nxI"=="versions"' in text

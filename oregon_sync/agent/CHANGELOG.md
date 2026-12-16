@@ -6,6 +6,32 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.2.0 - 2026-12-15 - enhancement
+24x7: task that runs signed out, from boot, retried every 5 minutes (7_always_on.cmd); document category decisions of 12/11
+
+### Added
+- **24x7 operation: `7_always_on.cmd` + `agent_task_always_on.xml` (user 12/15, agreed with the client's IT).** Until now the task
+  started at the user's logon and ran inside that session: a sign-out or a server restart stopped the agent.
+  - The task runs whether or not the user is signed in (stored password, typed at the Windows prompt of `schtasks`, never in a
+    file or log), starts 2 minutes after boot and is triggered every 5 minutes; `IgnoreNew` + `agent.lock` keep one agent.
+  - Registers first and only then swaps the running agent (STOP, wait for the current command, start): when Windows refuses,
+    the old setup stays as it was. Refuses a Windows user without the agent's settings (`.env.config`).
+  - Works from `versions\<version>\`: the task always points at the fixed root folder (launcher).
+  - No tray icon in this mode. Back to logon-only: `3_install_task.cmd`. Run it again after a Windows password change.
+
+### Changed
+- Document category rules of S09 / S11 / S12 (client decisions of 12/11): 'External Other' titled 'Friends and Family Release' ->
+  Admin - HIPAA/Privacy (#15); 'Pharmacy Responses' is no longer migrated (was Phone Message).
+- Comments only: client staff names removed from `handlers.py` and the SQL headers.
+
+### Deploy
+- `update` as usual, then ONCE on ONA0067: run `versions\3.2.0\7_always_on.cmd` as the agent's Windows user. The update alone does
+  not change how the agent is started.
+
+### Verified
+- Full suite 2938 passed, 8 skipped. Windows Task Scheduler parsed and accepted the definition in a validate-only call on our
+  machine. NOT yet verified: the install on ONA0067, EHR access while nobody is signed in (EHR link failed on 12/14), a reboot.
+
 ## 3.1.0 - 2026-12-14 - enhancement
 extract_note_text: print fields (EHR home phone, provider full name, signatures) for the Stage 3 encounter PDF
 

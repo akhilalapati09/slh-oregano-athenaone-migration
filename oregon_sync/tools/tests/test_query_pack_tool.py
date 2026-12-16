@@ -6,6 +6,7 @@ from __future__ import annotations
 import gzip
 import io
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -397,3 +398,12 @@ def test_run_extract_failure_reports_the_code(tmp_path):
     with pytest.raises(tool.ToolError, match="QUERY_KIND_MISMATCH"):
         tool.run_extract(sqs, FakeS3(), BUCKET, "c", "r", "20261211.10", "PM_E01", tmp_path, wait_s=60,
                          clock=iter(range(0, 1000, 20)).__next__)
+
+
+def test_all_appointments_extract_is_every_year_and_status_without_names_or_ssn():
+    found = {c.id: c for c in tool.collect(tool.APP / "sql" / "oregon_migration_queries")}
+    sql = found["PM_E05"].sql
+    assert found["PM_E05"].kind == "extract" and found["PM_E05"].source == "pm"
+    assert "a.ApptKind = 1" in sql and "@" not in sql
+    assert not re.search(r"ApptStart|Canceled|Status\b", sql.split("\nWHERE ")[1].split("\nORDER BY ")[0])  # every year and status
+    assert not re.search(r"pp\.(SSN|Last|First|Address1|Phone1|Email\w*)\b|a\.Notes", sql)    # minimum necessary

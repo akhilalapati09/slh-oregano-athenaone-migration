@@ -11,7 +11,7 @@ run one report through the agent (send a run_report command, wait for the result
 Pack contents: every statement of sql/oregon_migration_queries/4_ehr_audit/EHR_Axx_*.sql (id Axx, or AxxA, AxxB... when a
 file holds several) and 5_ehr_reports/<ID>_*.sql (id = the prefix). Each must pass query_pack.check_read_only. Queries run
 only inside the agent's window unless named in --daytime (a file code such as A0 covers A0A, A0B, ...). A pack version is immutable: build and publish refuse an existing
-one. Extracts (agent 3.0.0): the athena import queries named in EXTRACTS (1_pm_extract/PM_E01..E03) are rendered to one
+one. Extracts (agent 3.0.0): the athena import queries named in EXTRACTS (1_pm_extract/PM_E01..E03, E05) are rendered to one
 plain SELECT (DECLAREd values inlined, session SETs dropped), signed as kind "extract" and run only by run_extract; their
 file is patient data and is saved only outside the repo. The key (32 random bytes, hex) lives in a file in your profile and in the box's secrets file; it is never printed,
 logged or passed on the command line."""
@@ -55,7 +55,8 @@ DEFAULTS = {"client": "migration/Oregon", "region": REGION, "bucket": "slh-rpa-i
             "command_queue_url": f"https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/slh-migration-oregano-sync-commands",
             "result_queue_url": f"https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/slh-migration-oregano-sync-results"}
 AUDIT_DIR, REPORTS_DIR, PM_REPORTS_DIR, EXTRACT_DIR = "4_ehr_audit", "5_ehr_reports", "7_pm_reports", "1_pm_extract"
-EXTRACTS = ("PM_E01", "PM_E02", "PM_E03")   # demographicsmatch, patientinsurance, future appointments - nothing else
+EXTRACTS = ("PM_E01", "PM_E02", "PM_E03",   # demographicsmatch, patientinsurance, future appointments (athena import files)
+            "PM_E05")                       # all appointments (review list, 12/15) - nothing else
 RUN_ID, EXTRACT_RUN_ID = "reports", "extracts"
 HEALTH_RUN_ID = "checks"
 POLL_S = 20

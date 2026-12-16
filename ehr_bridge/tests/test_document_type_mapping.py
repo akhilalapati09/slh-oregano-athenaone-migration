@@ -44,9 +44,27 @@ CLIENT_1129 = {
     "Office Visit": "Encounter Document - Progress Note", "Lab Report": "Lab Result", "Phone Note": "Phone Message",
     "Imaging Report": "Imaging/Diagnostic Result", "Letter": "Admin - Signed Forms & Letters",
     "Consult": "Clinical Document - Consult Note", "Append": "APPEND", "Filed in Error": "DROP",
-    # client asked for examples - kept as proposed until they answer
-    "External Other": "Clinical Document", "Pharmacy Responses": "Phone Message", "Ancillary Report":
+    # examples shown 12/04; client agreed 12/11 (decisions #15-#17): Pharmacy Responses not migrated
+    "External Other": "Clinical Document", "Pharmacy Responses": "SKIP", "Ancillary Report":
         "Imaging/Diagnostic Result", "PFT": "Imaging/Diagnostic Result"}
+
+ALL_DOC_FILES = [folder / name for folder in (ce.SEGMENT_DIR, ce.ALL_DIR)
+                 for name in ("EHR_S09_documents_index.sql", "EHR_S11_attached_files.sql", "EHR_S12_embedded_images.sql")]
+FRIENDS_AND_FAMILY = ("WHEN m.doc_type = 'External Other' AND UPPER(TRIM(d.SUMMARY)) = 'FRIENDS AND FAMILY RELEASE' "
+                      "THEN 'Admin - HIPAA/Privacy' WHEN m.category NOT IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') "
+                      "THEN m.category END AS \"Document Category\"")
+
+
+@pytest.mark.parametrize("path", ALL_DOC_FILES, ids=[f"{p.parent.name}/{p.name[:7]}" for p in ALL_DOC_FILES])
+def test_friends_and_family_release_goes_to_hipaa_privacy(path):
+    """Decision #15 (12/11): External Other titled 'Friends and Family Release' (3,183) -> Admin - HIPAA/Privacy; the
+    rest of External Other stays Clinical Document."""
+    assert FRIENDS_AND_FAMILY in flat(path)
+
+
+@pytest.mark.parametrize("path", ALL_DOC_FILES, ids=[f"{p.parent.name}/{p.name[:7]}" for p in ALL_DOC_FILES])
+def test_pharmacy_responses_are_not_migrated_in_every_document_query(path):
+    assert dmap(path).get("Pharmacy Responses") == "SKIP"
 
 
 @pytest.mark.parametrize("path", FILES, ids=IDS)

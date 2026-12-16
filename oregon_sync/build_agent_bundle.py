@@ -52,6 +52,7 @@ STATE = rf"%LOCALAPPDATA%\{STATE_DIR_NAME}"     # the agent's fixed state folder
 TASK_NAME = "Oregon Sync Agent"
 RUN_ARGS = "-m oregon_sync.agent.launcher"      # the launcher starts `-m oregon_sync.agent.main run` from the current version
 TASK_TEMPLATE = "agent_task.xml"
+ALWAYS_ON_TEMPLATE = "agent_task_always_on.xml"
 
 # Fills the task template at install time from environment variables (USERDOMAIN, USERNAME, PYW, APP), XML-escaped, and
 # writes UTF-16 with BOM (what schtasks /XML expects). Runs as  py -c "<RENDER_PY>" template out  inside 3_install_task.cmd,
@@ -188,6 +189,69 @@ pause
 exit /b 1
 """
 
+ALWAYS_ON_CMD = r"""@echo off
+rem Makes the agent run 24x7: nobody has to be signed in, it starts with the server and is started again within 5 minutes if
+rem it ends. Run it signed in as the agent's Windows user, with "Run as administrator" when Windows refuses. Windows asks for
+rem that user's password and keeps it in Task Scheduler: this file never sees it. Run it again after a password change.
+rem 4_stop.cmd still stops the agent (it stays stopped while the STOP file exists); 3_install_task.cmd goes back.
+cd /d "%~dp0"
+set "APP=%~dp0"
+set "APP=%APP:~0,-1%"
+for %%I in ("%APP%\..") do if /i "%%~nxI"=="versions" for %%R in ("%APP%\..\..") do set "APP=%%~fR"
+if not exist "%LOCALAPPDATA%\oregon_sync\.env.config" goto :wronguser
+for /f "delims=" %%P in ('py -c "import os, sys; print(os.path.join(sys.exec_prefix, 'pythonw.exe'))"') do set "PYW=%%P"
+if not exist "%PYW%" goto :failed
+set "TASKXML=%TEMP%\oregon_sync_agent_task.xml"
+py -c "@RENDER_PY@" "@ALWAYS_ON_TEMPLATE@" "%TASKXML%" || goto :failed
+echo Type the Windows password of %USERDOMAIN%\%USERNAME% when asked (nothing is shown while you type).
+schtasks /Create /TN "@TASK_NAME@" /XML "%TASKXML%" /RU "%USERDOMAIN%\%USERNAME%" /RP * /F
+if errorlevel 1 goto :refused
+del "%TASKXML%" >nul 2>&1
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v OregonSyncAgent /f >nul 2>&1
+py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :stopped
+type nul > "@STATE@\STOP"
+echo Waiting for the running agent to finish its current command ...
+set /a WAITED=0
+:wait
+py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :stopped
+if %WAITED% GEQ 900 goto :timeout
+timeout /t 5 /nobreak >nul
+set /a WAITED+=5
+goto :wait
+:stopped
+del "@STATE@\STOP" >nul 2>&1
+schtasks /Run /TN "@TASK_NAME@" || goto :notstarted
+timeout /t 20 /nobreak >nul
+py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :notstarted
+echo Done: the agent runs 24x7. There is no icon next to the clock any more. Now SIGN OUT and have the agent checked.
+pause
+exit /b 0
+:wronguser
+echo This Windows user has no agent settings. Sign in as the user the agent runs as, then run this file again.
+pause
+exit /b 1
+:refused
+del "%TASKXML%" >nul 2>&1
+echo.
+echo Windows refused the task; the agent was left as it was. Wrong password, or the user needs "Run as administrator" or the
+echo "Log on as a batch job" right: ask the server administrator.
+pause
+exit /b 1
+:timeout
+echo The agent is still busy after 15 minutes. When its command ends, run 6_restart.cmd: it starts the new task.
+pause
+exit /b 1
+:notstarted
+echo The task is registered but the agent did not start. Run 2_check.cmd and send the FAIL lines, or the last lines of
+echo @STATE@\agent.log and launcher.log (they contain no patient data).
+pause
+exit /b 1
+:failed
+echo Could not prepare the task - nothing was changed. Send the messages above (they contain no patient data).
+pause
+exit /b 1
+"""
+
 UNINSTALL_CMD = r"""@echo off
 rem Removes the agent's autostart: the scheduled task and the startup entry ("not found" is fine). Stop it with 4_stop.cmd.
 rem This folder and @STATE@ (log, journal, secrets) are kept.
@@ -243,6 +307,9 @@ agent refuses to start with `PM_TLS_UNAVAILABLE` rather than log in unencrypted)
 - Restart in one step (after changing `agent_config.json`, the secrets or the package files): **`6_restart.cmd`**.
 - Start again by hand: delete `@STATE@\\STOP`, then log off/on or run `schtasks /Run /TN "Oregon Sync Agent"`.
   The agent refuses to start while the STOP file exists or while another agent of yours is running.
+- Run 24x7, nobody signed in: **`7_always_on.cmd`**, signed in as the agent's user ("Run as administrator" when Windows
+  refuses). It starts with the server and is checked every 5 minutes. Windows asks for that user's password; run it again
+  after a password change. There is no tray icon then. `3_install_task.cmd` goes back to "only while signed in".
 - Remove the autostart: **`5_uninstall.cmd`** (deletes the scheduled task and the startup entry, where present).
 
 ## Updates
@@ -265,26 +332,39 @@ After an update, change settings in `versions\\<version>\\agent_config.json` (`2
 """
 
 
-def task_xml(user: str, pythonw: str, app: str) -> str:
-    """Task Scheduler 1.2 definition: at logon of `user` only, running as that user (interactive token, least privilege), one
+def task_xml(user: str, pythonw: str, app: str, always_on: bool = False) -> str:
+    """Task Scheduler 1.2 definition, running as `user` (least privilege): at that user's logon only, or with always_on signed in
+    or not - from boot (2 minutes later, for the network) and every 5 minutes, which does nothing while the agent runs. One
     instance at a time, no execution time limit: `pythonw -m oregon_sync.agent.launcher` in folder `app`. Values are
     XML-escaped; the bundle ships it with @USER@ / @PYTHONW@ / @APP@ placeholders that RENDER_PY fills in at install time."""
     user, pythonw, app = escape(user), escape(pythonw), escape(app)
+    triggers = """    <BootTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT2M</Delay>
+    </BootTrigger>
+    <TimeTrigger>
+      <Repetition>
+        <Interval>PT5M</Interval>
+        <StopAtDurationEnd>false</StopAtDurationEnd>
+      </Repetition>
+      <StartBoundary>2026-01-01T00:00:00</StartBoundary>
+      <Enabled>true</Enabled>
+    </TimeTrigger>""" if always_on else f"""    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <UserId>{user}</UserId>
+    </LogonTrigger>"""
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Oregon sync agent: read-only PM / EHR / document extracts to S3, commands from SQS</Description>
   </RegistrationInfo>
   <Triggers>
-    <LogonTrigger>
-      <Enabled>true</Enabled>
-      <UserId>{user}</UserId>
-    </LogonTrigger>
+{triggers}
   </Triggers>
   <Principals>
     <Principal id="Author">
       <UserId>{user}</UserId>
-      <LogonType>InteractiveToken</LogonType>
+      <LogonType>{"Password" if always_on else "InteractiveToken"}</LogonType>
       <RunLevel>LeastPrivilege</RunLevel>
     </Principal>
   </Principals>
@@ -307,7 +387,7 @@ def task_xml(user: str, pythonw: str, app: str) -> str:
 
 
 def _fill(text: str, built: str = "") -> str:
-    values = {"@STATE@": STATE, "@TASK_NAME@": TASK_NAME, "@TASK_TEMPLATE@": TASK_TEMPLATE, "@RUN_ARGS@": RUN_ARGS,
+    values = {"@STATE@": STATE, "@TASK_NAME@": TASK_NAME, "@TASK_TEMPLATE@": TASK_TEMPLATE, "@ALWAYS_ON_TEMPLATE@": ALWAYS_ON_TEMPLATE, "@RUN_ARGS@": RUN_ARGS,
               "@RENDER_PY@": RENDER_PY, "@BUILT@": built, "@VERSION@": AGENT_VERSION}
     for placeholder, value in values.items():
         text = text.replace(placeholder, value)
@@ -320,7 +400,7 @@ def readme(built: str) -> str:
 
 GENERATED = {"setup.cmd": SETUP_CMD, "1_set_secrets.cmd": SECRETS_CMD, "2_check.cmd": CHECK_CMD,
              "3_install_task.cmd": INSTALL_CMD, "4_stop.cmd": STOP_CMD, "5_uninstall.cmd": UNINSTALL_CMD,
-             "6_restart.cmd": RESTART_CMD}
+             "6_restart.cmd": RESTART_CMD, "7_always_on.cmd": ALWAYS_ON_CMD}
 
 
 def _package_files() -> list[Path]:
@@ -355,8 +435,9 @@ def build(dist: Path, today: str | None = None) -> tuple[Path, Path]:
     for rel, text in {**GENERATED, "README.md": README}.items():
         newline = "\r\n" if rel.endswith(".cmd") else "\n"  # cmd.exe needs CRLF
         (target / rel).write_text(_fill(text, built), encoding="utf-8", newline=newline)
-    template = task_xml("@USER@", "@PYTHONW@", "@APP@")  # utf-16-le + explicit BOM: byte order fixed whatever the host
-    (target / TASK_TEMPLATE).write_text("\ufeff" + template, encoding="utf-16-le", newline="\r\n")
+    for name, always_on in ((TASK_TEMPLATE, False), (ALWAYS_ON_TEMPLATE, True)):
+        template = task_xml("@USER@", "@PYTHONW@", "@APP@", always_on)  # utf-16-le + explicit BOM: fixed whatever the host
+        (target / name).write_text("\ufeff" + template, encoding="utf-16-le", newline="\r\n")
     lines = [f"{NAME} agent version {AGENT_VERSION} built {built}", "sha256  path"]
     for p in sorted(x for x in target.rglob("*") if x.is_file()):
         lines.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(target).as_posix()}")
