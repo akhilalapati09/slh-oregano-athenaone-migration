@@ -15,8 +15,8 @@ A row is delivered only when the agent uploaded the file (status uploaded), S3 h
 (verified), its Document Date/Time is MM/DD/YYYY HH24:MI and not after `now` (athena errors the row otherwise) and it has a
 Document Category (S11 leaves it blank for DROP / SKIP / UNMAPPED / APPEND types). Every other row is in exceptions.csv with
 one bucket: excluded | rejected | failed (the agent's status and reason) | missing | mismatch (S3) | date_invalid |
-category_missing | confidential_hold (CONFTYPE not 0: athena cannot import confidential documents - held until the
-client decides). Counts always add up: rows = delivered + every other bucket; may_error is not a bucket - it counts the
+category_missing | confidential_hold (CONFTYPE not 0 and not in RELEASED_CONFTYPES: held until ONA confirms the type;
+'Confidential', 'Genetic' and 'Behavioral Health' are released - #14, D1 - any other type stays held). Counts always add up: rows = delivered + every other bucket; may_error is not a bucket - it counts the
 rejected rows that are also in the may-error index.
 Mapping (to_row, pure): names / DOB / sex / department / date / category / label / internal notes / notes / Record Number
 Category 1 / Client Record Number 1 from the part; Document Link = s3://<bucket>/<s3_key>; Identity Name = identity_name
@@ -158,9 +158,15 @@ def _classify(row: Mapping[str, str], verified: Mapping[str, str], bucket: str, 
     return "delivered", "", out
 
 
+# ML.CONFTYPES ids ONA confirmed for migration. 'Confidential' 1497990261300710 (5,614): decision #14, ONA lead via Sam
+# 12/10. 'Genetic' 1489691003300680 (896) and 'Behavioral Health' 1723460078829160 (1): D1, 12/16. Every other type stays held.
+RELEASED_CONFTYPES = frozenset({"1497990261300710", "1489691003300680", "1723460078829160"})
+
+
 def is_confidential(row: Mapping[str, str]) -> bool:
-    """CONFTYPE not 0 (S11 src_confidentiality; blank in parts made before agent 2.3.1)."""
-    return (row.get("src_confidentiality") or "0").strip() not in ("", "0")
+    """Held as confidential: CONFTYPE not 0 and not released (S11 src_confidentiality; blank before agent 2.3.1)."""
+    conf = (row.get("src_confidentiality") or "0").strip()
+    return conf not in ("", "0") and conf not in RELEASED_CONFTYPES
 
 
 def _may_error_note(row: Mapping[str, str]) -> str:

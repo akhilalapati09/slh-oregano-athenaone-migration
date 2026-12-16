@@ -30,10 +30,13 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from functools import lru_cache
 from pathlib import Path
+
+from oregon_sync.tools import vaccine_crosswalk
+from oregon_sync.tools.ona_scope import OnaScope, ScopeError, read_billed, read_users
 
 RECORD_CATEGORY = "Legacy EHR ID"
 NOTE_MAX = 4000
@@ -67,6 +70,11 @@ SPEC_FILES = {"Problems": "Problems Specifications (3).xlsx", "Medication": "Med
               "Vitals": "Vitals Specifications.xlsx", "Surgicalhistory": "Surgicalhistory Specifications.xlsx",
               "Notesfield": "Notesfield Specifications.xlsx"}
 STRUCTURED_TARGETS = ("Problems", "Medication", "Allergies", "Immunization", "Vitals", "Surgicalhistory")
+# Output file stem -> spec target. athena spec (Medication, Common Issues): historical medications must be imported before
+# active ones, in two separate files - the number in the name is the load order.
+OUTPUT_FILES = {"Problems": "Problems", "Medication_1_historical": "Medication", "Medication_2_active": "Medication",
+                "Allergies": "Allergies", "Immunization": "Immunization", "Vitals": "Vitals",
+                "Surgicalhistory": "Surgicalhistory"}
 
 NOTE_SECTIONS = frozenset({"ALLERGY", "FAMILYHISTORY", "MEDICATIONLIST", "OBHISTORY", "GYNHISTORY", "PASTMEDICALHISTORY",
                            "HISTORICALPREGNANCY", "PROBLEMLIST", "PROVIDERLIST", "SOCIALHISTORY", "SURGICALHISTORY",
@@ -150,6 +158,7 @@ class Outcome:
     note: NoteItem | None = None
     reason: str = ""
     defaults: tuple[str, ...] = ()
+    also_note: bool = False         # a structured row whose note is written too (details athena has no value for)
 
 
 @dataclass(frozen=True)
@@ -198,8 +207,9 @@ DEFAULTS = (
     Default("VALIDATION_EXCLUDED", "vitals", "A vitals row failing the spec check is excluded (no vitals Notesfield "
             "section)", "decision 5", "such rows would need another home"),
     Default("PRB_CODE_SNOMED", "problems", "Problem Code Type SNOMED when the problem has a SNOMED code (ICD-10 kept in "
-            "ICD-10 Codes)", "decision 4 / README D3 / spec: SNOMED recommended", "ICD-10 would be sent as the code"),
-    Default("PRB_CODE_ICD10", "problems", "Problem Code Type ICD-10 when there is no SNOMED code", "decision 4 / README D3",
+            "ICD-10 Codes)", "#27: as the earlier athena Problems load (09/2026: SNOMED + ICD-10 Codes on every row); "
+            "spec: SNOMED recommended", "ICD-10 would be sent as the code"),
+    Default("PRB_CODE_ICD10", "problems", "Problem Code Type ICD-10 when there is no SNOMED code", "decision 4 / #27",
             "these problems would go to the PROBLEMLIST note"),
     Default("PRB_UNCODED_NOTE", "problems", "Problems with no SNOMED or ICD-10 code go to the PROBLEMLIST note",
             "decision 4 / README D3", "they would be excluded"),
@@ -224,9 +234,23 @@ DEFAULTS = (
     Default("PRB_INACTIVE_STRUCTURED", "problems", "Inactive / resolved problems load as structured with status inactive / "
             "resolved (+ End Date when known)", "decision 4 / spec Status values", "they would go to the note or be "
             "excluded"),
-    Default("PRB_REMOVED_STRUCTURED", "problems", "Coded problems REMOVED from the list (query include_flag ASK) load as "
-            "structured inactive / resolved", "decision 3 (raw first) - README D2 is still open for problems",
-            "they would go to the PROBLEMLIST note or be excluded"),
+    Default("PRB_REMOVED_EXCLUDED", "problems", "Problems REMOVED from the list (query include_flag ASK) are not migrated "
+            "(PROBLEM_REMOVED)", "C6, 12/16: 'If they have removed a problem, don't migrate it'", "they would load as "
+            "inactive / resolved"),
+    Default("PRB_END_DATE_LAST_CHANGED", "problems", "Inactive / resolved problems without an End Date get the date the problem "
+            "was last changed in athenaFlow", "C5, 12/16 (athena stamps the import day on a blank End Date)", "End Date would be "
+            "the import day"),
+    Default("PRB_ONA_ENTERED", "problems", "Problems entered at an ONA location or by an ONA user migrate", "C1", "-"),
+    Default("PRB_ONA_BILLED", "problems", "Problems another practice entered migrate when ONA billed the same ICD-10 category "
+            "for the patient in PM", "C1", "only problems entered by ONA would migrate"),
+    Default("PRB_OTHER_PRACTICE_EXCLUDED", "problems", "Problems neither entered nor billed by ONA are not migrated "
+            "(PROBLEM_OTHER_PRACTICE), notes included", "C1", "every practice's problems would migrate"),
+    Default("MED_ONA_ENTERED", "medications", "Medications entered at an ONA location or by an ONA user migrate, active or not",
+            "C2, 12/16", "-"),
+    Default("MED_OTHER_PRACTICE_ACTIVE", "medications", "Active medications of other practices migrate", "C2, 12/16 (safety: "
+            "interaction checks)", "only ONA's medications would migrate"),
+    Default("MED_OTHER_PRACTICE_EXCLUDED", "medications", "Stopped medications of other practices are not migrated "
+            "(MEDICATION_OTHER_PRACTICE_INACTIVE), notes included", "C2, 12/16", "every practice's history would migrate"),
     Default("MED_RXNORM", "medications", "Medications with an RxNorm code load with Concept Type RxNorm_ID",
             "decision 4 / S02 R3", "another code type would be used"),
     Default("MED_NDC", "medications", "Medications without RxNorm but with an 11-digit NDC load with Concept Type NDC",
@@ -243,9 +267,9 @@ DEFAULTS = (
             "they would go to the ALLERGY note"),
     Default("ALG_UNCODED_NOTE", "allergies", "Allergies without a code athena accepts go to the ALLERGY note",
             "decision 4 / README D5", "they would be excluded or coded by name match"),
-    Default("ALG_REMOVED_NOTE", "allergies", "Allergies REMOVED from the list (query include_flag ASK) go to the ALLERGY "
-            "note labelled 'removed'", "decision 4 - README D2 is still open for allergies", "they would load as "
-            "inactive structured allergies or be excluded"),
+    Default("ALG_REMOVED_EXCLUDED", "allergies", "Allergies REMOVED from the list (query include_flag ASK) are not "
+            "migrated (ALLERGY_REMOVED); entered in error stays out as before", "client decision #25: don't migrate",
+            "they would go to the ALLERGY note labelled 'removed'"),
     Default("ALG_INACTIVE_STRUCTURED", "allergies", "Stopped coded allergies load as structured with Allergy Status 0",
             "S03 R2", "they would go to the note"),
     Default("ALG_REACTION_FLAGS_IN_NOTES", "allergies", "The EMR reaction flags (Rash, GI, ...) are added to the allergy "
@@ -257,10 +281,17 @@ DEFAULTS = (
             "structured", "decision 4 / README D6", "-"),
     Default("IMM_PATIENT_REPORTED", "immunizations", "Patient-reported (historical) doses are loaded like given doses",
             "S04 R5 / README D6", "they would go to the VACCINELIST note or be excluded"),
+    Default("IMM_VACCINATOR_BLANK", "immunizations", "Vaccinator is blank on patient-reported doses", "C4, 12/16 (the source "
+            "holds the user who typed the entry, not who gave the dose)", "the entering user would show as the vaccinator"),
+    Default("IMM_CROSSWALK", "immunizations", "Route / site / units rewritten to athena's values", "C3, 12/14",
+            "athena would raise mapping errors"),
+    Default("IMM_UNMAPPED_TO_NOTE", "immunizations", "A route / site / units value without an athena value of the same meaning "
+            "is left blank and kept in the VACCINELIST note ('Vaccine detail')", "C3, 12/14", "the detail would be lost"),
     Default("IMM_NOT_GIVEN_NOTE", "immunizations", "Refused / not given vaccines go to the VACCINELIST note",
             "README D6", "they would be excluded"),
     Default("IMM_STATUS_UNKNOWN_NOTE", "immunizations", "Vaccines with given status unknown ('U') go to the VACCINELIST "
-            "note labelled 'status unknown'", "decision 4", "they would be excluded or loaded as given"),
+            "note as a plain 'Vaccine' line (no status label)", "client decision #26", "they would be excluded or "
+            "loaded as given"),
     Default("IMM_NO_CODE_NOTE", "immunizations", "Vaccines without a CVX / CPT code go to the VACCINELIST note",
             "decision 4 / S04 R4", "they would be excluded"),
     Default("IMM_NO_DATE_NOTE", "immunizations", "Vaccines without an administered date go to the VACCINELIST note",
@@ -491,7 +522,9 @@ def classify_problem(r: dict[str, str]) -> Outcome:
     code_type, code = r["Problem Code Type"].strip(), r["Problem Code"].strip()
     if q == "RULE_OUT" or (v == "ASK" and r.get("src_stop_reason", "").strip().upper() == "O"):
         return _excluded("PROBLEM_RULED_OUT", "PRB_RULED_OUT_EXCLUDED")
-    suffix = " (removed from list)" if v == "ASK" else _status_suffix(status)
+    if v == "ASK":
+        return _excluded("PROBLEM_REMOVED", "PRB_REMOVED_EXCLUDED")
+    suffix = _status_suffix(status)
     text = (r["Problem Note"].strip() or "(no description)") + (f" [{code_type} {code}]" if code else "")
     when = item_date(r, "Start Date")
     as_note = _note("PROBLEMLIST", when, "Problem" + suffix, text)
@@ -501,12 +534,15 @@ def classify_problem(r: dict[str, str]) -> Outcome:
         return _note("PROBLEMLIST", when, "Problem" + suffix, text, "PRB_QUALIFIER_UNKNOWN_NOTE")
     if not code or v == "NOTE":
         return _note("PROBLEMLIST", when, "Problem" + suffix, text, "PRB_UNCODED_NOTE")
-    data = {c: r[c] for c in ("Problem Code Type", "Problem Code", "ICD-10 Codes", "Start Date", "Problem Note", "End Date",
-                              "Extraction Date")}
-    data["Status"] = status
+    data = {c: r[c] for c in ("ICD-10 Codes", "Start Date", "Problem Note", "End Date", "Extraction Date")}
+    data.update({"Problem Code Type": code_type, "Problem Code": code, "Status": status})
     defaults = ["PRB_CODE_SNOMED" if code_type == "SNOMED" else "PRB_CODE_ICD10"]
-    defaults += ["PRB_REMOVED_STRUCTURED"] if v == "ASK" else []
-    defaults += ["PRB_INACTIVE_STRUCTURED"] if status not in ("active", "") else []
+    if status not in ("active", ""):
+        defaults.append("PRB_INACTIVE_STRUCTURED")
+        changed = r["src_db_updated"].strip()[:10]
+        if not data["End Date"].strip() and valid_date(changed):
+            data["End Date"] = changed
+            defaults.append("PRB_END_DATE_LAST_CHANGED")
     defaults += ["PRB_HISTORY_OF_STRUCTURED"] if q == "HISTORY_OF" else []
     return _structured("Problems", data, as_note, *defaults)
 
@@ -548,7 +584,7 @@ def classify_allergy(r: dict[str, str]) -> Outcome:
     text += (f" - {notes}" if notes else "") + (f" - stopped {r['src_stop_date']}" if r.get("src_stop_date") else "")
     when = item_date(r, "Onset Date")
     if v == "ASK":
-        return _note("ALLERGY", when, "Allergy (removed)", text, "ALG_REMOVED_NOTE")
+        return _excluded("ALLERGY_REMOVED", "ALG_REMOVED_EXCLUDED")
     label = "Allergy" + (" (inactive)" if status == "0" else "")
     if not (r["Allergy Code"].strip() and r["Allergy Concept Type"].strip()) or v == "NOTE":
         return _note("ALLERGY", when, label, text, "ALG_UNCODED_NOTE")
@@ -563,6 +599,18 @@ def classify_allergy(r: dict[str, str]) -> Outcome:
     return _structured("Allergies", data, _note("ALLERGY", when, label, text), *defaults)
 
 
+def _vaccine_values(r: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    """(columns to change to athena's values, details athena has no value for). Amount and Units only count together."""
+    amount, unit = r["Amount"].strip(), vaccine_crosswalk.units(r["Units"])
+    want = {"Route": vaccine_crosswalk.route(r["Route"]), "Vaccine Site": vaccine_crosswalk.site(r["Vaccine Site"]),
+            "Units": unit}
+    unmapped = [f"{label}: {_one_line(r[c])}" for label, c in (("route", "Route"), ("site", "Vaccine Site")) if want[c] is None]
+    if amount and not unit:
+        want["Amount"] = ""
+        unmapped.append(f"amount: {_one_line(amount + ' ' + r['Units'])}")
+    return {c: v or "" for c, v in want.items() if (v or "") != r[c]}, unmapped
+
+
 def classify_immunization(r: dict[str, str]) -> Outcome:
     given = r.get("src_was_given", "").strip().upper()
     code, ctype = r["Genus ID"].strip(), r["Concept Type"].strip()
@@ -573,7 +621,7 @@ def classify_immunization(r: dict[str, str]) -> Outcome:
     if given == "N":
         return _note("VACCINELIST", when, "Vaccine (not given / declined)", text, "IMM_NOT_GIVEN_NOTE")
     if given != "Y":
-        return _note("VACCINELIST", when, "Vaccine (status unknown)", text, "IMM_STATUS_UNKNOWN_NOTE")
+        return _note("VACCINELIST", when, "Vaccine", text, "IMM_STATUS_UNKNOWN_NOTE")
     if not (code and ctype):
         return _note("VACCINELIST", when, "Vaccine (no vaccine code)", text, "IMM_NO_CODE_NOTE")
     if not valid_date(r["Administered Date"]):
@@ -587,6 +635,15 @@ def classify_immunization(r: dict[str, str]) -> Outcome:
                               "Vaccine Site", "Lot Number", "Manufacturer of the Vaccine", "Expiration Date",
                               "Extraction Date", "Amount", "Units", "Date on VIS", "VIS Given")}
     defaults = ["IMM_STRUCTURED"] + (["IMM_PATIENT_REPORTED"] if historical else [])
+    if historical and data["Vaccinator"].strip():
+        data["Vaccinator"] = ""
+        defaults.append("IMM_VACCINATOR_BLANK")
+    changes, unmapped = _vaccine_values(r)
+    data.update(changes)
+    defaults += (["IMM_CROSSWALK"] if changes else []) + (["IMM_UNMAPPED_TO_NOTE"] if unmapped else [])
+    if unmapped:
+        note = _note("VACCINELIST", when, "Vaccine detail", f"{text} - {', '.join(unmapped)}")
+        return replace(_structured("Immunization", data, note, *defaults), also_note=True)
     return _structured("Immunization", data, _note("VACCINELIST", when, "Vaccine", text), *defaults)
 
 
@@ -657,10 +714,12 @@ QUERIES = {q.key: q for q in (
     QueryRule("EHR_S00_patient_scope", _cols("Legal Sex", "src_nkda"), classify_scope),
     QueryRule("EHR_S01_problems", _cols("Sex", "Problem Code Type", "Problem Code", "ICD-10 Codes", "Start Date", "Status",
                                         "Problem Note", "End Date", "Extraction Date", "src_qualifier", "src_stop_reason",
-                                        "src_db_created", *_FLAGS), classify_problem),
+                                        "src_db_created", "src_db_updated", "src_entered_location",
+                                        "src_signed_by", *_FLAGS), classify_problem),
     QueryRule("EHR_S02_medications", _cols("Legal Sex", "Medication Name", "Medication ID", "Concept Type", "Sig", "Fill Date",
                                            "Start Date", "Stop Date", "Stop Reason", "Status", "Note", "Extraction Date",
-                                           "src_stop_reason", "src_med_category", "src_db_created", *_FLAGS),
+                                           "src_stop_reason", "src_med_category", "src_db_created", "src_entered_location",
+                                           "src_signed_by", *_FLAGS),
               classify_medication),
     QueryRule("EHR_S03_allergies", _cols("Legal Sex", "Allergy Code", "Allergy Concept Type", "Allergy Name", "Onset Date",
                                          "Allergy Status", "Notes", "Extraction Date", "Allergy Reaction 1",
@@ -694,6 +753,24 @@ def classify(key: str, row: dict[str, str]) -> Outcome:
     if out.note is not None:
         return Outcome(NOTE, note=out.note, reason=error, defaults=("VALIDATION_TO_NOTE",))
     return _excluded(error, "VALIDATION_EXCLUDED")
+
+
+def apply_ona_scope(key: str, row: dict[str, str], out: Outcome, ona: OnaScope) -> Outcome:
+    """C1 / C2: problems stay when ONA entered or billed them; medications when ONA entered them or they are active."""
+    if out.kind == EXCLUDED or key not in ("EHR_S01_problems", "EHR_S02_medications"):
+        return out
+    problems = key == "EHR_S01_problems"
+    if ona.entered(row):
+        rule = "PRB_ONA_ENTERED" if problems else "MED_ONA_ENTERED"
+    elif problems:
+        if not ona.billed(pm_id_of(row), row["ICD-10 Codes"]):
+            return _excluded("PROBLEM_OTHER_PRACTICE", "PRB_OTHER_PRACTICE_EXCLUDED")
+        rule = "PRB_ONA_BILLED"
+    elif norm_number(row["Status"]) != "1":
+        return _excluded("MEDICATION_OTHER_PRACTICE_INACTIVE", "MED_OTHER_PRACTICE_EXCLUDED")
+    else:
+        rule = "MED_OTHER_PRACTICE_ACTIVE"
+    return replace(out, defaults=(*out.defaults, rule))
 
 
 # ---------- input discovery and reading
@@ -856,6 +933,13 @@ class Tally:
         return out
 
 
+def file_of(target: str, data: dict[str, str]) -> str:
+    """Output file stem for a structured row: medications split by Status (0 historical, else active)."""
+    if target != "Medication":
+        return target
+    return "Medication_1_historical" if data.get("Status") == "0" else "Medication_2_active"
+
+
 def _write_csv(path: Path, header: tuple[str, ...] | list[str], rows) -> None:
     with open(path, "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
@@ -864,12 +948,14 @@ def _write_csv(path: Path, header: tuple[str, ...] | list[str], rows) -> None:
 
 
 def build(folders: list[Path], out: Path, extraction_date: str | None = None,
-          pm_patients: dict[str, dict[str, str]] | None = None, created_cutoff: str | None = None) -> dict[str, int]:
+          pm_patients: dict[str, dict[str, str]] | None = None, created_cutoff: str | None = None,
+          ona: OnaScope | None = None) -> dict[str, int]:
     """Read every extract CSV, write the athena files + reports into `out`. Files are made in out/_building and moved in
     only when the whole build succeeded; on any BuildError nothing new is left in `out`. Returns summary counts.
     pm_patients (read_pm_patients): name / DOB / sex from PM and patients outside the PM load excluded - the CLI always
     passes it; None (unit tests of the clinical rules only) keeps the values the queries emit.
     created_cutoff (MM/DD/YYYY): rows created in athenaFlow after that day are held for T1 (CREATED_AFTER_CUTOFF).
+    ona (read_billed + read_users): keeps ONA's problems and medications (C1 / C2) - the CLI always passes it.
     baseline_keys.csv: one line per output row / note item - identity (query + source id + EHR MRN) and fingerprint."""
     if extraction_date is not None and not valid_date(extraction_date):
         raise BuildError("BAD_EXTRACTION_DATE", "--extraction-date must be MM/DD/YYYY")
@@ -881,7 +967,7 @@ def build(folders: list[Path], out: Path, extraction_date: str | None = None,
     stage.mkdir(parents=True)
     tally = Tally()
     try:
-        _run(inputs, stage, tally, extraction_date, pm_patients, _ymd(created_cutoff) if created_cutoff else None)
+        _run(inputs, stage, tally, extraction_date, pm_patients, _ymd(created_cutoff) if created_cutoff else None, ona)
         _write_reports(stage, tally)
         for p in sorted(stage.iterdir()):
             os.replace(p, out / p.name)
@@ -889,7 +975,7 @@ def build(folders: list[Path], out: Path, extraction_date: str | None = None,
     except BaseException:
         shutil.rmtree(stage, ignore_errors=True)
         raise
-    summary = {f"{t}.csv": tally.c[("output", f"{t}.csv", "rows_written", "")] for t in STRUCTURED_TARGETS}
+    summary = {f"{t}.csv": tally.c[("output", f"{t}.csv", "rows_written", "")] for t in OUTPUT_FILES}
     summary.update(notes=tally.c[("output", "Notesfield.csv", "notes_written", "")],
                    notes_truncated=tally.defaults["NOTE_TRUNCATED"],
                    rows_in=sum(v for (s, _, m, r), v in tally.c.items() if s == "input" and m == "rows_in" and not r),
@@ -899,7 +985,7 @@ def build(folders: list[Path], out: Path, extraction_date: str | None = None,
 
 
 def _run(inputs: dict[str, list[tuple[int, Path]]], stage: Path, tally: Tally, extraction_date: str | None,
-         pm_patients: dict[str, dict[str, str]] | None, cutoff: str | None = None) -> None:
+         pm_patients: dict[str, dict[str, str]] | None, cutoff: str | None = None, ona: OnaScope | None = None) -> None:
     batch_of: dict[str, int] = {}
     in_two: set[str] = set()
     latest = ""
@@ -909,10 +995,10 @@ def _run(inputs: dict[str, list[tuple[int, Path]]], stage: Path, tally: Tally, e
             writers, written = {}, Counter()
             keys = csv.writer(stack.enter_context(open(stage / "baseline_keys.csv", "w", encoding="utf-8", newline="")))
             keys.writerow(BASELINE_HEADERS)
-            for t in STRUCTURED_TARGETS:
-                fh = stack.enter_context(open(stage / f"{t}.csv", "w", encoding="utf-8", newline=""))
-                writers[t] = csv.writer(fh)
-                writers[t].writerow(SPEC_HEADERS[t])
+            for stem, target in OUTPUT_FILES.items():
+                fh = stack.enter_context(open(stage / f"{stem}.csv", "w", encoding="utf-8", newline=""))
+                writers[stem] = csv.writer(fh)
+                writers[stem].writerow(SPEC_HEADERS[target])
             for key in sorted(inputs):
                 rule = QUERIES[key]
                 tally.inputs.append(key)
@@ -938,15 +1024,18 @@ def _run(inputs: dict[str, list[tuple[int, Path]]], stage: Path, tally: Tally, e
                                 tally.defaults["T0_NO_CREATED_DATE"] += 1
                             elif made > cutoff:
                                 out = _excluded("CREATED_AFTER_CUTOFF", "T0_CREATED_CUTOFF")
+                        if ona is not None:
+                            out = apply_ona_scope(key, row, out, ona)
                         tally.row(key, out)
                         if out.kind == STRUCTURED:
-                            writers[out.target].writerow(spec_row(out.target, patient, out.data).values())
-                            written[out.target] += 1
-                            keys.writerow((f"{out.target}.csv", written[out.target], key, source_id(key, row),
+                            stem = file_of(out.target, out.data)
+                            writers[stem].writerow(spec_row(out.target, patient, out.data).values())
+                            written[stem] += 1
+                            keys.writerow((f"{stem}.csv", written[stem], key, source_id(key, row),
                                            patient["mrn"], fingerprint(out.target, out.data)))
-                            tally.c[("output", f"{out.target}.csv", "rows_written", "")] += 1
+                            tally.c[("output", f"{stem}.csv", "rows_written", "")] += 1
                             tally.defaults["ALL_MATCH_KEY"] += 1
-                        elif out.kind == NOTE:
+                        if out.kind == NOTE or out.also_note:
                             spool.add(patient, out.note, key, source_id(key, row))
                             tally.defaults["NOTE_ONE_PER_SECTION"] += 1
                             tally.defaults["NOTE_DATE_ENTERED"] += out.note.kind == "entered" and bool(out.note.date)
@@ -983,7 +1072,7 @@ def _write_notes(path: Path, spool: NoteSpool, tally: Tally, fallback: str | Non
 
 
 def _write_reports(stage: Path, tally: Tally) -> None:
-    for t in (*STRUCTURED_TARGETS, "Notesfield"):
+    for t in (*OUTPUT_FILES, "Notesfield"):
         tally.c.setdefault(("output", f"{t}.csv", "rows_written" if t != "Notesfield" else "notes_written", ""), 0)
     unknown = set(tally.defaults) - _DEFAULT_IDS
     if unknown:
@@ -1001,6 +1090,10 @@ def main(argv: list[str] | None = None) -> int:
     b.add_argument("--out", required=True, type=Path)
     b.add_argument("--pm-patients", required=True, type=Path,
                    help="Stage 1 PM patient file (demographicsmatch.csv): name / DOB / sex come from PM")
+    b.add_argument("--billed-dx", required=True, type=Path,
+                   help="Stage 1 encounter_history.csv: the diagnoses ONA billed in PM (which problems are ONA's)")
+    b.add_argument("--ona-users", required=True, type=Path,
+                   help="local CSV, column signed_by: ONA staff as the extract writes them (never in the repo)")
     b.add_argument("--created-cutoff", default=None,
                    help="MM/DD/YYYY: rows created in athenaFlow after this day are held for the T1 catch-up (T0 build)")
     b.add_argument("--extraction-date", default=None,
@@ -1008,8 +1101,9 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         summary = build([Path(p.strip()) for p in a.inputs.split(",") if p.strip()], a.out, a.extraction_date,
-                        read_pm_patients(a.pm_patients), a.created_cutoff)
-    except BuildError as exc:
+                        read_pm_patients(a.pm_patients), a.created_cutoff,
+                        OnaScope(read_users(a.ona_users), read_billed(a.billed_dx)))
+    except (BuildError, ScopeError) as exc:
         print(f"ERROR {exc}", file=sys.stderr)
         return 1
     print(*(f"{k}: {v}" for k, v in summary.items()), f"written to {a.out}", sep="\n")

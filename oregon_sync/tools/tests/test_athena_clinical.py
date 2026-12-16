@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from oregon_sync.tools import athena_clinical as ac
+from oregon_sync.tools.ona_scope import OnaScope
 
 APP = Path(__file__).resolve().parents[3]
 EXTRACT_SQL = APP / "sql" / "oregon_migration_queries" / "3_ehr_extract"
@@ -29,7 +30,8 @@ def problem(**kw) -> dict[str, str]:
     base = {"Sex": "F", "Problem Code Type": "SNOMED", "Problem Code": "1111111", "ICD-10 Codes": "Z99.1",
             "Start Date": "03/04/2015", "Status": "active", "Problem Note": "Test condition", "End Date": "",
             "Extraction Date": "11/30/2026", "src_problem_id": "1", "src_qualifier": "", "src_code": "",
-            "src_stop_reason": "", "src_db_created": "03/05/2015 10:00", "include_flag": "Y", "exclude_reason": ""}
+            "src_stop_reason": "", "src_db_created": "03/05/2015 10:00", "src_db_updated": "03/06/2015 10:00",
+            "src_entered_location": "", "src_signed_by": "", "include_flag": "Y", "exclude_reason": ""}
     return _row(**{**base, **kw})
 
 
@@ -37,7 +39,8 @@ def medication(**kw) -> dict[str, str]:
     base = {"Legal Sex": "F", "Medication Name": "TESTDRUG 10 MG", "Medication ID": "123456", "Concept Type": "RxNorm_ID",
             "Sig": "1 daily", "Fill Date": "", "Start Date": "05/06/2018", "Stop Date": "", "Stop Reason": "",
             "Status": "1", "Note": "", "Extraction Date": "11/30/2026", "src_medication_id": "7", "src_stop_reason": "",
-            "src_med_category": "", "src_db_created": "05/06/2018 09:00", "include_flag": "Y", "exclude_reason": ""}
+            "src_med_category": "", "src_db_created": "05/06/2018 09:00", "src_entered_location": "",
+            "src_signed_by": "", "include_flag": "Y", "exclude_reason": ""}
     return _row(**{**base, **kw})
 
 
@@ -52,7 +55,7 @@ def allergy(**kw) -> dict[str, str]:
 
 def immunization(**kw) -> dict[str, str]:
     base = {"Legal Sex": "F", "Genus ID": "08", "Genus Name": "TESTVAX", "Concept Type": "CVX",
-            "Administered Date": "09/10/2011", "Vaccinator": "", "Route": "IM", "Vaccine Site": "LA", "Lot Number": "L1",
+            "Administered Date": "09/10/2011", "Vaccinator": "", "Route": "IM", "Vaccine Site": "L deltoid", "Lot Number": "L1",
             "Manufacturer of the Vaccine": "", "Expiration Date": "", "Extraction Date": "11/30/2026", "Amount": "0.5",
             "Units": "mL", "Date on VIS": "", "VIS Given": "", "src_immunization_id": "4", "src_historical": "N",
             "src_signed": "Y", "src_db_created": "09/10/2011 11:00", "src_signed_date": "", "src_was_given": "Y",
@@ -182,11 +185,11 @@ def test_status_post_problem_is_always_kept():
 
 
 # ---------- S01 problems
-def test_problem_with_snomed_is_structured_snomed():
+def test_problem_with_snomed_is_structured_snomed_with_icd10_alongside():          # as the 09/2026 Problems load
     out = run("EHR_S01_problems", problem())
     assert out.kind == ac.STRUCTURED and out.target == "Problems"
-    assert out.data["Problem Code Type"] == "SNOMED" and out.data["ICD-10 Codes"] == "Z99.1"
-    assert "PRB_CODE_SNOMED" in out.defaults
+    assert (out.data["Problem Code Type"], out.data["Problem Code"]) == ("SNOMED", "1111111")
+    assert out.data["ICD-10 Codes"] == "Z99.1" and "PRB_CODE_SNOMED" in out.defaults
 
 
 def test_problem_with_icd10_only_is_structured_icd10():
@@ -257,10 +260,22 @@ def test_inactive_problem_stays_structured_with_its_status():
     assert "PRB_INACTIVE_STRUCTURED" in out.defaults
 
 
-def test_removed_coded_problem_is_structured_inactive():
-    out = run("EHR_S01_problems", problem(Status="resolved", src_stop_reason="S", include_flag="ASK",
-                                          exclude_reason="removed from the list - waiting for client decision"))
-    assert out.kind == ac.STRUCTURED and out.data["Status"] == "resolved" and "PRB_REMOVED_STRUCTURED" in out.defaults
+@pytest.mark.parametrize("change", [{}, {"Problem Code": "", "Problem Code Type": ""}, {"src_qualifier": "Sx of"}])
+def test_removed_problem_is_not_migrated_in_any_form(change):                        # C6, 12/16
+    out = run("EHR_S01_problems", problem(**{**change, "Status": "resolved", "src_stop_reason": "S", "include_flag": "ASK",
+                                             "exclude_reason": "removed from the list - waiting for client decision"}))
+    assert (out.kind, out.reason) == (ac.EXCLUDED, "PROBLEM_REMOVED") and "PRB_REMOVED_EXCLUDED" in out.defaults
+
+
+def test_inactive_problem_without_an_end_date_gets_the_date_it_was_last_changed():   # C5, 12/16
+    out = run("EHR_S01_problems", problem(Status="inactive", src_db_updated="02/03/2021 08:15"))
+    assert out.data["End Date"] == "02/03/2021" and "PRB_END_DATE_LAST_CHANGED" in out.defaults
+
+
+def test_a_recorded_end_date_and_an_active_problem_are_left_alone():
+    ended = run("EHR_S01_problems", problem(Status="inactive", src_db_updated="02/03/2021 08:15", **{"End Date": "01/01/2020"}))
+    active = run("EHR_S01_problems", problem(src_db_updated="02/03/2021 08:15"))
+    assert (ended.data["End Date"], active.data["End Date"]) == ("01/01/2020", "")
 
 
 def test_removed_ruled_out_problem_is_not_migrated():
@@ -285,6 +300,18 @@ def test_coded_medication_is_structured_and_status_is_normalised():
     out = run("EHR_S02_medications", medication(Status="0.0", **{"Stop Date": "01/01/2019"}, src_stop_reason="D"))
     assert out.kind == ac.STRUCTURED and out.target == "Medication" and out.data["Status"] == "0"
     assert out.data["Stop Reason"] == "" and {"MED_RXNORM", "MED_INACTIVE", "MED_STOP_REASON_BLANK"} <= set(out.defaults)
+
+
+@pytest.mark.parametrize(("status", "stem"), [("0", "Medication_1_historical"), ("1", "Medication_2_active")])
+def test_medications_split_into_historical_and_active_files(status, stem):            # athena spec: historical first
+    out = run("EHR_S02_medications", medication(Status=status))
+    assert ac.file_of(out.target, out.data) == stem and ac.OUTPUT_FILES[stem] == "Medication"
+
+
+def test_output_files_list_historical_medications_before_active():
+    stems = list(ac.OUTPUT_FILES)
+    assert stems.index("Medication_1_historical") < stems.index("Medication_2_active")
+    assert "Medication" not in stems and set(ac.OUTPUT_FILES.values()) == set(ac.STRUCTURED_TARGETS)
 
 
 def test_uncoded_medication_goes_to_medicationlist_note():
@@ -322,11 +349,10 @@ def test_uncoded_allergy_goes_to_allergy_note():
     assert out.kind == ac.NOTE and out.note.section == "ALLERGY" and "ALG_UNCODED_NOTE" in out.defaults
 
 
-def test_removed_allergy_goes_to_allergy_note_labelled_removed():
+def test_removed_allergy_is_not_migrated():                                        # client decision #25
     out = run("EHR_S03_allergies", allergy(**{"Allergy Status": "0"}, include_flag="ASK",
                                            exclude_reason="removed from the list - waiting for client decision"))
-    assert out.kind == ac.NOTE and out.note.section == "ALLERGY" and "removed" in out.note.label
-    assert "ALG_REMOVED_NOTE" in out.defaults
+    assert (out.kind, out.reason) == (ac.EXCLUDED, "ALLERGY_REMOVED") and "ALG_REMOVED_EXCLUDED" in out.defaults
 
 
 @pytest.mark.parametrize("flag", ["Y", "y", "1", "1.0"])
@@ -347,9 +373,45 @@ def test_given_vaccine_with_cvx_and_date_is_structured():
     assert out.kind == ac.STRUCTURED and out.target == "Immunization" and out.data["Genus ID"] == "08"
 
 
+def test_status_unknown_vaccine_goes_to_vaccinelist_without_a_status_label():         # client decision #26
+    out = run("EHR_S04_immunizations", immunization(src_was_given="U", include_flag="N",
+                                                    exclude_reason="given status unknown - review"))
+    assert out.kind == ac.NOTE and out.note.section == "VACCINELIST" and out.note.label == "Vaccine"
+    assert "unknown" not in out.note.text.lower() and "IMM_STATUS_UNKNOWN_NOTE" in out.defaults
+
+
+@pytest.mark.parametrize(("historical", "want"), [("Y", ""), ("N", "TESTNURSE, A")])
+def test_vaccinator_is_blank_on_patient_reported_doses_only(historical, want):       # C4, 12/16
+    out = run("EHR_S04_immunizations", immunization(Vaccinator="TESTNURSE, A", src_historical=historical))
+    assert out.data["Vaccinator"] == want and ("IMM_VACCINATOR_BLANK" in out.defaults) == (historical == "Y")
+
+
+def test_vaccine_route_site_and_units_are_sent_as_athena_values():                   # C3, 12/14
+    out = run("EHR_S04_immunizations", immunization(Route="SC", Units="cc", **{"Vaccine Site": "left thigh"}))
+    assert (out.data["Route"], out.data["Vaccine Site"], out.data["Units"], out.data["Amount"]) == ("SQ", "THIGH, L", "mL", "0.5")
+    assert not out.also_note and "IMM_CROSSWALK" in out.defaults
+
+
+def test_vaccine_value_without_an_athena_match_is_blank_and_kept_in_the_note():
+    out = run("EHR_S04_immunizations", immunization(Route="G-tube", Units="", **{"Vaccine Site": "L leg"}))
+    assert (out.data["Route"], out.data["Vaccine Site"], out.data["Units"], out.data["Amount"]) == ("", "", "", "")
+    assert out.kind == ac.STRUCTURED and out.also_note and out.note.section == "VACCINELIST"
+    assert all(t in out.note.text for t in ("route: G-tube", "site: L leg", "amount: 0.5"))
+    assert "IMM_UNMAPPED_TO_NOTE" in out.defaults
+
+
+def test_build_writes_the_vaccine_row_and_its_unmapped_detail_note(tmp_path):
+    folder = tmp_path / "a"
+    _write(folder, "EHR_S04_immunizations", [immunization(**{"Vaccine Site": "L leg"}), immunization(src_immunization_id="5")])
+    out = tmp_path / "out"
+    ac.build([folder], out)
+    assert len(_read(out / "Immunization.csv")) == 2
+    notes = _read(out / "Notesfield.csv")
+    assert len(notes) == 1 and "site: L leg" in notes[0]["Notes"] and "\n" not in notes[0]["Notes"]
+    assert [k["source_id"] for k in _read(out / "baseline_keys.csv") if k["file"] == "Notesfield.csv"] == ["4"]
+
+
 @pytest.mark.parametrize(("change", "label", "default"), [
-    ({"src_was_given": "U", "include_flag": "N", "exclude_reason": "given status unknown - review"}, "status unknown",
-     "IMM_STATUS_UNKNOWN_NOTE"),
     ({"src_was_given": "N", "include_flag": "N", "exclude_reason": "not given / declined - Notesfield VACCINELIST"},
      "not given", "IMM_NOT_GIVEN_NOTE"),
     ({"Genus ID": "", "Concept Type": "", "include_flag": "N", "exclude_reason": "no CVX code - Notesfield VACCINELIST"},
@@ -515,10 +577,10 @@ def _read(path: Path) -> list[dict[str, str]]:
 def test_build_writes_every_spec_file_with_exact_headers(tmp_path):
     out = tmp_path / "out"
     ac.build(_batches(tmp_path), out)
-    for target, headers in ac.SPEC_HEADERS.items():
-        with open(out / f"{target}.csv", encoding="utf-8", newline="") as fh:
+    for stem, target in ac.OUTPUT_FILES.items():
+        with open(out / f"{stem}.csv", encoding="utf-8", newline="") as fh:
             header = next(csv.reader(fh))
-        assert tuple(header) == headers
+        assert tuple(header) == ac.SPEC_HEADERS[target]
         assert not any(h.startswith("src_") or h in ("include_flag", "exclude_reason") for h in header)
     assert not (out / ac.STAGING).exists()
 
@@ -526,7 +588,8 @@ def test_build_writes_every_spec_file_with_exact_headers(tmp_path):
 def test_build_routes_rows_and_writes_one_note_per_patient_section(tmp_path):
     out = tmp_path / "out"
     ac.build(_batches(tmp_path), out)
-    assert len(_read(out / "Problems.csv")) == 2 and len(_read(out / "Medication.csv")) == 1   # + the Hx of row
+    assert len(_read(out / "Problems.csv")) == 2 and len(_read(out / "Medication_2_active.csv")) == 1   # + Hx of
+    assert not _read(out / "Medication_1_historical.csv") and not (out / "Medication.csv").exists()
     assert len(_read(out / "Vitals.csv")) == 1 and len(_read(out / "Immunization.csv")) == 1
     assert len(_read(out / "Surgicalhistory.csv")) == 1 and len(_read(out / "Allergies.csv")) == 0
     notes = _read(out / "Notesfield.csv")
@@ -624,7 +687,7 @@ def test_folder_without_inputs_is_refused(tmp_path):
 def test_cli_build_prints_counts_only(tmp_path, capsys):
     folders = _batches(tmp_path)
     code = ac.main(["build", "--in", ",".join(str(f) for f in folders), "--out", str(tmp_path / "out"),
-                    "--pm-patients", str(_pm_file(tmp_path, [PM_ROW]))])
+                    "--pm-patients", str(_pm_file(tmp_path, [PM_ROW])), *_ona_args(tmp_path)])
     printed = capsys.readouterr()
     assert code == 0 and (tmp_path / "out" / "Notesfield.csv").exists()
     assert not any(s in printed.out + printed.err for s in ("TESTER", "SAMPLE", "E1001", "E2002", "PMLAST", "PM900001"))
@@ -633,7 +696,7 @@ def test_cli_build_prints_counts_only(tmp_path, capsys):
 def test_cli_reports_errors_with_code(tmp_path, capsys):
     (tmp_path / "empty").mkdir()
     code = ac.main(["build", "--in", str(tmp_path / "empty"), "--out", str(tmp_path / "out"),
-                    "--pm-patients", str(_pm_file(tmp_path, [PM_ROW]))])
+                    "--pm-patients", str(_pm_file(tmp_path, [PM_ROW])), *_ona_args(tmp_path)])
     assert code == 1 and "NO_INPUT_FILES" in capsys.readouterr().err
 
 
@@ -816,9 +879,9 @@ def test_baseline_keys_has_one_line_per_structured_row_and_per_note_item(tmp_pat
     ac.build(_batches(tmp_path), out)
     keys = _read(out / "baseline_keys.csv")
     assert list(keys[0]) == ["file", "row", "query", "source_id", "ehr_mrn", "fingerprint"]
-    for target in ac.STRUCTURED_TARGETS:
-        rows = [k for k in keys if k["file"] == f"{target}.csv"]
-        assert sorted(int(k["row"]) for k in rows) == list(range(1, len(_read(out / f"{target}.csv")) + 1))
+    for stem in ac.OUTPUT_FILES:
+        rows = [k for k in keys if k["file"] == f"{stem}.csv"]
+        assert sorted(int(k["row"]) for k in rows) == list(range(1, len(_read(out / f"{stem}.csv")) + 1))
     problems = sorted((k["source_id"], k["ehr_mrn"]) for k in keys if k["file"] == "Problems.csv")
     assert problems == [("1", "E1001"), ("1", "E1001")]                         # problem() and the Hx of row share id 1
     items = sum(int(r["count"]) for r in _read(out / "reconciliation.csv") if r["metric"] == "items_in_notes")
@@ -839,3 +902,61 @@ def test_fingerprint_follows_what_athena_receives_not_source_only_columns(tmp_pa
     base = fp()
     assert fp(src_db_created="01/01/2020 08:00") == base                        # athena never sees it
     assert fp(Status="INACTIVE", **{"End Date": "01/01/2024"}) != base           # athena sees it
+
+
+# ---------- whose problems and medications (C1 / C2, confirmed 12/14 - 12/16)
+ONA_LOC, OTHER_LOC = "Oregon Neurology Associates", "Test Urology"
+
+
+def _ona_args(tmp_path: Path) -> list[str]:
+    billed, users = tmp_path / "billed.csv", tmp_path / "users.csv"
+    billed.write_text("Record Number Category,Client Record Number,Diagnosis Codes\nLegacy Patient ID,PM900001,G43.909;Z99\n",
+                      encoding="utf-8")
+    users.write_text('signed_by\n"TESTDOC, ONA"\n', encoding="utf-8")
+    return ["--billed-dx", str(billed), "--ona-users", str(users)]
+
+
+def _ona_build(tmp_path: Path, key: str, rows: list[dict]) -> tuple[Path, dict[str, int]]:
+    _write(tmp_path / "a", key, rows)
+    out = tmp_path / "out"
+    ac.build([tmp_path / "a"], out, ona=OnaScope(frozenset({"TESTDOC, ONA"}), {"PM900001": frozenset({"G43"})}))
+    return out, {d["id"]: int(d["rows_affected"]) for d in _read(out / "defaults.csv")}
+
+
+def test_only_ona_entered_or_ona_billed_problems_migrate(tmp_path):
+    other = {"src_entered_location": OTHER_LOC, "src_signed_by": "ELSE, SOMEONE"}
+    out, affected = _ona_build(tmp_path, "EHR_S01_problems", [
+        problem(src_problem_id="1", src_entered_location=ONA_LOC), problem(**{**other, "src_problem_id": "2"}),
+        problem(**{**other, "src_problem_id": "3", "ICD-10 Codes": "G43.1"}),
+        problem(**{**other, "src_problem_id": "4", "Problem Code": "", "Problem Code Type": "", "ICD-10 Codes": ""})])
+    assert [k["source_id"] for k in _read(out / "baseline_keys.csv")] == ["1", "3"]
+    assert _held(out)[("input", "EHR_S01_problems", "excluded_by_reason", "PROBLEM_OTHER_PRACTICE")] == 2
+    assert (affected["PRB_ONA_ENTERED"], affected["PRB_ONA_BILLED"], affected["PRB_OTHER_PRACTICE_EXCLUDED"]) == (1, 1, 2)
+
+
+def test_other_practices_medications_migrate_only_while_active(tmp_path):
+    other = {"src_entered_location": OTHER_LOC, "src_signed_by": "ELSE, SOMEONE"}
+    out, affected = _ona_build(tmp_path, "EHR_S02_medications", [
+        medication(**{**other, "src_medication_id": "1"}), medication(**{**other, "src_medication_id": "2", "Status": "0"}),
+        medication(src_medication_id="3", Status="0", src_entered_location=ONA_LOC),
+        medication(src_medication_id="4", Status="0", src_entered_location=OTHER_LOC, src_signed_by="TESTDOC, ONA"),
+        medication(**{**other, "src_medication_id": "5", "Status": "0", "Medication ID": "", "include_flag": "N",
+                      "exclude_reason": "uncoded - Notesfield MEDICATIONLIST"})])
+    assert sorted(k["source_id"] for k in _read(out / "baseline_keys.csv")) == ["1", "3", "4"]
+    assert _held(out)[("input", "EHR_S02_medications", "excluded_by_reason", "MEDICATION_OTHER_PRACTICE_INACTIVE")] == 2
+    assert (affected["MED_ONA_ENTERED"], affected["MED_OTHER_PRACTICE_ACTIVE"]) == (2, 1)
+
+
+def test_allergies_and_immunizations_of_every_practice_still_migrate(tmp_path):
+    _write(tmp_path / "a", "EHR_S03_allergies", [allergy()])
+    out, _ = _ona_build(tmp_path, "EHR_S04_immunizations", [immunization()])
+    assert len(_read(out / "Allergies.csv")) == 1 and len(_read(out / "Immunization.csv")) == 1
+
+
+@pytest.mark.parametrize("missing", ["--billed-dx", "--ona-users"])
+def test_cli_requires_the_ona_rule_inputs(tmp_path, capsys, missing):               # never an unfiltered build by accident
+    args = _ona_args(tmp_path)
+    i = args.index(missing)
+    with pytest.raises(SystemExit):
+        ac.main(["build", "--in", str(tmp_path), "--out", str(tmp_path / "out"), "--pm-patients", "x", *args[:i], *args[i + 2:]])
+    assert missing in capsys.readouterr().err

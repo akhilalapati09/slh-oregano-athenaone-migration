@@ -253,6 +253,18 @@ def test_a_confidential_document_is_held_out_of_the_index(tmp_path, conf):
     assert read_csv(tmp_path / "load" / ad.FOLDER / ad.EXCEPTIONS)[1] == ["102", "2", "confidential_hold", "CONFIDENTIAL_HOLD"]
 
 
+@pytest.mark.parametrize("conf", ["1497990261300710", " 1497990261300710 "])
+def test_a_confidential_type_document_is_delivered(tmp_path, conf):           # decision #14 (12/10-12/11): bring them in
+    counts = build(tmp_path, [meta(src_confidentiality=conf)])
+    assert (counts.delivered, counts.confidential_hold) == (1, 0)
+
+
+@pytest.mark.parametrize("conf", ["1489691003300680", "1723460078829160"])     # Genetic, Behavioral Health: D1, 12/16
+def test_genetic_and_behavioral_health_documents_are_delivered(tmp_path, conf):
+    counts = build(tmp_path, [meta(src_confidentiality=conf)])
+    assert (counts.delivered, counts.confidential_hold) == (1, 0)
+
+
 @pytest.mark.parametrize("conf", ["", "0", " "])
 def test_a_document_without_confidentiality_is_delivered(tmp_path, conf):
     assert build(tmp_path, [meta(src_confidentiality=conf)]).delivered == 1
