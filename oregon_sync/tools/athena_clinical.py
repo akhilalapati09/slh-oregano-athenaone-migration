@@ -895,6 +895,11 @@ def source_id(key: str, row: dict[str, str]) -> str:
     return ":".join(row.get(c, "").strip() for c in SOURCE_ID[key])
 
 
+def _without_pull_date(data: dict[str, str]) -> dict[str, str]:
+    """The item without 'Extraction Date': it is the day of the pull, so it would make every item look changed at T1."""
+    return {k: v for k, v in data.items() if k != "Extraction Date"}
+
+
 def fingerprint(*parts: object) -> str:
     """sha256 of what athena receives for the item (never the patient's name / DOB, never source-only columns)."""
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -1051,7 +1056,7 @@ def _run(inputs: dict[str, list[tuple[int, Path]]], stage: Path, tally: Tally, e
                             writers[stem].writerow(spec_row(out.target, patient, out.data).values())
                             written[stem] += 1
                             keys.writerow((f"{stem}.csv", written[stem], key, source_id(key, row),
-                                           patient["mrn"], fingerprint(out.target, out.data)))
+                                           patient["mrn"], fingerprint(out.target, _without_pull_date(out.data))))
                             tally.c[("output", f"{stem}.csv", "rows_written", "")] += 1
                             tally.defaults["ALL_MATCH_KEY"] += 1
                         if out.kind == NOTE or out.also_note:

@@ -949,6 +949,7 @@ def test_fingerprint_follows_what_athena_receives_not_source_only_columns(tmp_pa
     base = fp()
     assert fp(src_db_created="01/01/2020 08:00") == base                        # athena never sees it
     assert fp(Status="INACTIVE", **{"End Date": "01/01/2024"}) != base           # athena sees it
+    assert fp(**{"Extraction Date": "12/17/2026"}) == base                      # the pull date: every pull differs, the item not
 
 
 # ---------- whose problems and medications (C1 / C2, confirmed 12/14 - 12/16)
