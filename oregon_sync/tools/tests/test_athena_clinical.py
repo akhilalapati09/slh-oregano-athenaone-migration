@@ -859,6 +859,53 @@ def test_a_row_without_a_created_date_stays_in_t0_and_is_counted(tmp_path):
     assert {d["id"]: int(d["rows_affected"]) for d in _read(out / "defaults.csv")}["T0_NO_CREATED_DATE"] >= 1
 
 
+HISTORY_DATED = [("EHR_S06_social_history_A", social, "Note Date"), ("EHR_S07_family_history", family, "Note Date"),
+                 ("EHR_S08_surgical_history", surgery, "Surgery Date")]
+
+
+@pytest.mark.parametrize("key, make, column", HISTORY_DATED)
+def test_a_history_row_without_created_date_dated_after_the_cutoff_is_held_for_t1(tmp_path, key, make, column):
+    folders = _batches(tmp_path)
+    _write(folders[0], key, [make(**{column: "12/05/2026"})])
+    out = tmp_path / "out"
+    ac.build(folders, out, created_cutoff="11/30/2026")
+    assert _held(out)[("input", key, "excluded_by_reason", "DATED_AFTER_CUTOFF")] == 1
+    assert {d["id"]: int(d["rows_affected"]) for d in _read(out / "defaults.csv")}["T0_DATED_AFTER_CUTOFF"] == 1
+
+
+@pytest.mark.parametrize("key, make, column", HISTORY_DATED)
+def test_a_history_row_dated_on_the_cutoff_day_stays_in_t0(tmp_path, key, make, column):
+    folders = _batches(tmp_path)
+    _write(folders[0], key, [make(**{column: "11/30/2026"})])
+    out = tmp_path / "out"
+    ac.build(folders, out, created_cutoff="11/30/2026")
+    assert not any(k[3] == "DATED_AFTER_CUTOFF" for k in _held(out))
+
+
+def test_the_created_date_wins_over_the_clinical_date(tmp_path):
+    folders = _batches(tmp_path)
+    _write(folders[0], "EHR_S05_vitals_A", [vital(**{"Date Recorded": "12/05/2026"}, src_db_created="11/01/2026 08:00")])
+    out = tmp_path / "out"
+    ac.build(folders, out, created_cutoff="11/30/2026")
+    assert not any(k[3] in ("DATED_AFTER_CUTOFF", "CREATED_AFTER_CUTOFF") for k in _held(out))
+
+
+def test_a_vital_without_created_date_recorded_after_the_cutoff_is_held_for_t1(tmp_path):
+    folders = _batches(tmp_path)
+    _write(folders[0], "EHR_S05_vitals_A", [vital(**{"Date Recorded": "12/05/2026"})])
+    out = tmp_path / "out"
+    ac.build(folders, out, created_cutoff="11/30/2026")
+    assert _held(out)[("input", "EHR_S05_vitals_A", "excluded_by_reason", "DATED_AFTER_CUTOFF")] == 1
+
+
+def test_a_row_without_any_date_stays_in_t0(tmp_path):
+    folders = _batches(tmp_path)
+    _write(folders[0], "EHR_S07_family_history", [family(**{"Note Date": ""})])
+    out = tmp_path / "out"
+    ac.build(folders, out, created_cutoff="11/30/2026")
+    assert not any(k[3] == "DATED_AFTER_CUTOFF" for k in _held(out))
+
+
 def test_without_a_cutoff_nothing_is_held(tmp_path):
     folders = _batches(tmp_path)
     _write(folders[0], "EHR_S01_problems", [problem(src_db_created="12/05/2026 10:00")], gz=True)

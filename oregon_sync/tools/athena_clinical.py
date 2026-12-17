@@ -179,6 +179,10 @@ DEFAULTS = (
             "created up to 11/30/2026, the newest records are the ones still being changed", "they would load in T0"),
     Default("T0_NO_CREATED_DATE", "all", "With a --created-cutoff, rows that carry no created date (vitals without one, "
             "social / family / surgical history) stay in T0", "plan 2026-12-09 section 3", "they would be held for T1"),
+    Default("T0_DATED_AFTER_CUTOFF", "all", "With a --created-cutoff, rows with no created date (vitals, social / family / "
+            "surgical history) whose own date (Date Recorded / Note Date / Surgery Date) is after the cutoff are held for the T1 "
+            "catch-up load (reason DATED_AFTER_CUTOFF)", "user 2026-12-16: 584 history notes held entries dated 12/01-12/09",
+            "those entries would load in T0, after the cutoff the client was told"),
     Default("ALL_NO_EHR_ID", "all", "Rows without an EHR MRN are excluded (reason NO_EHR_ID)", "decision 1",
             "those rows would need another match key"),
     Default("ALL_PM_DEMOGRAPHICS", "all", "Last / first / middle name, DOB and sex come from the Stage 1 PM patient file "
@@ -896,6 +900,18 @@ def fingerprint(*parts: object) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
+# Rows with no created date are held by their own clinical date instead (a history entry dated after the cutoff was entered
+# after it): the column per query. Keys not listed keep the old rule (no created date = T0).
+DATED_BY = {"EHR_S05_vitals_A": "Date Recorded", "EHR_S06_social_history_A": "Note Date", "EHR_S07_family_history": "Note Date",
+            "EHR_S08_surgical_history": "Surgery Date"}
+
+
+def dated_ymd(key: str, row: dict[str, str]) -> str | None:
+    """The row's clinical date (DATED_BY column) as YYYYMMDD, or None when the query has none or the value is not a date."""
+    day = row.get(DATED_BY.get(key, ""), "").strip()[:10]
+    return _ymd(day) if valid_date(day) else None
+
+
 def created_ymd(row: dict[str, str]) -> str | None:
     """src_db_created ('MM/DD/YYYY HH24:MI') as YYYYMMDD, or None when the row has no usable created date."""
     day = row.get("src_db_created", "").strip()[:10]
@@ -1020,10 +1036,13 @@ def _run(inputs: dict[str, list[tuple[int, Path]]], stage: Path, tally: Tally, e
                                 tally.defaults["ALL_PM_DEMOGRAPHICS"] += 1
                         if cutoff is not None and out.kind != EXCLUDED:
                             made = created_ymd(row)
-                            if made is None:
-                                tally.defaults["T0_NO_CREATED_DATE"] += 1
-                            elif made > cutoff:
+                            dated = dated_ymd(key, row) if made is None else None
+                            if made is not None and made > cutoff:
                                 out = _excluded("CREATED_AFTER_CUTOFF", "T0_CREATED_CUTOFF")
+                            elif dated is not None and dated > cutoff:
+                                out = _excluded("DATED_AFTER_CUTOFF", "T0_DATED_AFTER_CUTOFF")
+                            elif made is None:
+                                tally.defaults["T0_NO_CREATED_DATE"] += 1
                         if ona is not None:
                             out = apply_ona_scope(key, row, out, ona)
                         tally.row(key, out)
