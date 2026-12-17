@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 CACHE = Path(__file__).resolve().parents[1] / "meta" / "athena_specs.json"
-NAMES = ("Demographicsmatch", "Patientinsurance", "Appointment", "Clientrecordnumber")
+NAMES = ("Demographicsmatch", "Patientinsurance", "Appointment", "Clientrecordnumber", "Document")
 
 
 @dataclass(frozen=True)

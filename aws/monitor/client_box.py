@@ -24,7 +24,7 @@ def load_storage(path: Path = STORAGE_FILE) -> tuple[str, dict[str, str]]:
         raise ValueError(f"storage.json: bucket must be one of {DATA_BUCKETS}")
     if not isinstance(folders, dict) or not folders or not all(
             isinstance(f, str) and _FOLDER.fullmatch(f) for f in folders.values()):
-        raise ValueError("storage.json: folders must map a client code to a folder such as migration/Oregano")
+        raise ValueError("storage.json: folders must map a client code to a folder such as migration/Oregon")
     return bucket, dict(folders)
 
 

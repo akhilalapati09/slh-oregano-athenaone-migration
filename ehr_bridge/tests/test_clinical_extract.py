@@ -224,3 +224,101 @@ def test_all_patients_resume_skips_finished_queries(tmp_path, monkeypatch):
     run_dir = next((tmp_path / "out").glob("run_*"))
     db2 = FakeDb()
     assert run_all(tmp_path, monkeypatch, db2, "--resume", str(run_dir)) == 0 and db2.calls == 0
+
+
+# ---------- time limits (per call timeout, attempts, total budget)
+def test_limits_set_the_call_timeout_on_the_connection_and_restore_after():
+    fake = FakeDb()
+    db = ce.Db("pw", connect=fake.connect)
+    with db.limits(call_timeout_ms=300_000, max_attempts=2, total_s=1800):
+        db.fetch("SELECT 1 FROM DUAL", None)
+        assert db.con.call_timeout == 300_000
+    db.fetch("SELECT 1 FROM DUAL", None)
+    assert db.con.call_timeout == ce.CALL_TIMEOUT_MS                    # manual runs keep the long default
+
+
+def test_call_timeout_never_exceeds_the_time_left_in_the_budget(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(ce.time, "monotonic", lambda: now[0])
+    db = ce.Db("pw", connect=FakeDb().connect)
+    with db.limits(call_timeout_ms=300_000, max_attempts=2, total_s=600):
+        now[0] += 540                                                  # 60 s left
+        db.fetch("SELECT 1 FROM DUAL", None)
+        assert db.con.call_timeout == 60_000
+
+
+def test_an_exhausted_budget_stops_before_the_next_call(monkeypatch):
+    now = [1000.0]
+    monkeypatch.setattr(ce.time, "monotonic", lambda: now[0])
+    fake = FakeDb()
+    db = ce.Db("pw", connect=fake.connect)
+    with db.limits(call_timeout_ms=300_000, max_attempts=2, total_s=600):
+        now[0] += 601
+        with pytest.raises(ce.CommandTimeout):
+            db.fetch("SELECT 1 FROM DUAL", None)
+    assert fake.calls == 0
+
+
+def test_a_call_timeout_is_a_command_timeout_and_is_not_retried(monkeypatch):
+    monkeypatch.setattr(ce.time, "sleep", lambda s: None)
+    fake = FakeDb(fail_on=1, fail_msg="DPY-4024: call timeout of 300000 ms exceeded")
+    db = ce.Db("pw", connect=fake.connect)
+    with db.limits(call_timeout_ms=300_000, max_attempts=2, total_s=1800), pytest.raises(ce.CommandTimeout):
+        db.fetch("SELECT 1 FROM DUAL", None)
+    assert fake.calls == 1
+
+
+def test_attempts_follow_the_limits(monkeypatch):
+    monkeypatch.setattr(ce.time, "sleep", lambda s: None)
+
+    class Always(FakeDb):
+        def connect(self, *a):
+            self.connects += 1
+            con = FakeCon(self)
+            self.fail_on = self.calls + 1                               # every call fails transiently
+            return con
+    fake = Always(fail_msg="ORA-03113: end-of-file on communication channel")
+    db = ce.Db("pw", connect=fake.connect)
+    with db.limits(call_timeout_ms=300_000, max_attempts=2, total_s=1800), pytest.raises(ce.Transient):
+        db.fetch("SELECT 1 FROM DUAL", None)
+    assert fake.calls == 2
+
+
+def test_run_jobs_stops_at_a_command_timeout_and_reports_it(tmp_path):
+    class Slow:
+        def fetch(self, sql, ids):
+            raise ce.CommandTimeout("COMMAND_TIMEOUT")
+    jobs = [{"key": "EHR_S01_problems", "sql": "x", "per_patient": True, "stream": False},
+            {"key": "EHR_S02_medications", "sql": "y", "per_patient": True, "stream": False}]
+    prog = ce.Progress(tmp_path, "digest", 500)
+    with pytest.raises(ce.QueriesFailed) as info:
+        ce.run_jobs(Slow(), jobs, [["1"]], tmp_path, prog, lambda m: None)
+    assert info.value.timed_out and info.value.keys == ["EHR_S01_problems"]     # S02 not started
+
+
+@pytest.mark.parametrize("message,code", [
+    ("ORA-00904: \"D\".\"VISDOCID\": invalid identifier", "ORA_00904"),
+    ("DPY-4011: the database or network closed the connection", "DPY_4011"),
+    ("something odd with a value Smith", "ValueError")])
+def test_error_code_keeps_the_database_code_only_never_the_message(message, code):
+    assert ce.error_code(ValueError(message)) == code
+
+
+def test_error_code_looks_through_the_chained_cause():
+    try:
+        try:
+            raise RuntimeError("ORA-01722: invalid number")
+        except RuntimeError as inner:
+            raise ce.ExtractError("query failed") from inner
+    except ce.ExtractError as outer:
+        assert ce.error_code(outer) == "ORA_01722"
+
+
+def test_run_jobs_reports_the_error_code_of_each_failed_query(tmp_path):
+    class Broken:
+        def fetch(self, sql, ids, *a, **k):
+            raise ce.ExtractError("ORA-00904: invalid identifier")
+    jobs = [{"key": "EHR_S09_documents_index", "sql": "x", "per_patient": True, "stream": False}]
+    with pytest.raises(ce.QueriesFailed) as info:
+        ce.run_jobs(Broken(), jobs, [["1"]], tmp_path, ce.Progress(tmp_path, "d", 500), lambda m: None)
+    assert info.value.codes == {"EHR_S09_documents_index": "ORA_00904"}

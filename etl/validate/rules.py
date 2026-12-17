@@ -1,6 +1,8 @@
 """Pure validation rules for athena load files (no I/O). Formats follow the athena import specifications:
 dates MM/DD/YYYY, sex M/F/U (or Male/Female/Unknown), phone 7 or 10 digits, 2-letter state, 5 or 9 digit ZIP,
-start time HH:MI AM/PM or HH24MI or HH24:MI, duration in whole minutes; NPI = 10 digits with the Luhn check digit."""
+start time HH:MI AM/PM or HH24MI or HH24:MI, duration in whole minutes; NPI = 10 digits with the Luhn check digit.
+Documents (document_issues): Document Date/Time MM/DD/YYYY HH24:MI and not in the future, category from athena's list, link
+s3://bucket/key with an accepted file type, no label for the categories athena keeps without labels."""
 from __future__ import annotations
 
 import datetime
@@ -10,6 +12,10 @@ from .spec import Spec
 
 EXTRA_HEADER = re.compile(r"^(Record Number Category|Client Record Number) \d+$")   # extra custom field pairs (spec allows)
 TIME = re.compile(r"^((0?[1-9]|1[0-2]):[0-5]\d ?[AaPp][Mm]|([01]\d|2[0-3]):?[0-5]\d)$")
+DOC_DATETIME = re.compile(r"\d{2}/\d{2}/\d{4} \d{2}:\d{2}")
+DOC_LINK = re.compile(r"^s3://[a-z0-9.-]+/.+\.(pdf|tif|tiff|bmp|png|jpg|jpeg|gif)$", re.IGNORECASE)
+DOC_BUCKET = re.compile(r"^s3://[a-z0-9.-]+/")       # bucket names are lower case: checked case-sensitively
+NO_LABEL_CATEGORIES = ("Encounter", "Medical Record", "Coversheet", "Cover Sheet", "Prescription")
 
 
 def npi_valid(npi: str) -> bool:
@@ -30,6 +36,14 @@ def _date_ok(v: str) -> bool:
         return False
 
 
+def document_datetime(v: str) -> datetime.datetime | None:
+    """'MM/DD/YYYY HH24:MI' -> datetime, else None."""
+    try:
+        return datetime.datetime.strptime(v, "%m/%d/%Y %H:%M") if DOC_DATETIME.fullmatch(v) else None
+    except ValueError:
+        return None
+
+
 def format_issue(column: str, value: str) -> str | None:
     v = (value or "").strip()
     if not v:
@@ -37,6 +51,8 @@ def format_issue(column: str, value: str) -> str | None:
     if v.upper() == "NULL":
         return "NULL_TEXT_IN_NAME" if "name" in column.lower() else "LITERAL_NULL"
     c = column.lower()
+    if c == "document date/time":
+        return None if document_datetime(v) else "BAD_DATETIME"
     if "dob" in c or "date" in c:
         return None if _date_ok(v) else "BAD_DATE"
     if c.endswith("sex"):
@@ -54,6 +70,23 @@ def format_issue(column: str, value: str) -> str | None:
     if "npi" in c:
         return None if npi_valid(v) else "BAD_NPI"
     return None
+
+
+def document_issues(row: dict[str, str], categories: set[str], now: datetime.datetime) -> list[tuple[str, str]]:
+    """athena Documents rules beyond the spec columns (blank values are left to the Required check)."""
+    out = []
+    when = document_datetime((row.get("Document Date/Time") or "").strip())
+    if when and when > now:
+        out.append(("Document Date/Time", "FUTURE_DATE"))
+    category = (row.get("Document Category") or "").strip()
+    if category and category not in categories:
+        out.append(("Document Category", "BAD_CATEGORY"))
+    link = (row.get("Document Link") or "").strip()
+    if link and not (DOC_LINK.match(link) and DOC_BUCKET.match(link)):
+        out.append(("Document Link", "BAD_LINK"))
+    if (row.get("Document Label") or "").strip() and category.startswith(NO_LABEL_CATEGORIES):
+        out.append(("Document Label", "LABEL_NOT_ALLOWED"))
+    return out
 
 
 def header_issues(actual: list[str], spec: Spec) -> list[str]:

@@ -76,7 +76,7 @@ Only columns with a source or a rule are listed; every other athena column is em
 | Emergency Contact Relationship | contact's `RelationshipTypeMId` → MedLists | Spouse/Husband/Wife/Partner→`SPOUSE`; Guardian→`GUARDIAN`; Mother/Father/Parent→`PARENT`; Son/Daughter/Child→`CHILD`; Brother/Sister/Sibling→`SIBLING`; Cousin→`COUSIN`; Friend→`FRIEND`; Grand* and anything else→`OTHER` |
 | Emergency Contact Phone / Mobile | `PatientContacts.Phone1..3` | home, else work, else any / mobile |
 | Email | `PatientProfile.EMailAddress` | trim; 50 |
-| Notes | `PatientProfile.ProfileNotes` | notes rule; 4000 |
+| Notes | `PatientProfile.AlertNotes` ("Patient Alert Notes" box; ONA lead 12/11 - was ProfileNotes) | notes rule; 4000 |
 | Deceased Date | `PatientProfile.DeathDate` | MM/DD/YYYY |
 | Notice of Privacy Given (+ date) | `PrivacyPolicyAcknowledgementMId` → MedLists, `PrivacyPolicyAcknowledgementDate` | `Y` if description starts Y or contains "Acknowledg"; else blank |
 | Release of Billing Information (+ date) | `ReleaseOfInformationIndicatorMId` → MedLists or `ReleaseInfo` flag, `ReleaseOfInformationIndicatorDate` | `Y` if description starts Y or flag set |

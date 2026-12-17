@@ -14,13 +14,28 @@ from dataclasses import asdict, dataclass, field
 PROTOCOL_VERSION = 1
 KINDS = (
     "ping", "list_patients", "snapshot_pm", "snapshot_ehr_mark", "changed_ehr", "extract_pm", "extract_ehr",
-    "extract_attachments",
+    "extract_attachments", "run_report", "update_agent", "extract_documents", "extract_pm_files",
+    "extract_ehr_images", "extract_note_text", "run_extract",
+    "encounter_run",                                     # 3.5.0: start / status / pause / resume / cancel of the saved job
 )
 RESULT_KINDS = KINDS + ("unknown",)  # a rejected command may carry a kind we do not know
 REASONS = (
     "REQUIRED_BLANK", "ID_SCIENTIFIC_NOTATION", "DUPLICATE_DOCUMENT_ID", "PATH_OUTSIDE_ROOT", "NAME_PATH_MISMATCH",
     "FILE_MISSING", "FILE_EMPTY", "FILE_LOCKED", "FILE_TOO_LARGE", "UPLOAD_FAILED", "MANIFEST_CHANGED", "QUERY_FAILED",
     "OUTSIDE_WINDOW", "BAD_PARAMS",
+    # extract_documents: attached files checked against athena's Documents limits (agent/sources/document_files.py)
+    "FILE_REF_NOT_SUPPORTED", "UNSUPPORTED_FORMAT", "OVER_SIZE_LIMIT", "OVER_PAGE_LIMIT", "PAGE_COUNT_UNREADABLE",
+    "FILE_READ_TIMEOUT", "ROOT_UNAVAILABLE", "DOCUMENT_KEY_INVALID", "DISK_LOW",
+    # extract_pm_files: a PM file shorter than the size the database reports for it
+    "SIZE_MISMATCH",
+    # extract_note_text (2.7.0): a requested document that is not this batch's, not signed or not the practice's; no text
+    "NOT_IN_SCOPE", "NOTE_EMPTY",
+    # extract_note_text (3.1.0): the print fields (home phone, provider, signatures) of a note could not be read
+    "NOTE_PRINT_FAILED",
+    # extract_note_text with pdf=true (3.4.0): the encounter PDF could not be built; a font it needs is not on the machine
+    "PDF_RENDER_FAILED", "PDF_FONT_MISSING",
+    # encounter_run (3.5.0): another run is open; there is none; nothing to do; a note listed under two patients
+    "JOB_OPEN", "NO_JOB", "NO_PATIENTS", "DOCUMENT_TWO_PATIENTS",
 )
 STATUSES = ("ok", "partial", "failed")
 MAX_BODY_BYTES = 240 * 1024

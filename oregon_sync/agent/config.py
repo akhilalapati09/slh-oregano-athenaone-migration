@@ -5,14 +5,16 @@
     tls = pm_tls(config, openssl_available=True)             # True: connect to PM with TLS (pm_cafile); False: plain
 
 The config rejects any key that looks like a secret (secret | password | key_id) and any unknown key. The secrets file holds
-exactly AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, PM_PASSWORD and EHR_PASSWORD ('#' comments and blank lines allowed, one
-pair of surrounding quotes stripped). ConfigError carries a code and a key NAME (or line number) only - never a value - and
-Secrets never shows its values in repr/str."""
+exactly AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, PM_PASSWORD and EHR_PASSWORD, plus the optional QUERY_PACK_KEY ('#'
+comments and blank lines allowed, one pair of surrounding quotes stripped). ConfigError carries a code and a key NAME (or
+line number) only - never a value - and Secrets never shows its values in repr/str."""
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import time
 from pathlib import Path
@@ -22,11 +24,12 @@ from oregon_sync.common import keys
 
 SECRET_KEY = re.compile(r"secret|password|key_id", re.IGNORECASE)
 SECRET_NAMES = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "PM_PASSWORD", "EHR_PASSWORD")
+OPTIONAL_SECRET_NAMES = ("QUERY_PACK_KEY",)   # run_report only: 64 hex characters; missing or empty = run_report refused
 REQUIRED = ("client", "region", "bucket", "command_queue_url", "result_queue_url", "pm_server", "pm_database",
             "ehr_tns_alias")
 # pm_user (SQL Server login) or pm_windows_auth true (log in as the Windows account that runs the agent): exactly one
 OPTIONAL = ("attachments_root", "manifest_file", "window", "pm_port", "pm_allow_unencrypted", "pm_cafile", "work_dir",
-            "pm_user", "pm_windows_auth")
+            "pm_user", "pm_windows_auth", "document_roots")
 STATE_DIR_NAME = "oregon_sync"  # always %LOCALAPPDATA%\oregon_sync: 4_stop.cmd and the bundle scripts use it too
 DEFAULT_WINDOW = "19:00-06:00"
 DEFAULT_PM_PORT = 1433
@@ -60,6 +63,7 @@ class AgentConfig:
     work_dir: Path
     state_dir: Path
     pm_windows_auth: bool = False
+    document_roots: tuple[str, ...] = ()   # file share roots extract_documents may read; empty = documents not enabled
 
 
 @dataclass(frozen=True)
@@ -68,6 +72,7 @@ class Secrets:
     aws_secret_access_key: str = field(repr=False)
     pm_password: str = field(repr=False)
     ehr_password: str = field(repr=False)
+    query_pack_key: str = field(default="", repr=False)
 
 
 def local_app_dir() -> Path:
@@ -126,6 +131,47 @@ def _client(raw: dict[str, Any]) -> str:
     return client
 
 
+UNC_ROOT = re.compile(r"\\\\[^\\/:*?\"<>|]+\\[^\\/:*?\"<>|]+(\\.*)?")    # \\server\share[\folder]
+DRIVE_ROOT = re.compile(r"[A-Za-z]:\\.*")                                  # X:\folder
+
+
+_BUNDLE = Path(__file__).resolve().parents[2]       # the bundle folder (or the repo root)
+DOCUMENT_ROOT_FILES = (_BUNDLE / "ref" / "document_roots.txt",                        # in the agent bundle
+                       _BUNDLE / "etl" / "ref" / "oregano" / "document_roots.txt")    # in the repo
+
+
+def _parse_roots(value: list[str]) -> tuple[str, ...]:
+    """Absolute folders - a UNC share root (UNC_ROOT) or a local drive folder (DRIVE_ROOT); '/' is read as a backslash, a
+    trailing separator is dropped, a repeat (any case) is dropped."""
+    roots: dict[str, str] = {}
+    for v in value:
+        root = v.strip().replace("/", "\\")
+        root = ntpath.normpath(root).rstrip("\\") if root else ""
+        if not (UNC_ROOT.fullmatch(root) or DRIVE_ROOT.fullmatch(root + "\\")):
+            raise ConfigError("CONFIG_BAD_VALUE", "document_roots")
+        roots.setdefault(root.casefold(), root)
+    return tuple(roots.values())
+
+
+def _document_roots(raw: dict[str, Any]) -> tuple[str, ...]:
+    """agent_config.json document_roots: optional; when set (a non-empty list) it replaces the bundled list."""
+    if "document_roots" not in raw:
+        return ()
+    value = raw["document_roots"]
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+        raise ConfigError("CONFIG_BAD_VALUE", "document_roots")
+    return _parse_roots(value)
+
+
+def load_document_roots(candidates: Sequence[Path] = DOCUMENT_ROOT_FILES) -> tuple[str, ...]:
+    """The share roots shipped with the bundle (first file found; '#' comments and blank lines skipped); () if none."""
+    for path in candidates:
+        if path.is_file():
+            lines = [ln.strip() for ln in path.read_text(encoding="utf-8").splitlines()]
+            return _parse_roots([ln for ln in lines if ln and not ln.startswith("#")])
+    return ()
+
+
 def _window(raw: dict[str, Any]) -> tuple[time, time]:
     try:
         return parse_window(raw.get("window", DEFAULT_WINDOW))
@@ -174,6 +220,7 @@ def load_config(path: Path) -> AgentConfig:
         manifest_file=_path(raw, "manifest_file"), window=_window(raw), pm_port=_port(raw),
         pm_allow_unencrypted=_flag(raw, "pm_allow_unencrypted"), pm_cafile=_path(raw, "pm_cafile"),
         work_dir=_path(raw, "work_dir") or state_dir / "work", state_dir=state_dir,
+        document_roots=_document_roots(raw),
     )
     if config.pm_cafile is None and not config.pm_allow_unencrypted:
         raise ConfigError("PM_ENCRYPTION_NOT_CONFIGURED")
@@ -213,7 +260,7 @@ def load_secrets(path: Path, pm_password_required: bool = True) -> Secrets:
         name = name.strip()
         if not sep or not name:
             raise ConfigError("SECRETS_BAD_LINE", f"line {number}")
-        if name not in SECRET_NAMES:
+        if name not in SECRET_NAMES + OPTIONAL_SECRET_NAMES:
             raise ConfigError("SECRETS_UNKNOWN_KEY", f"line {number}")  # the name could be a pasted secret fragment
         if name in values:
             raise ConfigError("SECRETS_DUPLICATE_KEY", name)
@@ -226,4 +273,7 @@ def load_secrets(path: Path, pm_password_required: bool = True) -> Secrets:
             raise ConfigError("SECRETS_MISSING_KEY", name)
         if not values[name]:
             raise ConfigError("SECRETS_EMPTY_VALUE", name)
-    return Secrets(*(values[name] for name in SECRET_NAMES))
+    pack_key = values.get("QUERY_PACK_KEY", "")
+    if pack_key and not re.fullmatch(r"[0-9a-fA-F]{64}", pack_key):
+        raise ConfigError("SECRETS_BAD_VALUE", "QUERY_PACK_KEY")
+    return Secrets(*(values[name] for name in SECRET_NAMES), query_pack_key=pack_key)

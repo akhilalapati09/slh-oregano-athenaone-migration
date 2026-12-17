@@ -1,5 +1,5 @@
 {
-  "client": "migration/Oregano",
+  "client": "migration/Oregon",
   "region": "us-east-1",
   "bucket": "slh-rpa-intg",
   "command_queue_url": "https://sqs.us-east-1.amazonaws.com/REPLACE-account-id/slh-migration-oregano-sync-commands",
@@ -12,5 +12,6 @@
   "ehr_tns_alias": "cpoemr.world",
   "attachments_root": "REPLACE-folder-of-the-document-drop",
   "manifest_file": "REPLACE-folder-of-the-document-drop\\metadata.csv",
+  "document_roots": ["\\\\NSCIMS01.NSC.LOCAL\\READDOCS$", "\\\\NSCIMS01.NSC.LOCAL\\READDOCS1$"],
   "window": "19:00-06:00"
 }

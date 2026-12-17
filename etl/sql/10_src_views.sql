@@ -11,7 +11,7 @@ SELECT pp.PatientProfileId AS patient_profile_id, pp.PatientId AS patient_id, pp
        pp.Country AS country,
        pp.Phone1 AS phone1, pp.Phone1Type AS phone1_type, pp.Phone2 AS phone2, pp.Phone2Type AS phone2_type,
        pp.Phone3 AS phone3, pp.Phone3Type AS phone3_type,
-       pp.EMailAddress AS email, CAST(pp.ProfileNotes AS nvarchar(max)) AS notes, pp.DeathDate AS death_date,
+       pp.EMailAddress AS email, CAST(pp.AlertNotes AS nvarchar(max)) AS notes, pp.DeathDate AS death_date,
        pp.Created AS created, pp.PatientSameAsGuarantor AS patient_same_as_guarantor, pp.ReleaseInfo AS release_info,
        pp.PrivacyPolicyAcknowledgementDate AS privacy_ack_date, pp.ReleaseOfInformationIndicatorDate AS release_info_date,
        pp.BenefitAssignmentDate AS benefit_assign_date, pp.GuarantorId AS guarantor_id, pp.EmployerId AS employer_id,
@@ -100,12 +100,14 @@ GO
 CREATE OR ALTER VIEW src.appointment AS
 SELECT a.AppointmentsId AS appointments_id, a.OwnerId AS patient_profile_id, a.ApptKind AS appt_kind,
        a.Canceled AS canceled, a.ApptStart AS appt_start, a.ApptStop AS appt_stop, a.Duration AS duration,
-       a.FacilityId AS facility_id, fac.ListName AS facility_name, COALESCE(a.DoctorId, a.ResourceId) AS provider_id,
+       a.FacilityId AS facility_id, fac.ListName AS facility_name, CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END AS provider_id,
        prv.ListName AS provider_name, a.ApptTypeId AS appt_type_id, COALESCE(t.Name, a.Type) AS appt_type_name,
        t.Duration AS appt_type_duration, CAST(a.Notes AS nvarchar(max)) AS notes
   FROM $(SRC_DB).dbo.Appointments a
   LEFT JOIN $(SRC_DB).dbo.DoctorFacility fac ON fac.DoctorFacilityId = a.FacilityId
-  LEFT JOIN $(SRC_DB).dbo.DoctorFacility prv ON prv.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
+  -- a PM Resource (Type 6: VFT OCT, infusion chairs, EEG, Injections) is the calendar, not the doctor (ONA lead 12/11)
+  LEFT JOIN $(SRC_DB).dbo.DoctorFacility res ON res.DoctorFacilityId = a.ResourceId
+  LEFT JOIN $(SRC_DB).dbo.DoctorFacility prv ON prv.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
   LEFT JOIN $(SRC_DB).dbo.ApptType t ON t.ApptTypeId = a.ApptTypeId;
 GO
 CREATE OR ALTER VIEW src.provider AS

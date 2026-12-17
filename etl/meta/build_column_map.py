@@ -21,9 +21,12 @@ PATIENT = {
     "SSN": (PP, "SSN", "Digits only; must be 9 digits; placeholders 000000000/999999999/123456789 blanked"),
     "Address": (PP, "Address1", TXT + " (60)"), "Address Line 2": (PP, "Address2", TXT + " (60)"),
     "City": (PP, "City", TXT + " (30)"),
-    "Home Phone": (PP, "Phone1..3 where Phone?Type = Home*", "Punctuation removed, leading 1 dropped, kept only if 7/10 digits"),
+    "Home Phone": (PP, "Phone1..3: the Cell* number, else an untyped / message / second Home* number",
+                   "Rule A (ONA lead 12/11): only when the PM home number went to Mobile (or the cell did); punctuation removed, "
+                   "leading 1 dropped, kept only if 7/10 digits"),
     "Work Phone": (PP, "Phone1..3 where Phone?Type = Work*/Business*/Office*", "Same phone rule"),
-    "Mobile Phone": (PP, "Phone1..3 where Phone?Type = Cell*/Mobile*", "Same phone rule"),
+    "Mobile Phone": (PP, "Phone1..3: the Home* number, else Cell*, else an untyped / message number",
+                     "Rule A (ONA lead 12/11): PM home -> athena mobile; same phone rule"),
     "Provider Group": BLANK[0:2] + ("Blank - set in athena import parameters",),
 }
 DEMO = {
@@ -34,7 +37,7 @@ DEMO = {
                            "Portal->Portal; Cell/Mobile->Mobile Phone; Work->Work Phone; Home/Phone->Home Phone; Mail->Mail; else blank"),
     "Sexual Orientation": (f"{PP} -> {MED}", "SexualOrientationID -> Description", "Kept only if one of athena's 6 values"),
     "Gender Identity": (f"{PP} -> {MED}", "GenderIdentityID -> Description", "Kept only if one of athena's 9 values"),
-    "First Name Used": (PP, "Nickname", TXT + " (35)"),
+    "First Name Used": (PP, "Nickname", TXT + " (35); blank when equal to First Name (ONA lead 12/09)"),
     "Preferred Pronouns": (f"{PP} -> {MED}", "PronounMId -> Description", "he/him, she/her, they/them; else blank"),
     "Primary Department": (f"{PP} -> DoctorFacility", "FacilityId -> ListName", "PM name - NEEDS CROSSWALK"),
     "Registration Date": (PP, "Created", "Date -> MM/DD/YYYY"),
@@ -82,7 +85,7 @@ DEMO = {
     "Emergency Contact Phone": ("PatientContacts", "Phone1..3", "Home, else work, else any; phone rule"),
     "Emergency Contact Mobile Phone": ("PatientContacts", "Phone1..3 where type Cell*/Mobile*", "Phone rule"),
     "Email": (PP, "EMailAddress", TXT + " (50)"),
-    "Notes": (PP, "ProfileNotes", "Line breaks/tabs -> spaces, cut to 4000"),
+    "Notes": (PP, "AlertNotes", "'Patient Alert Notes' box (ONA lead 12/11); line breaks/tabs -> spaces, cut to 4000"),
     "Deceased Date": (PP, "DeathDate", "Date -> MM/DD/YYYY"),
     "Notice of Privacy Given": (f"{PP} -> {MED}", "PrivacyPolicyAcknowledgementMId -> Description", "Y if starts with Y or contains 'Acknowledg', else blank"),
     "Date Notice of Privacy Given": (PP, "PrivacyPolicyAcknowledgementDate", "Date -> MM/DD/YYYY"),

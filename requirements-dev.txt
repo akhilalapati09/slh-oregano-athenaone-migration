@@ -14,6 +14,13 @@ python-tds==1.17.1
 openpyxl>=3.1
 # monitor app: rounded buttons (optional at run time - the app falls back to the flat style without it)
 pillow>=10
+# agent document checks (PDF page counts) - the agent pins its own version in oregon_sync/agent/requirements.txt
+pypdf>=5
+# encounter PDFs (the agent pins its own version) and, with striprtf, the note samples for client review
+reportlab>=4
+striprtf>=0.0.26
+# query console Start menu shortcut with its own taskbar identity (tools/make_console_shortcut.py, Windows only)
+pywin32>=306; sys_platform == "win32"
 # tests
 pytest>=8
 PyYAML>=6

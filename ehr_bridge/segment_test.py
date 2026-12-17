@@ -49,7 +49,7 @@ DOC_CATEGORIES = {
     "Clinical Document - Operative Note", "Clinical Document - Admission/Discharge Summary",
     "Clinical Document - Emergency/Urgent Care", "Clinical Document", "Lab Result", "Imaging/Diagnostic Result",
     "Medical Record Document - Historical Medical Record", "Medical Record Document - Vaccination Record", "Phone Message",
-    "Prescription - Prior Authorization Request", "Admin - Consent", "Admin - Signed Forms & Letters"}
+    "Admin", "Admin - Consent", "Admin - Signed Forms & Letters"}
 CATEGORICAL = {  # code columns counted by value; ONLY these known values are printed, anything else counts as (other)
     "Problem Code Type": {"SNOMED", "ICD-10"}, "Concept Type": {"RxNorm_ID", "NDC", "CVX"},
     "Allergy Concept Type": {"NDC"}, "Procedure Code Type": {"SNOMED"},
@@ -57,7 +57,7 @@ CATEGORICAL = {  # code columns counted by value; ONLY these known values are pr
     "Vital Name": {"Blood Pressure", "BMI", "Height", "Weight", "Pulse Rate", "Temperature", "Respiration Rate",
                    "O2 Saturation", "Head Circumference", "Waist Circumference", "Pain Scale"},
     "Section Name": {"SOCIALHISTORY", "FAMILYHISTORY"}, "Document Category": DOC_CATEGORIES,
-    "src_category": DOC_CATEGORIES | {"DROP", "ASK", "UNMAPPED", "APPEND"},
+    "src_category": DOC_CATEGORIES | {"DROP", "SKIP", "UNMAPPED", "APPEND"},
     "practice_owned": {"OWNER", "SIGNER", "BOTH", "N", "UNCONFIRMED"}, "home_location_expected": YN, "src_origin": {"I", "E"},
     "src_ehr_status": {"A", "I", "X", "O"}, "restricted_chart": YN,
     "src_status": {"S", "U", "H", "A"}, "src_was_given": {"Y", "N"}, "src_med_category": {"N", "D"}}

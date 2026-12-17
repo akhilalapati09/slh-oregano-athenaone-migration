@@ -149,7 +149,7 @@ controller approve-load L00x --by "<name>"                         # or: control
 ## EHR MRN (Clientrecordnumber file)
 athena's CRN import holds ONE category/number pair per row, so each patient gets **two rows**: custom field **Legacy Patient ID**
 = PM PatientId (`record_category`, also the match key in every other file) and **Legacy EHR ID** = athenaFlow EHR chart MRN
-(e.g. `593779-2470001`, `ehr_record_category`). Both custom fields must exist in athena (Gear > Practice Manager > Custom
+(e.g. `999999-9999999`, `ehr_record_category`). Both custom fields must exist in athena (Gear > Practice Manager > Custom
 Fields) before import. The migration load (L001) sends the full file. A delta load sends NEW keys only and is imported in
 INSERT mode, never update/replace (an update-mode import of a partial file blanks the numbers of every patient missing from
 it); the import mode is confirmed with athena before the first delta import, and until then the delta CRN file is not

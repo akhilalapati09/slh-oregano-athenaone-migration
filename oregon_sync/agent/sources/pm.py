@@ -40,6 +40,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from oregon_sync.common import query_pack
+
 PM_TABLES = ("PatientProfile", "PatientRace", "PatientEthnicity", "Guarantor", "Employer", "PatientContacts",
              "PatientRelationship", "PatientInsurance", "Appointments", "PatientVisit", "PatientVisitDiags", "PatientVisitProcs")
 PM_REFERENCE = ("DoctorFacility", "MedLists", "InsuranceCarriers", "ApptType", "Language")
@@ -108,6 +110,57 @@ PERM_KEYS = WRITE_PERMS + tuple(f"dbo.{t}:{p}" for t in PM_TABLES for p in WRITE
 PERM_SQL = "\nUNION ALL ".join(
     [f"SELECT '{p}', HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', '{p}')" for p in WRITE_PERMS]
     + [f"SELECT 'dbo.{t}:{p}', HAS_PERMS_BY_NAME('dbo.{t}', 'OBJECT', '{p}')" for t in PM_TABLES for p in WRITE_PERMS])
+
+
+# PM attached files (client mapping sheet #8, 12/04: "move files currently held in the athenaPractice (PM) database"):
+# dbo.PatientProfileAttachment, the file in the image column Data. Listed without Data, then read one file at a time.
+# Included = the PM patient rule (LIST_PATIENTS_SQL) written without a literal '%' (parameterised statement).
+PM_FILE_COLUMNS = ("PatientProfileAttachmentId", "PatientId", "Last", "First", "Middle", "Sex", "Birthdate", "Name",
+                   "Type", "Created", "bytes", "included")
+PM_FILES_TEMPLATE = """SELECT a.[PatientProfileAttachmentId], p.[PatientId], p.[Last], p.[First], p.[Middle], p.[Sex],
+       p.[Birthdate], a.[Name], a.[Type], a.[Created], CAST(ISNULL(DATALENGTH(a.[Data]), 0) AS BIGINT) AS bytes,
+       CASE WHEN LEFT(ISNULL(s.[Description], ''), 8) = 'Obsolete' OR ISNULL(p.[pstatus], 'A') = 'O' THEN 0 ELSE 1 END
+  FROM [dbo].[PatientProfileAttachment] a
+  JOIN [dbo].[PatientProfile] p ON p.[PatientProfileId] = a.[PatientProfileId]
+  LEFT JOIN [dbo].[MedLists] s  ON s.[MedListsId] = p.[PatientStatusMId]
+ WHERE p.[PatientId] IN ({ids})
+ ORDER BY p.[PatientId], a.[PatientProfileAttachmentId]"""
+PM_FILE_DATA_SQL = "SELECT a.[Data] FROM [dbo].[PatientProfileAttachment] a WHERE a.[PatientProfileAttachmentId] = %s"
+TEXTSIZE_SQL = "SET TEXTSIZE 2147483647"   # the driver's default text size can cut an image column short
+
+
+def pm_files_sql(n_ids: int) -> str:
+    return PM_FILES_TEMPLATE.replace("{ids}", ", ".join([PARAM_MARKER] * n_ids))
+
+
+def _us_date(value: Any, with_time: bool = False) -> str:
+    if not isinstance(value, (dt.date, dt.datetime)):
+        return ""
+    return value.strftime("%m/%d/%Y %H:%M" if with_time else "%m/%d/%Y")
+
+
+@dataclass(frozen=True)
+class PmFile:
+    """One PM attached file, without its bytes. PHI (names, DOB, file name): S3 metadata only, never logged or sent."""
+    attachment_id: int
+    patient_id: str
+    last: str
+    first: str
+    middle: str
+    sex: str
+    dob: str          # MM/DD/YYYY or ''
+    name: str
+    type: str
+    created: str      # MM/DD/YYYY HH:MM or ''
+    bytes: int
+    included: bool    # PM patient rule (False = obsolete chart)
+
+
+def _pm_file(row: Sequence[Any]) -> PmFile:
+    aid, pid, last, first, middle, sex, dob, name, ftype, created, size, flag = row
+    text = lambda v: "" if v is None else str(v).strip()
+    return PmFile(int(aid), text(pid), text(last), text(first), text(middle), text(sex), _us_date(dob), text(name),
+                  text(ftype), _us_date(created, with_time=True), int(size or 0), flag == 1)
 
 
 @dataclass(frozen=True)
@@ -341,6 +394,63 @@ class PmSource:
                 with _guard("PM_SNAPSHOT_FAILED", table):
                     counts[table] = self._snapshot_table(cur, table, out_dir / f"{table}.snapshot.csv.gz")
             return counts
+
+    def report(self, sql: str, out_path: Path, max_rows: int) -> int:
+        """One signed-pack PM report query (query_pack source 'pm', already checked read-only) streamed to out_path (gzip
+        CSV); returns the row count. As the EHR reports: a column that identifies a patient stops it before any row is
+        written (REPORT_IDENTIFIES_PATIENTS), more than max_rows rows stops it (REPORT_TOO_MANY_ROWS); any other fault is
+        PM_REPORT_FAILED with the class name only. No partial file is left behind."""
+        written = 0
+        with _guard("PM_REPORT_FAILED", "report"), self._session() as cur, _csv_out(out_path) as out:
+            cur.execute(sql)
+            names = _names(cur)
+            if query_pack.identifying_columns(names):
+                raise PmSourceError("REPORT_IDENTIFIES_PATIENTS", "report")
+            out.writerow(names)
+            for row in _rows(cur):
+                if written >= max_rows:
+                    raise PmSourceError("REPORT_TOO_MANY_ROWS", "report")
+                out.writerow([csv_value(v) for v in row])
+                written += 1
+        return written
+
+    def extract_query(self, sql: str, out_path: Path, max_rows: int) -> int:
+        """One signed-pack PM EXTRACT query (kind 'extract', already checked read-only): a patient-level athena file streamed
+        to out_path (gzip CSV, header + rows, NULL as an empty field). PHI by design - no identifying-column guard, but more
+        than max_rows rows stops it (EXTRACT_TOO_MANY_ROWS); any other fault is PM_EXTRACT_QUERY_FAILED with the class name
+        only. No partial file is left behind; nothing is logged but the count."""
+        written = 0
+        with _guard("PM_EXTRACT_QUERY_FAILED", "extract"), self._session() as cur, _csv_out(out_path) as out:
+            cur.execute(sql)
+            out.writerow(_names(cur))
+            for row in _rows(cur):
+                if written >= max_rows:
+                    raise PmSourceError("EXTRACT_TOO_MANY_ROWS", "extract")
+                out.writerow(["" if v is None else v if isinstance(v, str) else _typed(v)[1] for v in row])
+                written += 1
+        return written
+
+    def iter_files(self, patient_ids: Sequence[str], max_bytes: int) -> Iterator[tuple[PmFile, bytes | None]]:
+        """The PM attached files of these patients (PM PatientIds), in one session: (file, its bytes) one at a time; bytes
+        None when the file is empty or larger than max_bytes (not read). Any fault -> PM_FILES_FAILED (class name only)."""
+        ids = sorted({str(i) for i in patient_ids})
+        if not ids:
+            raise ValueError("no patient ids")
+        with _guard("PM_FILES_FAILED", "PatientProfileAttachment"), self._session() as cur:
+            cur.execute(TEXTSIZE_SQL)
+            files: list[PmFile] = []
+            for i in range(0, len(ids), IDS_PER_STATEMENT):
+                chunk = ids[i:i + IDS_PER_STATEMENT]
+                cur.execute(pm_files_sql(len(chunk)), tuple(chunk))
+                files.extend(_pm_file(r) for r in _rows(cur))
+            for f in files:
+                if f.bytes == 0 or f.bytes > max_bytes:
+                    yield f, None
+                    continue
+                cur.execute(PM_FILE_DATA_SQL, (f.attachment_id,))
+                rows = list(_rows(cur))
+                data = rows[0][0] if rows and rows[0][0] is not None else b""
+                yield f, bytes(data)
 
     @staticmethod
     def _extract_table(cur: Any, table: str, ids: list[int], path: Path) -> int:

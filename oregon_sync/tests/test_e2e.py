@@ -29,6 +29,8 @@ Known limit of the docker run: the S01-S04 / S07 queries carry "Extraction Date"
 run on the same day (they do, seconds apart). Synthetic data only."""
 from __future__ import annotations
 
+import contextlib
+
 import base64
 import csv
 import gzip
@@ -429,6 +431,9 @@ class DatasetEhr:
 
     def _stamp(self, value: Any) -> datetime:
         return self.changed_at if value is gen.SERVER_NOW else value
+
+    def limits(self, call_timeout_ms: int, max_attempts: int, total_s: float):
+        return contextlib.nullcontext(self)                  # time limits are covered in test_clinical_extract / handlers
 
     def server_time(self) -> str:
         return self.now.strftime("%Y-%m-%dT%H:%M:%S")

@@ -26,6 +26,9 @@ MEANING = {
     "BAD_DATE": "Not a valid MM/DD/YYYY date", "BAD_TIME": "Not a valid time", "BAD_INTEGER": "Not a whole number",
     "BAD_PHONE": "Phone is not 7 or 10 digits; athena drops the value", "BAD_STATE": "State is not 2 letters",
     "BAD_SEX": "Sex is not M / F / U", "BAD_NPI": "NPI fails the check digit", "TOO_LONG": "Longer than athena's maximum",
+    "BAD_DATETIME": "Not a valid MM/DD/YYYY HH24:MI date and time", "FUTURE_DATE": "Document date is in the future",
+    "BAD_CATEGORY": "Not one of athena's document categories", "BAD_LINK": "Not an s3:// link to a PDF / TIFF / BMP / PNG / "
+    "JPG / GIF file", "LABEL_NOT_ALLOWED": "athena keeps no label for this category (moved to the internal note)",
 }
 FIX = {
     "Department": "Map each PM department to the athena department (crosswalk 'department')",

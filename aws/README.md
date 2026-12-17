@@ -104,7 +104,7 @@ DynamoDB. Everything holds PHI: all resources are tagged `DataClassification=PHI
 |---|---|
 | `commands`, `results` | SQS queues: SSE, TLS-only policy, visibility 900 s, 4 days retention, DLQ (14 days) after 5 receives |
 | `state` | DynamoDB on-demand, keys `pk` / `sk`, PITR, SSE, deletion protection; **retained** when the stack is deleted |
-| `agent-policy` | Agent: take `commands`, send `results`, `s3:PutObject` + `AbortMultipartUpload` on `oregano/sync/*` |
+| `agent-policy` | Agent: take `commands`, send `results`, write `oregano/sync/*`, read `oregano/query-packs/*` |
 | `task-role`, `execution-role` | Controller (queues, table, S3 prefixes, box via SSM; no secret); Fargate pull/log |
 | `controller` | ECR repo (scan on push, keep 10), log group `/slh-migration/oregano-sync/controller` (90 d), task + service |
 
@@ -132,9 +132,9 @@ Changing `PermissionsBoundaryArn` on a stack update is blocked by that Deny on p
 3. After the stack is deployed, read `AgentPolicyArn` from its outputs (`-Action sync-status`).
 4. Create IAM user `slh-migration-oregano-sync-agent` (no console access), attach `AgentPolicyArn` and nothing else. Also set
    a permissions boundary on that user, from `aws/sync-agent-boundary-policy.json` (create it first as managed policy
-   `slh-migration-sync-agent-boundary`; it allows only the agent's seven actions on `slh-migration-*` queues and the bucket's
-   `*/sync/*` prefix). The deployer can create new versions of the agent policy, so the boundary caps what the agent user
-   could ever be given.
+   `slh-migration-sync-agent-boundary`; it allows only the agent's queue actions on `slh-migration-*` queues, writes
+   to the bucket's `*/sync/*` prefix and reads of `*/query-packs/*`). The deployer can create new versions of the agent
+   policy, so the boundary caps what the agent user could ever be given.
 5. Create one access key for that user and hand it to the operator for the agent's `.env.config`. Never commit it, paste it
    in chat or e-mail it.
 

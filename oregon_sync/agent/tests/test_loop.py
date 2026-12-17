@@ -416,3 +416,70 @@ def test_loop_log_lines_carry_the_command_and_run_ids(journal, caplog):
     assert "handler_failed command_id=c1 run_id=r1 kind=ping code=KeyError" in caplog.messages
     assert "rejected command_id=c2 run_id=invalid code=BAD_VERSION answered=True" in caplog.messages[1]
     assert SECRET not in caplog.text
+
+
+# ---------- operator-visible progress lines (ids, kinds, statuses and durations only) ----------
+
+def test_a_command_logs_received_and_finished_with_status_and_duration(journal, caplog):
+    queue = FakeQueue([_msg()])
+    with caplog.at_level(logging.INFO):
+        assert run_once(queue, journal, None, {"ping": _ok}) == "done"
+    assert "command_received command_id=c1 run_id=r1 kind=ping" in caplog.messages
+    finished = [m for m in caplog.messages if m.startswith("command_finished command_id=c1 run_id=r1 kind=ping status=ok")]
+    assert len(finished) == 1 and finished[0].split("seconds=")[1].isdigit()
+
+
+def test_a_repeated_command_logs_that_the_stored_answer_was_resent(journal, caplog):
+    queue = FakeQueue([_msg(), _msg(receipt="rc2")])
+    run_once(queue, journal, None, {"ping": _ok})
+    with caplog.at_level(logging.INFO):
+        assert run_once(queue, journal, None, {"ping": _ok}) == "replayed"
+    assert "command_replayed command_id=c1 run_id=r1 kind=ping" in caplog.messages
+
+
+def test_an_idle_agent_says_it_is_waiting_every_few_minutes(journal, caplog):
+    now, polls = [0.0], []
+
+    def stop():
+        polls.append(1)
+        now[0] += 100.0                                     # each empty poll takes 100 s on the fake clock
+        return len(polls) > 7
+
+    with caplog.at_level(logging.INFO):
+        run_forever(FakeQueue(), journal, None, {"ping": _ok}, stop=stop, sleep=lambda s: None, clock=lambda: now[0])
+    waiting = [m for m in caplog.messages if m.startswith("waiting_for_commands")]
+    # once at start, then every IDLE_LOG_S (300 s) without a command: 7 polls of 100 s = 700 s -> 2 more
+    assert waiting == ["waiting_for_commands commands_handled=0"] * 3
+
+
+# ---------- background job (agent 3.5.0): one batch between two looks at the queue ----------
+
+class WaitQueue(FakeQueue):
+    def __init__(self, messages=()):
+        super().__init__(list(messages))
+        self.waits: list[int] = []
+
+    def receive(self, wait_s):
+        self.waits.append(wait_s)
+        return super().receive(wait_s)
+
+
+def _loop(queue, journal, background, rounds):
+    turns = iter(range(rounds))
+    run_forever(queue, journal, None, {"ping": _ok}, stop=lambda: next(turns, None) is None, sleep=lambda s: None,
+                background=background)
+
+
+def test_background_work_runs_only_when_the_queue_is_empty_and_shortens_the_wait(journal):
+    steps, queue = [], WaitQueue([_msg()])
+    _loop(queue, journal, lambda: steps.append(len(queue.waits)) or len(steps) < 3, 5)
+    assert steps == [2, 3, 4, 5]                            # the command first, then one batch per empty look
+    assert queue.waits == [20, 20, 1, 1, 20]                # no work left to do: back to the long wait
+
+
+def test_background_fault_does_not_stop_the_agent(journal, caplog):
+    def broken():
+        raise OSError(SECRET)
+    queue = WaitQueue()
+    _loop(queue, journal, broken, 2)
+    assert queue.waits == [20, 20] and "background_failed code=OSError" in caplog.messages and SECRET not in caplog.text

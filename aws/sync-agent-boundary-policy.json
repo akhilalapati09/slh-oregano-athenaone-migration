@@ -24,6 +24,58 @@
         "arn:aws:s3:::slh-rpa-intg/migration/*/sync/*",
         "arn:aws:s3:::slh-rpa/migration/*/sync/*"
       ]
+    },
+    {
+      "Sid": "SyncAgentReadQueryPacks",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/*/query-packs/*",
+        "arn:aws:s3:::slh-rpa/migration/*/query-packs/*"
+      ]
+    },
+    {
+      "Sid": "OperatorReadClientFolder",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/*/*",
+        "arn:aws:s3:::slh-rpa/migration/*/*"
+      ]
+    },
+    {
+      "Sid": "OperatorPublishQueryPacks",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/*/query-packs/*",
+        "arn:aws:s3:::slh-rpa/migration/*/query-packs/*"
+      ]
+    },
+    {
+      "Sid": "OperatorListPacksAndReports",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg",
+        "arn:aws:s3:::slh-rpa"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "migration/*/query-packs/*",
+            "migration/*/sync/reports/*"
+          ]
+        }
+      }
     }
   ]
 }

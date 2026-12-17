@@ -24,6 +24,7 @@ from typing import Any, Protocol
 from oregon_sync.agent.journal import Journal
 from oregon_sync.agent.uploader import is_transient
 
+IDLE_LOG_S = 300
 _CAUSE = re.compile(r"[A-Za-z][A-Za-z0-9_.]{0,63}")   # an error code such as AccessDenied; never free text
 from oregon_sync.common import keys
 from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, decode_command, encode
@@ -31,6 +32,7 @@ from oregon_sync.common.protocol import KINDS, Command, ProtocolError, Result, d
 log = logging.getLogger(__name__)
 
 WAIT_S = 20
+BUSY_WAIT_S = 1                                       # between two batches of the background job
 MAX_BACKOFF_S = 300
 
 Handler = Callable[[Command, Any], Result]
@@ -176,11 +178,15 @@ def _handle(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Han
         command = decode_command(message.body)
     except ProtocolError as exc:
         return _reject(queue, message, exc)
+    ids = log_ids(command.command_id, command.run_id)
     journaled = journal.get(command.command_id)
     if journaled is not None:
         queue.send_result(journaled)
         queue.delete(message.receipt)
+        log.info("command_replayed %s kind=%s", ids, command.kind)     # already done once: the stored answer is sent again
         return "replayed"
+    log.info("command_received %s kind=%s", ids, command.kind)
+    started = time.monotonic()
     body = _execute(command, ctx, registry, queue, message.receipt, heartbeat_s, visibility_s)
     if body is None:
         queue.delete(message.receipt)
@@ -189,13 +195,21 @@ def _handle(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Han
     journal.put(command.command_id, body)
     queue.send_result(body)
     queue.delete(message.receipt)
+    log.info("command_finished %s kind=%s status=%s seconds=%d", ids, command.kind, _status(body),
+             round(time.monotonic() - started))
     return "done" if command.kind in registry else "rejected"
 
 
+def _status(body: str) -> str:
+    """ok / partial / failed of an encoded result (our own JSON), for the log."""
+    status = json.loads(body).get("status")
+    return status if status in ("ok", "partial", "failed") else "unknown"
+
+
 def run_once(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], heartbeat_s: float = 60,
-             visibility_s: int = 900) -> str:
+             visibility_s: int = 900, wait_s: int = WAIT_S) -> str:
     try:
-        messages = queue.receive(WAIT_S)
+        messages = queue.receive(wait_s)
         if not messages:
             return "idle"
         return _handle(queue, journal, ctx, registry, messages[0], heartbeat_s, visibility_s)
@@ -206,13 +220,31 @@ def run_once(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Ha
         return "transient"
 
 
+def _background(step: Callable[[], bool]) -> bool:
+    try:
+        return step()
+    except Exception as exc:  # noqa: BLE001 - e.g. a full disk: the agent must still answer commands; tried again later
+        log.error("background_failed code=%s", type(exc).__name__)
+        return False
+
+
 def run_forever(queue: Queue, journal: Journal, ctx: Any, registry: Mapping[str, Handler], stop: Callable[[], bool],
                 sleep: Callable[[float], None] = time.sleep,
-                jitter: Callable[[], float] = lambda: random.uniform(0, 1)) -> None:
-    consecutive = 0
+                jitter: Callable[[], float] = lambda: random.uniform(0, 1),
+                clock: Callable[[], float] = time.monotonic, background: Callable[[], bool] = lambda: False) -> None:
+    """background: does one piece of the saved job and says whether it did any; called only when no command is waiting."""
+    consecutive, handled, last_note, worked = 0, 0, clock(), False
+    log.info("waiting_for_commands commands_handled=%d", handled)
     while not stop():
-        if run_once(queue, journal, ctx, registry) == "transient":
+        outcome = run_once(queue, journal, ctx, registry, wait_s=BUSY_WAIT_S if worked else WAIT_S)
+        worked = outcome == "idle" and _background(background)
+        if outcome == "transient":
             consecutive += 1
             sleep(min(MAX_BACKOFF_S, 2**consecutive) + jitter())
         else:
             consecutive = 0
+        if outcome in ("done", "replayed", "rejected"):
+            handled, last_note = handled + 1, clock()
+        elif clock() - last_note >= IDLE_LOG_S:           # a sign of life while nothing arrives
+            log.info("waiting_for_commands commands_handled=%d", handled)
+            last_note = clock()

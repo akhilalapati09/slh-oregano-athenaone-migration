@@ -290,3 +290,98 @@ def test_gzip_output_is_deterministic(tmp_path):
         EhrSource(ce.Db("pw", FakeDb().connect)).extract(IDS, out, segments=("S01",))
     data = (a / "EHR_S01_problems.csv.gz").read_bytes()
     assert data == (b / "EHR_S01_problems.csv.gz").read_bytes() and data[:2] == b"\x1f\x8b"
+
+
+# ---------- report (run_report: one signed pack query, streamed to gzip CSV)
+class StreamCursor(RecordingCursor):
+    def execute(self, sql, params=None):
+        super().execute(sql, params)
+        self._left = list(self._rows)
+
+    def fetchmany(self, n):
+        out, self._left = self._left[:n], self._left[n:]
+        return out
+
+
+class StreamCon(RecordingCon):
+    def cursor(self): return StreamCursor(self)
+
+
+def stream_db(respond):
+    con = StreamCon(respond)
+    return ce.Db("pw-secret", connect=lambda *a: con), con
+
+
+def test_report_streams_rows_to_gzip_csv(tmp_path):
+    db, con = stream_db(lambda sql, p: (["ALLERGY_NAME", "PATIENTS"], [("Sulfa", 12), ("Penicillin", None)]))
+    out = tmp_path / "report.csv.gz"
+    assert EhrSource(db).report("SELECT 1 FROM DUAL", out, 10) == 2
+    assert gz_rows(out) == [["allergy_name", "PATIENTS"], ["Sulfa", "12"], ["Penicillin", ""]]
+    assert ("COMMIT", None) in con.log                  # the read-only transaction is ended
+
+
+def test_report_identifying_column_stops_before_any_row(tmp_path):
+    db, _ = stream_db(lambda sql, p: (["PID", "PATIENTS"], [(SECRET, 1)]))
+    out = tmp_path / "report.csv.gz"
+    with pytest.raises(EhrSourceError) as err:
+        EhrSource(db).report("SELECT 1 FROM DUAL", out, 10)
+    assert err.value.code == "REPORT_IDENTIFIES_PATIENTS" and not out.exists() and SECRET not in str(err.value)
+
+
+def test_report_over_max_rows_stops_and_removes_the_file(tmp_path):
+    db, _ = stream_db(lambda sql, p: (["N"], [(i,) for i in range(11)]))
+    out = tmp_path / "report.csv.gz"
+    with pytest.raises(EhrSourceError) as err:
+        EhrSource(db).report("SELECT 1 FROM DUAL", out, 10)
+    assert err.value.code == "REPORT_TOO_MANY_ROWS" and not out.exists()
+
+
+def test_report_database_error_is_coded_and_transient_kept_as_cause(tmp_path):
+    def respond(sql, p):
+        raise RuntimeError("ORA-03113: end-of-file on communication channel " + SECRET)
+    db, _ = stream_db(respond)
+    with pytest.raises(EhrSourceError) as err:
+        EhrSource(db).report("SELECT 1 FROM DUAL", tmp_path / "r.csv.gz", 10)
+    assert err.value.code == "EHR_REPORT_FAILED" and isinstance(err.value.__cause__, ce.Transient)
+    assert SECRET not in str(err.value)
+
+
+def test_report_refuses_a_network_path():
+    db, _ = stream_db(lambda sql, p: (["N"], []))
+    with pytest.raises(EhrSourceError) as err:
+        EhrSource(db).report("SELECT 1 FROM DUAL", Path("//server/share/r.csv.gz"), 10)
+    assert err.value.code == "OUT_DIR_NOT_LOCAL"
+
+
+# ---------- attached files (S11) and the client user list ----------
+
+
+def test_document_segment_s11_is_accepted_and_binds_the_user_list(tmp_path):
+    from ehr_bridge.tests.test_s11_attached_files import ListCon
+    seen: list = []
+    source = EhrSource(ce.Db("pw", connect=lambda *a: ListCon(seen)), user_pvids=("1000000000000001",))
+    rows = source.extract(IDS, tmp_path / "o", segments=ehr.DOCUMENT_SEGMENTS)
+    assert list(rows) == ["EHR_S11_attached_files"] and source.user_pvids == ("1000000000000001",)
+    assert seen[0][1]["ona_pvids"] == ["1000000000000001"] and "TABLE(:ona_pvids)" in seen[0][0]
+
+
+def test_without_a_user_list_the_runner_keeps_the_placeholder(tmp_path):
+    from ehr_bridge.tests.test_s11_attached_files import ListCon
+    seen: list = []
+    EhrSource(ce.Db("pw", connect=lambda *a: ListCon(seen))).extract(IDS, tmp_path / "o", segments=("S09",))
+    assert "ona_pvids" not in seen[0][1] and ce.ONA_PLACEHOLDER in seen[0][0]
+
+
+def test_user_list_loads_from_the_first_existing_file(tmp_path):
+    bundled, repo = tmp_path / "ref.csv", tmp_path / "repo.csv"
+    repo.write_text("PVID\n1000000000000002\n", encoding="utf-8")
+    assert ehr.load_user_pvids([bundled, repo]) == ("1000000000000002",)
+    assert ehr.load_user_pvids([bundled]) == ()
+    bundled.write_text("PVID,staff_name\n1,X\n", encoding="utf-8")
+    with pytest.raises(EhrSourceError) as err:
+        ehr.load_user_pvids([bundled, repo])
+    assert err.value.code == "USER_LIST_INVALID"
+
+
+def test_the_repo_user_list_is_found():
+    assert len(ehr.load_user_pvids()) == 400

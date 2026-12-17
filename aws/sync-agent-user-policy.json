@@ -29,9 +29,82 @@
         "s3:AbortMultipartUpload"
       ],
       "Resource": [
-        "arn:aws:s3:::slh-rpa-intg/migration/Oregano/sync/*",
-        "arn:aws:s3:::slh-rpa/migration/Oregano/sync/*"
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/sync/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregon/sync/*"
       ]
+    },
+    {
+      "Sid": "ReadQueryPacksOnly",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/query-packs/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregon/query-packs/*"
+      ]
+    },
+    {
+      "Sid": "OperatorSendCommands",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:SendMessage",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-commands"
+    },
+    {
+      "Sid": "OperatorReadResults",
+      "Effect": "Allow",
+      "Action": [
+        "sqs:ReceiveMessage",
+        "sqs:DeleteMessage",
+        "sqs:ChangeMessageVisibility",
+        "sqs:GetQueueAttributes"
+      ],
+      "Resource": "arn:aws:sqs:us-east-1:366218099789:slh-migration-oregano-sync-results"
+    },
+    {
+      "Sid": "OperatorReadClientFolder",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregon/*"
+      ]
+    },
+    {
+      "Sid": "OperatorPublishQueryPacks",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject",
+        "s3:GetObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg/migration/Oregon/query-packs/*",
+        "arn:aws:s3:::slh-rpa/migration/Oregon/query-packs/*"
+      ]
+    },
+    {
+      "Sid": "OperatorListPacksAndReports",
+      "Effect": "Allow",
+      "Action": [
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::slh-rpa-intg",
+        "arn:aws:s3:::slh-rpa"
+      ],
+      "Condition": {
+        "StringLike": {
+          "s3:prefix": [
+            "migration/Oregon/query-packs/*",
+            "migration/Oregon/sync/reports/*"
+          ]
+        }
+      }
     }
   ]
 }

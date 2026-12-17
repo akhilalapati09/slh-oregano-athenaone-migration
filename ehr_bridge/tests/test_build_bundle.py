@@ -22,7 +22,8 @@ def bundle(tmp_path_factory):
 def test_package_has_the_expected_layout(bundle):
     folder, _ = bundle
     for rel in ("README.md", "requirements.txt", "setup.cmd", "1_test_queries.cmd", "2_extract_by_person.cmd",
-                "3_extract_all_patients.cmd", "4_run_audits.cmd", "MANIFEST.txt", "app/segment_test.py",
+                "3_extract_all_patients.cmd", "4_run_audits.cmd", "5_test_file_access.cmd", "6_match_appointments.cmd",
+                "MANIFEST.txt", "app/segment_test.py",
                 "app/clinical_extract.py", "app/run_audit.py", "queries/4_ehr_audit/EHR_A6_history_sources.sql",
                 "queries/README_clinical_signoff.md", "queries/3_ehr_extract/EHR_S09_documents_index.sql",
                 "queries/3_ehr_extract_all_patients/EHR_S09_documents_index.sql",
@@ -69,3 +70,17 @@ def test_zip_mirrors_the_folder_and_holds_no_data_or_secrets(bundle):
         assert len(names) == sum(1 for p in folder.rglob("*") if p.is_file())
         assert not [n for n in names if re.search(r"\.(csv|xlsx|txt\.bak|env|pem|key)$|password|credential", n, re.I)]
         assert all(n.startswith("oregon_ehr_extract/") for n in names)
+
+
+def test_launchers_hold_no_control_characters_and_call_files_that_are_in_the_package(tmp_path):
+    """2026-11-25: the file access launcher was written with a form feed instead of a backslash-f and could not start."""
+    import re
+    folder, _ = bb.build(tmp_path)
+    seen = set()
+    for cmd in folder.glob("*.cmd"):
+        data = cmd.read_bytes()
+        assert not [b for b in data if b < 32 and b not in (9, 10, 13)], cmd.name
+        for script in re.findall(r"py app\\(\w+[.]py)", data.decode("utf-8")):
+            seen.add(script)
+            assert (folder / "app" / script).is_file(), (cmd.name, script)
+    assert {"file_access_test.py", "run_audit.py", "match_appointments.py"} <= seen

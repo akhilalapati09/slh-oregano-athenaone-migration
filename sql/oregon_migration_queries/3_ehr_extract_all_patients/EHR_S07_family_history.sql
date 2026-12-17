@@ -37,7 +37,7 @@ fhx AS (
          CASE WHEN pr.STOPDATE <= SYSDATE THEN '(inactive) ' END || 'Family history of ' || pr.DESCRIPTION, pr.ONSETDATE
     FROM ML.PROBLEM pr
    WHERE pr.PID IN (SELECT PID FROM pat)
-     AND pr.QUALIFIER = 'FH OF'
+     AND UPPER(TRIM(pr.QUALIFIER)) = 'FH OF'
      AND pr.XID = 1e35 AND pr.CHANGE NOT IN (10, 11, 12)
      AND NVL(pr.STOPREASON, '-') NOT IN ('E', 'T'))
 SELECT /*csv*/

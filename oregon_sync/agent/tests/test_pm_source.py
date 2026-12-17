@@ -479,3 +479,124 @@ def test_csv_text_is_utf8(tmp_path):
     src, _ = _source(respond)
     src.extract_reference(tmp_path)
     assert gzip.decompress((tmp_path / "Language.csv.gz").read_bytes()).endswith("Zoë\n".encode("utf-8"))
+
+
+# ---------- report: one signed-pack query (2.4.0) ----------
+
+REPORT_SQL = "SELECT c.name AS column_name, COUNT(*) AS n FROM sys.columns c GROUP BY c.name"
+
+
+def test_report_streams_a_gzip_csv_after_the_session_settings(tmp_path):
+    source, conn = _source(lambda sql, params: (("column_name", "n"), [("Attachment", 1), ("Description", None)]))
+    out = tmp_path / "report.csv.gz"
+    assert source.report(REPORT_SQL, out, 10) == 2
+    assert _read_gz(out) == [["column_name", "n"], ["Attachment", "1"], ["Description", "\\N"]]
+    calls = conn.cursor_obj.calls
+    assert [c[0] for c in calls[:3]] == list(pm.SESSION_SQL) and calls[3] == (REPORT_SQL, None)
+    assert conn.closed and conn.cursor_obj.closed
+
+
+def test_report_refuses_identifying_columns_before_any_row(tmp_path):
+    source, _ = _source(lambda sql, params: (("PatientProfileId", "n"), [(1, SECRET)]))
+    out = tmp_path / "report.csv.gz"
+    with pytest.raises(PmSourceError) as err:
+        source.report(REPORT_SQL, out, 10)
+    assert err.value.code == "REPORT_IDENTIFIES_PATIENTS" and not out.exists()
+    assert not list(tmp_path.iterdir())
+
+
+def test_report_refuses_more_rows_than_allowed(tmp_path):
+    source, _ = _source(lambda sql, params: (("n",), [(i,) for i in range(3)]))
+    with pytest.raises(PmSourceError) as err:
+        source.report(REPORT_SQL, tmp_path / "report.csv.gz", 2)
+    assert err.value.code == "REPORT_TOO_MANY_ROWS" and not list(tmp_path.iterdir())
+
+
+def test_report_database_fault_hides_driver_text(tmp_path):
+    def boom(sql, params):
+        raise RuntimeError(f"driver says {SECRET}")
+    source, _ = _source(boom)
+    with pytest.raises(PmSourceError) as err:
+        source.report(REPORT_SQL, tmp_path / "report.csv.gz", 10)
+    assert err.value.code == "PM_REPORT_FAILED" and SECRET not in str(err.value) and not list(tmp_path.iterdir())
+
+
+# ---------- PM attached files (mapping sheet #8: move the files held in the PM database, as they are) ----------
+
+def _files_responder(rows, blobs):
+    def answer(sql, params):
+        if sql.startswith("SET "):
+            return None, []
+        if "DATALENGTH" in sql:
+            assert set(params) <= {"P1", "P2", "P3"}
+            return [c for c in pm.PM_FILE_COLUMNS], [r for r in rows if r[1] in params]
+        if sql == pm.PM_FILE_DATA_SQL:
+            return ("Data",), [(blobs[params[0]],)]
+        raise AssertionError(sql)
+    return answer
+
+
+FILE_ROWS = [
+    (11, "P1", "Doe", "Jo", "", "F", dt.datetime(1980, 2, 2), "scan.tif", "Scan", dt.datetime(2015, 3, 4, 9, 5), 4, 1),
+    (12, "P1", "Doe", "Jo", "", "F", dt.datetime(1980, 2, 2), "big.pdf", "Scan", dt.datetime(2016, 1, 1, 0, 0), 999, 1),
+    (13, "P2", "Roe", "Al", "B", "M", None, "note.msg", None, None, 0, 0),
+]
+
+
+def test_files_lists_the_patients_files_then_reads_each_file_in_one_session():
+    source, conn = _source(_files_responder(FILE_ROWS, {11: b"II*\x00"}))
+    got = list(source.iter_files(["P1", "P2"], max_bytes=100))
+    assert [(f.attachment_id, f.patient_id, f.name, data) for f, data in got] == [
+        (11, "P1", "scan.tif", b"II*\x00"), (12, "P1", "big.pdf", None), (13, "P2", "note.msg", None)]
+    first = got[0][0]
+    assert (first.dob, first.created, first.bytes, first.included) == ("02/02/1980", "03/04/2015 09:05", 4, True)
+    assert got[2][0].included is False and got[2][0].dob == "" and got[2][0].created == ""
+    sqls = [c[0] for c in conn.cursor_obj.calls]
+    assert sqls[:len(pm.SESSION_SQL)] == list(pm.SESSION_SQL) and pm.TEXTSIZE_SQL in sqls
+    assert sqls.count(pm.PM_FILE_DATA_SQL) == 1                    # too big (12) and empty (13) are never read
+    assert conn.closed
+
+
+def test_files_sql_binds_the_ids_and_never_writes_them_into_the_text():
+    sql = pm.pm_files_sql(3)
+    assert sql.count(pm.PARAM_MARKER) == 3 and "%" not in sql.replace(pm.PARAM_MARKER, "")
+    assert "[dbo].[PatientProfileAttachment]" in sql
+    assert "[Data]" not in sql.split("FROM")[0].replace("DATALENGTH(a.[Data])", "")     # sized, never read in the list
+
+
+def test_files_database_fault_hides_driver_text():
+    def boom(sql, params):
+        if sql.startswith("SET "):
+            return None, []
+        raise RuntimeError(f"driver says {SECRET}")
+    source, _ = _source(boom)
+    with pytest.raises(PmSourceError) as err:
+        list(source.iter_files(["P1"], max_bytes=100))
+    assert err.value.code == "PM_FILES_FAILED" and SECRET not in str(err.value)
+
+
+# ---------- extract_query: one signed patient-level extract (run_extract, 3.0.0) ----------
+
+def test_extract_query_writes_every_row_with_null_as_empty_and_patient_columns_allowed(tmp_path):
+    rows = [(SECRET, None, 7), ("Doe", "", Decimal("1.5"))]
+    source, conn = _source(lambda sql, params: (("Last Name", "Notes", "n"), rows))
+    out = tmp_path / "extract.csv.gz"
+    assert source.extract_query(REPORT_SQL, out, 10) == 2
+    assert _read_gz(out) == [["Last Name", "Notes", "n"], [SECRET, "", "7"], ["Doe", "", "1.5"]]
+    assert [c[0] for c in conn.cursor_obj.calls[:3]] == list(pm.SESSION_SQL)
+
+
+def test_extract_query_refuses_more_rows_than_allowed_and_leaves_no_file(tmp_path):
+    source, _ = _source(lambda sql, params: (("n",), [(i,) for i in range(3)]))
+    with pytest.raises(PmSourceError) as err:
+        source.extract_query(REPORT_SQL, tmp_path / "extract.csv.gz", 2)
+    assert err.value.code == "EXTRACT_TOO_MANY_ROWS" and not list(tmp_path.iterdir())
+
+
+def test_extract_query_fault_hides_driver_text(tmp_path):
+    def boom(sql, params):
+        raise RuntimeError(f"driver says {SECRET}")
+    source, _ = _source(boom)
+    with pytest.raises(PmSourceError) as err:
+        source.extract_query(REPORT_SQL, tmp_path / "extract.csv.gz", 10)
+    assert err.value.code == "PM_EXTRACT_QUERY_FAILED" and SECRET not in str(err.value)

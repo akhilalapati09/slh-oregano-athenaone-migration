@@ -17,6 +17,7 @@ SET NOCOUNT ON;
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;   -- reporting read; never blocks live PM users
 
 DECLARE @RecordCategory varchar(50) = 'Legacy Patient ID';  -- athena Record Number Category name/ID (same in all 3 files)
+DECLARE @CutoffDate date = '2026-11-30';   -- migration cutoff: patients registered in PM on or before this day (whole day)
 
 SELECT
   CAST(NULL AS varchar(12))                                              AS [Patient ID],
@@ -36,13 +37,17 @@ SELECT
   LTRIM(RTRIM(pp.State))                                                 AS [State or Province],
   LTRIM(RTRIM(pp.Zip))                                                   AS [Zip Code],
   LTRIM(RTRIM(pp.Country))                                               AS [Country],
-  ph.home                                                                AS [Home Phone],
+  -- phones, rule A (ONA lead 12/11): Mobile = PM home (else cell, else another number); Home = PM cell, else another
+  -- non-work number; Work stays Work
+  CASE WHEN ph.home IS NOT NULL THEN COALESCE(ph.mobile, ph.other) WHEN ph.mobile IS NOT NULL THEN ph.other END AS [Home Phone],
   ph.work                                                                AS [Work Phone],
-  ph.mobile                                                              AS [Mobile Phone],
+  COALESCE(ph.home, ph.mobile, ph.other)                                 AS [Mobile Phone],
   CASE WHEN cb.Description LIKE '%Portal%'                                THEN 'Portal'
-       WHEN cb.Description LIKE '%Cell%' OR cb.Description LIKE '%Mobile%' THEN 'Mobile Phone'
+       -- preference follows the number (rule A, user 12/11)
+       WHEN cb.Description LIKE '%Cell%' OR cb.Description LIKE '%Mobile%'
+         THEN CASE WHEN ph.home IS NOT NULL AND ph.mobile IS NOT NULL THEN 'Home Phone' ELSE 'Mobile Phone' END
        WHEN cb.Description LIKE '%Work%'                                  THEN 'Work Phone'
-       WHEN cb.Description LIKE '%Home%' OR cb.Description = 'Phone'      THEN 'Home Phone'
+       WHEN cb.Description LIKE '%Home%' OR cb.Description = 'Phone' THEN 'Mobile Phone'
        WHEN cb.Description LIKE '%Mail%' AND cb.Description NOT LIKE '%E%mail%' THEN 'Mail' END AS [Contact Preference],
   CAST(NULL AS varchar(1))                                               AS [Provider Group],  -- set in import params
   CASE WHEN so.Description IN ('Something else, please describe', 'Bisexual', 'Lesbian, gay or homosexual',
@@ -54,7 +59,8 @@ SELECT
                                'Additional gender category / other, please specify', 'Choose not to disclose', 'Unknown')
        THEN gi.Description END                                           AS [Gender Identity],
   CAST(NULL AS varchar(1))                                               AS [Assigned Sex at Birth],
-  LEFT(LTRIM(RTRIM(pp.Nickname)), 35)                                    AS [First Name Used],
+  CASE WHEN UPPER(LTRIM(RTRIM(pp.Nickname))) = UPPER(LTRIM(RTRIM(pp.First))) THEN NULL   -- ONA lead 12/09: same as
+       ELSE LEFT(LTRIM(RTRIM(pp.Nickname)), 35) END                    AS [First Name Used], -- first name -> blank
   CASE WHEN pn.Description LIKE 'he/him%'    THEN 'he/him'
        WHEN pn.Description LIKE 'she/her%'   THEN 'she/her'
        WHEN pn.Description LIKE 'they/them%' THEN 'they/them' END        AS [Preferred Pronouns],
@@ -143,7 +149,7 @@ SELECT
   COALESCE(ecph.home, ecph.work, ecph.anyphone)                          AS [Emergency Contact Phone],
   ecph.mobile                                                            AS [Emergency Contact Mobile Phone],
   LEFT(LTRIM(RTRIM(pp.EMailAddress)), 50)                                AS [Email],
-  LEFT(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(CAST(pp.ProfileNotes AS varchar(max)),
+  LEFT(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(CAST(pp.AlertNotes AS varchar(max)),
        CHAR(13), ' '), CHAR(10), ' '), CHAR(9), ' '))), 4000)            AS [Notes],
   CONVERT(varchar(10), pp.DeathDate, 101)                                AS [Deceased Date],
   CAST(NULL AS varchar(1))                                               AS [Homebound],
@@ -187,24 +193,48 @@ OUTER APPLY (SELECT MAX(CASE WHEN x.rn = 1 THEN x.d END) AS r1,
 OUTER APPLY (SELECT TOP 1 m.Description AS e1
                FROM dbo.PatientEthnicity pe JOIN dbo.MedLists m ON m.MedListsId = pe.PatientEthnicityMid
               WHERE pe.PatientProfileId = pp.PatientProfileId ORDER BY pe.PatientEthnicityId) et
+/* Contacts (P8/P9 live PM 12/11): PM never sets IsGuardian / IsEmergencyContact; Type 5 = personal contacts (2/3/4 are
+   provider links). Guardian: flagged, labelled Guardian, or a Parent / Mother / Father of a minor (under 18 on the cutoff).
+   Emergency contact: the first named Type 5 contact (a 'Y' flag first), not the patient themself; a 'N' flag is skipped. */
 OUTER APPLY (SELECT TOP 1 pc.* FROM dbo.PatientRelationship r
                JOIN dbo.PatientContacts pc ON pc.PatientContactsId = r.RelatedPartyId
-              WHERE r.PatientProfileId = pp.PatientProfileId AND r.Type = 5 AND r.IsGuardian = 'Y'
-              ORDER BY r.ListOrder, r.PatientRelationshipId DESC) gd
+               LEFT JOIN dbo.MedLists gdl ON gdl.MedListsId = r.RelationshipTypeMId
+              WHERE r.PatientProfileId = pp.PatientProfileId AND r.Type = 5
+                AND (r.IsGuardian = 'Y' OR gdl.Description LIKE '%Guardian%'
+                     OR (pp.Birthdate > DATEADD(year, -18, @CutoffDate)
+                         AND (gdl.Description LIKE '%Parent%' OR gdl.Description LIKE '%Mother%' OR gdl.Description LIKE '%Father%')))
+                AND ISNULL(r.IsGuardian, '') <> 'N'
+              ORDER BY CASE WHEN r.IsGuardian = 'Y' THEN 0 ELSE 1 END, r.ListOrder, r.PatientRelationshipId DESC) gd
 OUTER APPLY (SELECT TOP 1 pc.*, r.RelationshipTypeMId FROM dbo.PatientRelationship r
                JOIN dbo.PatientContacts pc ON pc.PatientContactsId = r.RelatedPartyId
-              WHERE r.PatientProfileId = pp.PatientProfileId AND r.Type = 5 AND r.IsEmergencyContact = 'Y'
-              ORDER BY r.ListOrder, r.PatientRelationshipId DESC) ec
+               LEFT JOIN dbo.MedLists ecl ON ecl.MedListsId = r.RelationshipTypeMId
+              WHERE r.PatientProfileId = pp.PatientProfileId AND r.Type = 5 AND ISNULL(r.IsEmergencyContact, '') <> 'N'
+                AND ISNULL(ecl.Description, '') <> 'Patient'
+                AND NULLIF(LTRIM(RTRIM(CONCAT(pc.First, pc.Last))), '') IS NOT NULL
+              ORDER BY CASE WHEN r.IsEmergencyContact = 'Y' THEN 0 ELSE 1 END, r.ListOrder, r.PatientRelationshipId DESC) ec
 LEFT JOIN dbo.MedLists ecr ON ecr.MedListsId = ec.RelationshipTypeMId
 /* Phone normalisation (same block per person): strip punctuation, drop leading 1, keep only 7/10 digits. */
-OUTER APPLY (SELECT MAX(CASE WHEN v.t LIKE 'Home%' THEN c.d END) AS home,
-                    MAX(CASE WHEN v.t LIKE 'Work%' OR v.t LIKE 'Business%' OR v.t LIKE 'Office%' THEN c.d END) AS work,
-                    MAX(CASE WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN c.d END) AS mobile
-               FROM (VALUES (pp.Phone1, pp.Phone1Type), (pp.Phone2, pp.Phone2Type), (pp.Phone3, pp.Phone3Type)) v(p, t)
-              CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(v.p, '(', ''), ')', ''), '-', ''),
-                                  ' ', ''), '.', ''), '+', '') AS r) a
-              CROSS APPLY (SELECT CASE WHEN LEN(a.r) = 11 AND LEFT(a.r, 1) = '1' THEN SUBSTRING(a.r, 2, 10) ELSE a.r END AS r) b
-              CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c) ph
+OUTER APPLY (  -- first valid number per kind (slot order); 'other' = first untyped / message / second home number
+  SELECT MAX(CASE WHEN o.k = 'home' AND o.rk = 1 THEN o.d END) AS home,
+         MAX(CASE WHEN o.k = 'work' AND o.rk = 1 THEN o.d END) AS work,
+         MAX(CASE WHEN o.k = 'mobile' AND o.rk = 1 THEN o.d END) AS mobile,
+         MAX(CASE WHEN o.oth = 1 AND o.ro = 1 THEN o.d END) AS other
+    FROM (SELECT z.*, ROW_NUMBER() OVER (PARTITION BY z.oth ORDER BY z.n) AS ro
+            FROM (SELECT y.*, CASE WHEN y.d IS NOT NULL AND (y.k IS NULL OR (y.k = 'home' AND y.rk > 1)) THEN 1 ELSE 0 END AS oth
+                    FROM (SELECT v.n, k.k, c.d,
+                                 ROW_NUMBER() OVER (PARTITION BY k.k ORDER BY CASE WHEN c.d IS NULL THEN 1 ELSE 0 END, v.n) AS rk
+                            FROM (VALUES (1, pp.Phone1, pp.Phone1Type), (2, pp.Phone2, pp.Phone2Type),
+                                         (3, pp.Phone3, pp.Phone3Type)) v(n, p, t)
+                           CROSS APPLY (SELECT CASE WHEN v.t LIKE 'Home%' THEN 'home'
+                                                    WHEN v.t LIKE 'Work%' OR v.t LIKE 'Business%' OR v.t LIKE 'Office%' THEN 'work'
+                                                    WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN 'mobile'
+                                                    WHEN ISNULL(v.t, '') LIKE 'Fax%' THEN 'fax' END AS k) k
+                           CROSS APPLY (SELECT REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(v.p, '(', ''), ')', ''), '-', ''),
+                                               ' ', ''), '.', ''), '+', '') AS r) a
+                           CROSS APPLY (SELECT CASE WHEN LEN(a.r) = 11 AND LEFT(a.r, 1) = '1' THEN SUBSTRING(a.r, 2, 10)
+                                                    ELSE a.r END AS r) b
+                           CROSS APPLY (SELECT CASE WHEN LEN(b.r) IN (7, 10) AND b.r NOT LIKE '%[^0-9]%' THEN b.r END AS d) c
+                         ) y) z) o) ph
 OUTER APPLY (SELECT MAX(CASE WHEN v.t LIKE 'Home%' THEN c.d END) AS home,
                     MAX(CASE WHEN v.t LIKE 'Cell%' OR v.t LIKE 'Mobile%' THEN c.d END) AS mobile,
                     MAX(CASE WHEN ISNULL(v.t, '') NOT LIKE 'Fax%' THEN c.d END) AS anyphone
@@ -233,4 +263,5 @@ WHERE ISNULL(st.Description, '') NOT LIKE 'Obsolete%'
   -- athena requires last name, first name and DOB: patients without them are not migrated
   AND NULLIF(LTRIM(RTRIM(pp.Last)), '') IS NOT NULL AND NULLIF(LTRIM(RTRIM(pp.First)), '') IS NOT NULL
   AND pp.Birthdate IS NOT NULL
+  AND pp.Created < DATEADD(day, 1, @CutoffDate)
 ORDER BY pp.PatientProfileId;

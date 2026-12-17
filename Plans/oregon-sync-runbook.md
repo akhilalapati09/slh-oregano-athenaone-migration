@@ -12,8 +12,8 @@ For the developer/operator at our company who deploys and runs the sync applicat
 > data, the `.env.config` file, access keys or passwords.
 
 **Storage (changed 2026-11-24).** Data lives in `slh-rpa-intg` (testing) and `slh-rpa` (production), in the client folder
-`migration/Oregano/` (`sync/`, `extracts/`, `athena-loads/`, `inbound/`). Wherever this runbook writes `oregano/...` as an S3
-path, read `migration/Oregano/...`; resource names (stack, queues, table) keep `oregano`. The old bucket
+`migration/Oregon/` (`sync/`, `extracts/`, `athena-loads/`, `inbound/`). Wherever this runbook writes `oregano/...` as an S3
+path, read `migration/Oregon/...`; resource names (stack, queues, table) keep `oregano`. The old bucket
 `slh-migration-files-<account>-us-east-1` is kept but no longer written. Settings: `aws/monitor/storage.json` (ETL and
 monitor), `deploy.ps1 -Bucket/-S3Folder` (sync stack; `-S3Folder` on `-Action deploy` gives the box access to the folder
 in both buckets), `client` + `bucket` in the agent's `agent_config.json`. **Go-live = testing bucket -> production bucket:**
@@ -280,7 +280,8 @@ restarts from its start (restart-safe, but slow).
    package missing, `PM_TLS_UNAVAILABLE`) every check line carries that code. Exit code 0 = all PASS, 1 = a check
    failed, 2 = config/secrets error. Every line must say PASS before step 7.
 7. Double-click **`3_install_task.cmd`**: registers the per-user scheduled task **"Oregon Sync Agent"** (logon trigger,
-   `pythonw -m oregon_sync.agent.main run`, working folder = the bundle) via `schtasks /Create /XML`; if Task Scheduler
+   `pythonw -m oregon_sync.agent.launcher` - the launcher starts `-m oregon_sync.agent.main run` from the current version,
+   see 11.9 - working folder = the bundle) via `schtasks /Create /XML`; if Task Scheduler
    refuses, adds the HKCU Run value `OregonSyncAgent`. It prints which one it used. **Neither has been tried on the client
    machine.** Start now: `schtasks /Run /TN "Oregon Sync Agent"` (task) or sign out and in (Run entry).
 8. Confirm it runs: `%LOCALAPPDATA%\oregon_sync\agent.log` has `agent_started client=oregano`.
@@ -790,6 +791,191 @@ Agent start: `Agent not started: <CODE> <key>` (exit 2), `agent_not_started code
 
 ---
 
+### 11.6 Report queries through the agent (signed query packs, `run_report`)
+
+Runs the counts-only report and audit queries (`sql/oregon_migration_queries/4_ehr_audit`, `5_ehr_reports`) on ONA0067
+without RDP. EHR (Oracle) only for now; PM queries and patient-level queries (example rows, PM_E03, A3 / A5 lists) stay
+manual on the box.
+
+How it is protected: the agent runs only queries from a pack signed with our key (HMAC-SHA256), checks each file's SHA-256
+and that it is exactly one SELECT / WITH statement, logs in read-only, refuses an output column that identifies a patient
+(PID, MRN, DOB, names, SDID ...) or more than 200,000 rows, and runs `after_hours` queries only in its window. The agent can
+read `query-packs/` but not write it; reports go to `sync/reports/<pack>/<report>/<command_id>.csv.gz`.
+
+Once:
+1. AWS (done 2026-11-27): agent user policy + boundary allow `s3:GetObject` on `migration/*/query-packs/*`.
+2. Our machine: `py -m oregon_sync.tools.query_pack_tool make-key` (writes `%USERPROFILE%\.oregon_sync\query_pack.key`).
+3. ONA0067 (RDP): install the agent package of 2026-11-27 or later; add `QUERY_PACK_KEY=<the key>` to
+   `%LOCALAPPDATA%\oregon_sync\.env.config` (typed in the RDP session, never emailed); `2_check.cmd`; `3_install_task.cmd`.
+4. Tell the client the agent will run the named report queries after hours, and send the change list of each pack.
+
+Each time queries are added or changed - **query console** (desktop window, same steps without typing commands):
+double-click `Query console.cmd` in the App folder (or `py -m oregon_sync.tools.query_console`). For a Start menu entry
+with its logo that can be pinned to the taskbar: `py -m oregon_sync.tools.make_console_shortcut` once, then Start >
+"Oregon Query Console" > right-click > Pin to taskbar. Pipeline strip
+1 Queries (built-in SQL editor, live read-only check, `+ New report` takes the next free Q id) > 2 Build (next version
+suggested; click "Runs" to make a query daytime) > 3 Publish (to the bucket picked at the top) > 4 Run (pick several reports;
+they run one after another, each failure reported on its own) > 5 Results (CSV list with row counts, Open CSV / folder).
+Ping / Deep check light at the top. Profile + bucket are remembered in `%USERPROFILE%\.oregon_sync\query_console.json`; a
+history of what was sent (no data) in `query_console_history.jsonl` next to it. Publish and Run ask for confirmation.
+
+Same steps from the command line:
+```
+py -m oregon_sync.tools.query_pack_tool build --version 20261127.1 --daytime A0,A1,A4     # prints the change list
+py -m oregon_sync.tools.query_pack_tool publish --version 20261127.1 [--profile <admin profile>]
+py -m oregon_sync.tools.query_pack_tool run --report Q5 [--pack 20261127.1] [--wait 3600]  # CSV -> query_results/<date>/
+```
+Report ids: `Q1`-`Q5`, `E1`, `E2`, audits `A1`, `A2`, `A9`, or `A12C` style when a file holds several queries (A0A-A0E ...).
+Agent refusals (`run` prints them): `OUTSIDE_WINDOW`, `PACK_NOT_CONFIGURED` (no key on the box), `PACK_NOT_FOUND`,
+`PACK_SIGNATURE_INVALID` (wrong key or tampered), `PACK_FILE_CHANGED`, `REPORT_NOT_IN_PACK`, `QUERY_NOT_READ_ONLY`,
+`REPORT_IDENTIFIES_PATIENTS`, `REPORT_TOO_MANY_ROWS`, `QUERY_FAILED`. If `run` times out the command stays queued; the
+agent may be stopped or the query still running.
+
+
+**Is the agent running?**
+- On ONA0067: the tray icon next to the clock (green waiting, blue running a command, amber last command failed, red AWS not
+  reachable, grey starting / stopping; hover for details; right-click: Open log folder, Stop agent). No icon = not running.
+- From our machine: `py -m oregon_sync.tools.query_pack_tool health [--deep] [--profile slh-oregano-agent]` sends `ping`
+  and prints version, uptime, free disk, window, pack key and (with `--deep`) EHR and PM checks; "NOT ANSWERING" within 90 s
+  means stopped, signed out or restarted. One AWS user does both sides: `slh-migration-oregano-sync-agent`
+  (policy `aws/sync-agent-user-policy.json` = agent + our operator rights; boundary `aws/sync-agent-boundary-policy.json`),
+  configured here as profile `slh-oregano-agent`.
+- The agent runs only while its Windows session exists: after logging on, close the RDP window (disconnect), do not sign out.
+
+### 11.7 Stage 2 clinical extract without the controller (`clinical_extract_tool`)
+
+The controller service is not deployed, so Stage 2 sends the agent's existing `extract_ehr` command straight from this PC:
+
+```
+py -m oregon_sync.tools.clinical_extract_tool plan   --run-id clin20261202 --crn <Run18>\clientrecordnumber.csv [--batch-size 500] [--limit 50]
+py -m oregon_sync.tools.clinical_extract_tool send   --run-id clin20261202 [--max-batches N] [--wait 3600]
+py -m oregon_sync.tools.clinical_extract_tool status --run-id clin20261202
+py -m oregon_sync.tools.clinical_extract_tool retry  --run-id clin20261202
+py -m oregon_sync.tools.clinical_extract_tool fetch  --run-id clin20261202 --out <secure work folder>
+```
+
+- Patients = the `Legacy Patient ID` rows of the Stage 1 Clientrecordnumber file; one batch = up to 500 PM ids; S00-S08.
+- Batches run one at a time inside the agent's night window; OUTSIDE_WINDOW stops the send and leaves the batch pending.
+  A batch with no answer within `--wait` stays `waiting`; the next `send` collects it first (never sent twice).
+- The ledger (`%USERPROFILE%\.oregon_sync\extracts\<run>\ledger.json`) holds the PM ids and S3 keys - it stays on this PC.
+- `fetch` needs the IAM statement `OperatorReadClientFolder` (read `migration/Oregon/*` in both buckets) from `aws/sync-agent-user-policy.json`.
+  Files are verified by SHA-256 against what the agent reported.
+- The fetched files and the athena files built from them are PHI: secure work folder only, never Drive or email; delete the
+  local copies after the athena Preview upload.
+
+### 11.8 Agent time limits (`COMMAND_TIMEOUT`)
+
+Every EHR command runs under limits set by its kind (`handlers.Limits`); the timeout applies to each database round trip,
+the budget to the whole command, and no call may run past the budget:
+
+| Command | Call timeout | Attempts (transient faults) | Total budget |
+|---|---|---|---|
+| `extract_ehr` (one batch, ~20 s normally) | 5 min | 2 | 30 min |
+| `run_report`, light (default) / `snapshot_ehr_mark` / `changed_ehr` | 5 min | 2 | 10 min |
+| `run_report`, query marked `heavy` in the pack | 30 min | 1 | 45 min |
+| `ping deep=true` | 1 min | 1 | 2 min |
+
+- A time limit answers `failed` with `error_code=COMMAND_TIMEOUT` and deletes the command - it is not retried (the same
+  query would time out again). An extract also stops its remaining queries and lists `failed_queries` in `data`.
+- `QUERY_FAILED` from an extract now lists `failed_queries` too.
+- Heavy reports: `query_pack_tool build` marks `DEFAULT_HEAVY` (A2, A3, A5, A7, A8, A10, A11, Q5 - full passes over
+  DOCUMENT / MEDICATE / PROBLEM / observations) unless `--heavy` is given. The `heavy` key is written only when true, so a
+  pack without heavy queries still reads on an agent older than these limits; a pack with one needs the new agent.
+- Manual runs of `ehr_bridge/clinical_extract.py` keep the 60 min call timeout and 4 attempts.
+- A report that keeps hitting `COMMAND_TIMEOUT` as a light query: rebuild the pack with it in `--heavy`, or run it in
+  SQL Developer.
+
+### 11.9 Agent updates from S3 (`agent_release_tool`, `update_agent`)
+
+New agent code reaches ONA0067 without RDP: we build a signed release, publish it to S3 and send `update_agent`; the agent
+installs it next to the running version, checks it, answers, and restarts on it. The launcher rolls back if it does not start.
+
+Versions - one number, semantic `MAJOR.MINOR.PATCH`, in `oregon_sync/agent/version.py` (`AGENT_VERSION`):
+
+| Change | Bump | `build --bump` | Example |
+|---|---|---|---|
+| Feature addition (new extract, new command, new capability) | MAJOR | `feature` | 2.4.1 -> 3.0.0 |
+| Minor enhancement (better message, new option, tuning) | MINOR | `enhancement` | 2.4.1 -> 2.5.0 |
+| Bug fix | PATCH | `fix` | 2.4.1 -> 2.4.2 |
+
+- The release version is the agent version (no separate numbers). The installed agent before self-update is "1"; this
+  package (documents + self-update + time limits) is **2.0.0**. Query packs keep their own `YYYYMMDD.N`.
+- Shown everywhere: `agent.log` (`agent_started ... version=2.0.0 release=root`), tray tooltip (`Oregon Sync Agent v2.0.0`),
+  `ping` (`data.agent_version`; `data.release` = the folder: `root` or the release), `health` (`agent 2.0.0 (release
+  folder: root)`), `launcher.log` (`launcher_started root_version=2.0.0 current=root`), the bundle README and MANIFEST.txt.
+- History: `oregon_sync/agent/CHANGELOG.md`, newest first. `build --bump ... --note "one line" --details-file notes.md`
+  adds `## <version> - <date> - <bump>`, the note, then the details (markdown: `### Added / Changed / Fixed / Removed /
+  ETL builder / Deploy / Verified`, no `#` / `##` lines). Write the details for every release - what changed, the
+  before / after, deploy steps and what was verified. `build --bump` also rewrites `version.py`; commit both with the
+  release.
+- Order is numeric (2.10.0 > 2.9.3). The agent refuses anything not newer than what it runs (`VERSION_NOT_NEWER`): a
+  release folder runs its folder name, the root bundle its own `AGENT_VERSION`.
+
+How it is protected and what can go wrong:
+- The release (`agent.zip` = the `build_agent_bundle` zip, `release.json`, `release.sig`) is signed with the query pack key
+  (HMAC-SHA256 over `agent-release\n` + `release.json`: a query pack signature can never pass as a release). The agent
+  verifies the signature before it downloads the zip, then the zip SHA-256 and size, then every extracted file against the
+  manifest (zip members must sit under `oregon_sync_agent/`; `..`, absolute paths, drives, extra or missing files refused).
+- A version is immutable (build and publish refuse an existing one; build also refuses one older than a release already in
+  `dist/agent_releases`), and the bundle's `version.py` must name the version being built.
+- S3: `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/` - under `query-packs/`, so **no IAM change is
+  needed**: the user's existing grants already allow PutObject + ListBucket there (publish, and its immutability check) and
+  the agent's GetObject on `query-packs/*` (download). `agent-releases` (and a semver) is never a pack version, so
+  `run_report` can never read a release as a pack.
+- Install: `C:\oregon_sync_agent\versions\<version>\` (e.g. `versions\2.0.1\`) + a copy of the running `agent_config.json`;
+  `pip install --user -r requirements.txt` only if `requirements.txt` changed (15 min limit); then
+  `python -m oregon_sync.agent.main selfcheck` in the new folder (imports, config, secrets, runtime wiring; 3 min limit).
+  Only then `current.json` (`{"current": <new>, "previous": <old or null = root bundle>}`) is switched atomically.
+- The agent sends the `update_agent` result (journaled first, so a redelivery is answered, not re-run), stops
+  (`agent_stopped reason=UPDATE`, exit code 3), and the launcher starts the new version. No `agent.started` marker within
+  180 s, or an exit before it = `update_rolled_back` in `%LOCALAPPDATA%\oregon_sync\launcher.log`: `current.json` goes back
+  to the previous version and that one is started. The root bundle folder is never changed by an update.
+- Not undone by a rollback: packages pip installed into the user profile (shared by all versions).
+- Settings after an update live in `versions\<current>\agent_config.json` (`2_check.cmd` checks the current version).
+
+Once - RDP to ONA0067 (the updater itself has to arrive the old way; this installs 2.0.0 as the root bundle):
+1. AWS: nothing to change (see S3 above).
+2. Build the bundle (`py -m oregon_sync.build_agent_bundle`; README first line `Agent version 2.0.0`), copy the zip,
+   `4_stop.cmd`, unpack over `C:\oregon_sync_agent` (keep `agent_config.json`), `setup.cmd` only if `requirements.txt`
+   changed.
+3. Run **`3_install_task.cmd` again**: the task (and the Run-key fallback) now starts `pythonw -m oregon_sync.agent.launcher`.
+4. `QUERY_PACK_KEY` must be in `%LOCALAPPDATA%\oregon_sync\.env.config` (without it `update_agent` answers
+   `UPDATE_NOT_CONFIGURED`). Delete `STOP`, `schtasks /Run /TN "Oregon Sync Agent"`; `launcher.log` shows
+   `launcher_started root_version=2.0.0 current=root` and `agent_running release=root`; `health` shows
+   `agent 2.0.0 (release folder: root)`.
+
+Optional, same day: build the 2.0.0 release too (`build --current`) so the release zip of what runs is archived in
+`dist/agent_releases/2.0.0/`. Do not publish or `update` to it: the box already runs 2.0.0 (it would answer
+`VERSION_NOT_NEWER`).
+
+Each update - from our machine (example: a bug fix after 2.0.0):
+```
+py -m oregon_sync.tools.agent_release_tool build   --bump fix --note "S11 copy retries a locked file"   # -> 2.0.1
+py -m oregon_sync.tools.agent_release_tool publish --version 2.0.1 --profile slh-oregano-agent [--bucket slh-rpa]
+py -m oregon_sync.tools.agent_release_tool update  --version 2.0.1 --profile slh-oregano-agent [--wait 900]
+py -m oregon_sync.tools.query_pack_tool health --deep --profile slh-oregano-agent   # "agent 2.0.1 (release folder: 2.0.1)"
+```
+`build` prints `release 2.0.1 (fix): ...` and reminds to commit `version.py` + `CHANGELOG.md` (put back if the build
+fails). `--bump enhancement` / `--bump feature` for the other levels; `--note` is required (one line). `build --current`
+builds the version already in `version.py` without a bump. `update` prints `agent updated 2.0.0 -> 2.0.1 (pip: no)` and then
+waits (up to 5 min) until `ping` reports `agent_version` 2.0.1. Refusals: `VERSION_NOT_NEWER`, `BAD_PARAMS` (not
+`MAJOR.MINOR.PATCH`), `UPDATE_NOT_CONFIGURED`, `RELEASE_NOT_FOUND`, `RELEASE_SIGNATURE_INVALID` (other key or tampered),
+`RELEASE_INVALID`, `RELEASE_ZIP_CHANGED`, `RELEASE_FILE_CHANGED`, `RELEASE_UNSAFE_PATH`, `UPDATE_CONFIG_MISSING`,
+`UPDATE_PIP_FAILED` / `UPDATE_PIP_TIMEOUT`, `UPDATE_SELFCHECK_FAILED` / `UPDATE_SELFCHECK_TIMEOUT`. After any refusal the
+old version keeps running and nothing is switched. A transient S3 fault (or a download over 10 min) keeps the command
+queued; it is retried.
+
+Rollback:
+- Automatic: see above. `health` then reports the previous version and folder; `launcher.log` names the reason
+  (`EXIT_<code>` or `NO_START_IN_180S`). Fix, then `build --bump fix` and publish that (versions are never reused or
+  lowered: going back to old code means a new, higher version).
+- By hand on the box (RDP): `4_stop.cmd`, edit `C:\oregon_sync_agent\current.json` to the wanted `current` (or delete it
+  to run the root bundle), delete `STOP`, `schtasks /Run /TN "Oregon Sync Agent"`.
+- The launcher in the root folder only changes with an RDP install (steps 2-3 above).
+- Not verified on ONA0067 yet: Task Scheduler keeping the launcher's child running, `pythonw` exit codes through the
+  launcher, the detached launcher start when the agent was started by hand. Try the first update during the day and watch
+  `launcher.log` over RDP.
+
 ## 12. Known gaps and deferred items
 
 Found while writing or updating this runbook (the code does not support what an operator needs, or behaves differently):
@@ -870,3 +1056,100 @@ Deferred minors from the build ledger that an operator can hit (de-duplicated):
 - `Plans/2026-11-23-oregon-migration-sync-app.md` is the historical plan: where it differs from this runbook (per-patient
   `PATIENT#` items, the `uploaded` step status, HASHBYTES fingerprints, the `#ids` temp table, keyring secrets, the ETL
   run by the controller, row hashes in a SQL table), this runbook and the code are current.
+
+## 13. Documents to S3 and the athena Documents file (`extract_documents`, `documents_tool`)
+
+Attached document files (scans, PDFs, images - `ML.EXTREFERENCES`, query `EHR_S11_attached_files`) are copied **as they
+are** from the client file shares to S3 by the agent, verified in S3, and listed in the athena Documents import file
+(`Document Link = s3://<bucket>/migration/Oregon/sync/documents/<sha[:2]>/<sha><ext>`). No conversion (user decision
+2026-11-27): formats athena does not accept (DOC/DOCX/TXT/RTF, ...) are reported, not uploaded. The controller is not
+deployed, so this runs from this PC with `documents_tool` (same ledger and send loop as 11.7).
+
+### 13.1 What decides which files go
+
+- **Patients**: the PM ids you plan (e.g. the 100 validation patients, `sample_patients.csv`, column `pm_id`).
+- **Practice ownership**: a document goes only when its owner (`DOCUMENT.USRID`) **or** signer (`DOCUMENT.PUBUSER`) is in
+  the client's user list - `etl/ref/oregano/ona_user_pvids.csv` (one column `PVID`, 400 users incl. 315 inactive, from Q6
+  2026-12-02; IDs only, never names). The agent bundle ships it as `ref/ona_user_pvids.csv`; the runner binds it into the
+  `ona` CTE of S09 / S11 (`PVID IN (SELECT TO_NUMBER(COLUMN_VALUE) FROM TABLE(:ona_pvids))`). No IDs are written into the
+  SQL files: in SQL Developer the placeholder `PVID IN (NULL)` stays (practice_owned `UNCONFIRMED`, nothing excluded).
+  The agent **refuses** `extract_documents` with `USER_LIST_MISSING` when the list is not in its bundle.
+  To change the list: replace the CSV (PVID column only), rebuild and ship the agent package. Manual runs of
+  `clinical_extract.py` bind it with `--user-pvids etl\ref\oregano\ona_user_pvids.csv`.
+- **Document rules** (S09, unchanged): signed only, mapped category; `include_flag` not `Y` -> `excluded` (not touched).
+- **File checks on ONA0067** (`agent/sources/document_files.py`), first failing rule wins:
+
+| Reason | Meaning | Status |
+|---|---|---|
+| `FILE_REF_NOT_SUPPORTED` | web link, device path, drive / relative path outside the roots | rejected |
+| `PATH_OUTSIDE_ROOT` | UNC path not under a configured root, or with `..` / `:` in it (never opened) | rejected |
+| `UNSUPPORTED_FORMAT` | not PDF / TIF / TIFF / BMP / PNG / JPG / JPEG / GIF | rejected |
+| `FILE_MISSING`, `FILE_EMPTY` | not there / 0 bytes | rejected |
+| `OVER_SIZE_LIMIT` | > 50 MB (athena limit) | rejected |
+| `PAGE_COUNT_UNREADABLE` | pages cannot be counted (corrupt, password-protected PDF) | rejected |
+| `OVER_PAGE_LIMIT` | > 175 pages (athena limit) | rejected |
+| `FILE_LOCKED`, `FILE_READ_TIMEOUT` | cannot be read / copy took > 5 min | failed (re-run the batch) |
+| `UPLOAD_FAILED` | S3 refused permanently | failed |
+
+Each accepted file is copied to the agent's work folder (size guard + 5 min per file), its pages counted there, uploaded to
+its content-addressed key and the local copy deleted. A file referenced by two documents is uploaded once and listed twice.
+The S11 query has its own limits (`DOCUMENT_LIMITS`: 5 min per call, 2 attempts, 30 min per batch).
+
+### 13.2 Once on ONA0067
+
+1. Install the agent package that contains `extract_documents` (it ships `pypdf` and `pillow`: run `setup.cmd` again).
+2. Share roots: the bundle ships `ref/document_roots.txt` (from `etl/ref/oregano/document_roots.txt`): every
+   `\\server\share` the attached-file references use (EHR_A8 Query D 2026-11-27, 55 roots, both NSCIMS01 names). A file
+   outside every root is never opened (`PATH_OUTSIDE_ROOT`). Roots are probed only when a batch's files use them and the
+   answer is kept 15 min; a root that is not reachable fails only its files (`failed` / `ROOT_UNAVAILABLE`; re-run the
+   batch later), the rest continue. To add a share: edit the file and ship a fix release (`agent_release_tool build
+   --bump fix`) - no RDP. `document_roots` in `agent_config.json`, when set, replaces the bundled list (leave it out).
+3. Confirm the Windows account that runs the agent can read a sample file on every root (`ehr_bridge/file_access_test.py`),
+   then `6_restart.cmd` and `2_check.cmd`.
+
+### 13.3 Run for a patient list (the 100 validation patients first, to `slh-rpa-intg`)
+
+```
+py -m oregon_sync.tools.documents_tool plan   --run-id docval20261203 --ids-file <validation folder>\sample_patients.csv
+py -m oregon_sync.tools.documents_tool send   --run-id docval20261203 [--max-batches 1] [--wait 3600]
+py -m oregon_sync.tools.documents_tool status --run-id docval20261203
+py -m oregon_sync.tools.documents_tool retry  --run-id docval20261203          (failed batches back to pending, then send)
+py -m oregon_sync.tools.documents_tool fetch  --run-id docval20261203 --out <secure work folder>\docval20261203
+py -m oregon_sync.tools.documents_tool verify --run-id docval20261203 --out <secure work folder>\docval20261203
+py -m oregon_sync.tools.documents_tool build  --run-id docval20261203 --out <secure work folder>\docval20261203 ^
+       --bucket slh-rpa-intg --placeholder-identity          (test build; for athena: --identity-name <name>)
+py etl\validate_load.py <secure work folder>\docval20261203\athena
+```
+
+- Batches of 25 patients (`--batch-size`, max 500), one at a time, inside the agent's night window (OUTSIDE_WINDOW stops
+  `send`, the batch stays pending). A batch with rejected files answers `partial` and is recorded `done`.
+- `fetch` downloads the per-batch metadata parts (`<batch>/documents.csv.gz`, all S11 columns + `s3_key, sha256, size,
+  pages, status, reason` - **PHI**) and checks their SHA-256.
+- `verify` HEADs every uploaded document once (16 in parallel): size and SHA-256 must match; result
+  `%USERPROFILE%\.oregon_sync\extracts\<run>\verify.csv` (keys only, no PHI). Needs `s3:GetObject` on the documents
+  prefix - the operator statement `OperatorReadClientFolder` (11.7) covers it.
+- `build` writes `athena\documents\Documents_0001.csv ...` (split every 50,000 rows, `--max-rows`), `exceptions.csv`
+  (`src_document_id, src_extref_id, status, reason` - no PHI) and adds `documents` to `athena\reconciliation.json`:
+  `rows = delivered + excluded + rejected + failed + missing + mismatch + date_invalid + category_missing`. A row is
+  delivered only if uploaded, verified in S3, dated `MM/DD/YYYY HH24:MI` not in the future, and categorised.
+- **Identity Name** (the name athena gives our S3 access in its vault) is not known yet: `--placeholder-identity` writes
+  `PLACEHOLDER-NOT-FOR-ATHENA` and prints `TEST BUILD` - never send such a file to athena. With the real name use
+  `--identity-name`.
+- **Department** is the EHR location name as it is: `etl/ref/oregano/department.csv` is still empty, so the validator
+  prints `DEPARTMENT_CROSSWALK_EMPTY` once (warning). Fill the crosswalk before the athena load.
+- Review `exceptions.csv` counts per reason with the client before the full run (most common expected: DOC/DOCX/TXT
+  `UNSUPPORTED_FORMAT`, web links / drive paths `FILE_REF_NOT_SUPPORTED`).
+
+### 13.4 athena's read access (IAM user for the import team)
+
+1. AWS admin: create IAM user `slh-migration-oregano-athena-import` (no console), attach `aws/athena-import-read-policy.json`
+   (GetObject on `migration/Oregon/sync/documents/*` and ListBucket on that prefix in `slh-rpa-intg` and `slh-rpa`;
+   HTTPS only; nothing else). If either bucket uses SSE-KMS (the repo does not define them; check the bucket's default
+   encryption), add `kms:Decrypt` on that key only.
+2. Create one access key and hand it over **only through the channel the athena Imports PM names** - never email, chat or a
+   file in the repo. Ask athena for the Identity Name they register it under; that value goes into `--identity-name`.
+3. Pilot: one Documents file built from the validation run in `slh-rpa-intg` -> athena test import.
+4. Full run: plan all patients (`--crn <Run>\clientrecordnumber.csv`), switch the agent's bucket to `slh-rpa`
+   (`agent_config.json`, 6_restart) and use `--bucket slh-rpa` for fetch / verify / build, outside clinic hours.
+5. After athena confirms the load: **deactivate and delete** the athena access key; keep the IAM user disabled until
+   cutover is signed off, then delete it.
