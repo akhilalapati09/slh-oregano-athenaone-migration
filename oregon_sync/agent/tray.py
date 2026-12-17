@@ -234,6 +234,7 @@ class WindowsTray:
         self._ready, self._refreshed = threading.Event(), threading.Event()
         self._error: BaseException | None = None
         self._hwnd = None
+        self._taskbar_created = None                   # set after the window exists; Windows calls _wndproc while creating it
         self.added = False
         self._thread = threading.Thread(target=self._run, name="tray", daemon=True)
         self._thread.start()

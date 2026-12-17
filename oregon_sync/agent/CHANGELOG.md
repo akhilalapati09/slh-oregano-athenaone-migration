@@ -6,6 +6,40 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.6.0 - 2026-12-17 - enhancement
+Status icon for the 24x7 agent (8_status_icon.cmd); tray start-up warnings fixed
+
+- New: status icon for the 24x7 agent. Under the 24x7 task (3.5.2) the agent runs in the background session, where the icon
+  next to the clock cannot appear. The agent now writes `%LOCALAPPDATA%\oregon_sync\status.json` (colour, hover text, time,
+  process id - no data) on every change and every 30 seconds; a small icon program in the signed-in user's session shows it
+  with the same colours and menu (Open log folder, Stop agent).
+- The icon is red "agent NOT running" while no agent holds agent.lock, and red "not answering" when status.json is older than
+  2 minutes (agent hung, or a version without the status file).
+- New `8_status_icon.cmd`: once, as the agent's user, no password, no administrator rights. It adds the sign-in entry (HKCU Run
+  value OregonSyncAgentIcon) and starts the icon. The entry reads `current.json` at each sign-in, so the icon runs the current
+  version's code after updates. `7_always_on.cmd` now does the same after registering the task. `3_install_task.cmd` and
+  `5_uninstall.cmd` remove the entry. One icon per user (status_icon.lock); its own log `status_icon.log`.
+- Fixed: the tray logged 4 warnings (tray_update_failed AttributeError) at every start - Windows calls the window procedure
+  while the window is being created. Harmless, now silent.
+- Deploy: `update` as usual, then ONCE on ONA0067, signed in as the agent's user: run `versions\3.6.0\8_status_icon.cmd`. The
+  icon may sit in the hidden icons (the ^ arrow).
+- Verified: tests for the status file, the icon's colours, the sign-in entry and the scripts (agent tests all pass); the icon was
+  shown on a Windows 11 desktop and changed colour from the file. NOT yet verified on ONA0067.
+
+## 3.5.2 - 2026-12-17 - fix
+24x7 task without administrator rights: no boot trigger, started every 5 minutes
+
+- `7_always_on.cmd` / `agent_task_always_on.xml`: the task has no boot trigger any more. Windows lets only administrators register a
+  boot trigger, so the agent's user got "Access is denied" (12/15). The task now has only the 5-minute repeat, which also starts the
+  agent after a reboot (within 5 minutes, no one signed in). Logon type Password, least privilege, one instance - unchanged.
+- The user needs the "Log on as a batch job" right only (granted by the client's IT on 12/17), no administrator rights. The script,
+  its refusal message and the README say so.
+- Agent code unchanged.
+- Deploy: `update` as usual, then ONCE on ONA0067, signed in as the agent's user: run `versions\3.5.2\7_always_on.cmd` and type that
+  user's password when asked. Then sign out and check `health --deep` (PM ok, EHR ok); after the next reboot, check again.
+- Verified: bundle tests (no BootTrigger, 5-minute repeat, no administrator wording). NOT yet verified on ONA0067: creating the task
+  without admin rights, EHR access while nobody is signed in (the EHR link failed on 12/14 until the user reconnected), a reboot.
+
 ## 3.5.1 - 2026-12-16 - fix
 Encounter JSON: fixed order for equal dates
 

@@ -209,6 +209,17 @@ def test_run_shows_the_tray_and_removes_it_on_stop(files, monkeypatch, no_real_t
     assert (files.state / "STOP").exists()
 
 
+def test_run_writes_the_status_file_for_the_24x7_icon_and_marks_it_stopped(files, monkeypatch):
+    seen = []
+    sqs = FakeSqs(on_receive=lambda: (seen.append(json.loads((files.state / "status.json").read_text(encoding="utf-8"))),
+                                      (files.state / "STOP").touch()))
+    _fake_runtime(monkeypatch, sqs=sqs)
+    assert m.main(["run", "--config", str(files.config), "--secrets", str(files.secrets)]) == 0
+    assert seen and seen[0]["tooltip"].startswith("SmartLink Health | Oregon Sync Agent")
+    final = json.loads((files.state / "status.json").read_text(encoding="utf-8"))
+    assert final["color"] == "grey" and final["tooltip"].endswith("stopped")
+
+
 def test_run_config_or_secrets_error_exits_2(files, monkeypatch, capsys):
     _fake_runtime(monkeypatch)
     assert m.main(["run", "--config", str(files.tmp / "missing.json"), "--secrets", str(files.secrets)]) == 2

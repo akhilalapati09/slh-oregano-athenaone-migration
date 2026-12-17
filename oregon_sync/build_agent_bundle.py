@@ -117,6 +117,7 @@ for /f "delims=" %%P in ('py -c "import os, sys; print(os.path.join(sys.exec_pre
 if not exist "%PYW%" goto :failed
 set "APP=%~dp0"
 set "APP=%APP:~0,-1%"
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v OregonSyncAgentIcon /f >nul 2>&1
 set "TASKXML=%TEMP%\oregon_sync_agent_task.xml"
 py -c "@RENDER_PY@" "@TASK_TEMPLATE@" "%TASKXML%" || goto :failed
 schtasks /Create /TN "@TASK_NAME@" /XML "%TASKXML%" /F
@@ -190,9 +191,10 @@ exit /b 1
 """
 
 ALWAYS_ON_CMD = r"""@echo off
-rem Makes the agent run 24x7: nobody has to be signed in, it starts with the server and is started again within 5 minutes if
-rem it ends. Run it signed in as the agent's Windows user, with "Run as administrator" when Windows refuses. Windows asks for
-rem that user's password and keeps it in Task Scheduler: this file never sees it. Run it again after a password change.
+rem Makes the agent run 24x7: nobody has to be signed in, and it is started within 5 minutes after a reboot or if it ends.
+rem Run it signed in as the agent's Windows user; that user needs the "Log on as a batch job" right, no administrator rights.
+rem Windows asks for that user's password and keeps it in Task Scheduler: this file never sees it. Run it again after a
+rem password change.
 rem 4_stop.cmd still stops the agent (it stays stopped while the STOP file exists); 3_install_task.cmd goes back.
 cd /d "%~dp0"
 set "APP=%~dp0"
@@ -208,6 +210,8 @@ schtasks /Create /TN "@TASK_NAME@" /XML "%TASKXML%" /RU "%USERDOMAIN%\%USERNAME%
 if errorlevel 1 goto :refused
 del "%TASKXML%" >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v OregonSyncAgent /f >nul 2>&1
+py -m oregon_sync.agent.status_icon install "%APP%"
+start "" "%PYW%" -m oregon_sync.agent.status_icon run
 py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :stopped
 type nul > "@STATE@\STOP"
 echo Waiting for the running agent to finish its current command ...
@@ -223,7 +227,7 @@ del "@STATE@\STOP" >nul 2>&1
 schtasks /Run /TN "@TASK_NAME@" || goto :notstarted
 timeout /t 20 /nobreak >nul
 py -m oregon_sync.agent.main is-running >nul 2>&1 || goto :notstarted
-echo Done: the agent runs 24x7. There is no icon next to the clock any more. Now SIGN OUT and have the agent checked.
+echo Done: the agent runs 24x7. The icon next to the clock now shows its status. Now SIGN OUT and have the agent checked.
 pause
 exit /b 0
 :wronguser
@@ -233,8 +237,8 @@ exit /b 1
 :refused
 del "%TASKXML%" >nul 2>&1
 echo.
-echo Windows refused the task; the agent was left as it was. Wrong password, or the user needs "Run as administrator" or the
-echo "Log on as a batch job" right: ask the server administrator.
+echo Windows refused the task; the agent was left as it was. Wrong password, or the user lacks the "Log on as a batch job"
+echo right: ask the server administrator.
 pause
 exit /b 1
 :timeout
@@ -252,13 +256,35 @@ pause
 exit /b 1
 """
 
+STATUS_ICON_CMD = r"""@echo off
+rem Shows the agent's status next to the clock when the agent runs 24x7 (7_always_on.cmd: no icon of its own). Run it once,
+rem signed in as the agent's Windows user: the icon starts now and at every sign-in. No password, no administrator rights.
+rem Red = the agent is not running or not answering. 3_install_task.cmd and 5_uninstall.cmd remove the sign-in entry.
+cd /d "%~dp0"
+set "APP=%~dp0"
+set "APP=%APP:~0,-1%"
+for %%I in ("%APP%\..") do if /i "%%~nxI"=="versions" for %%R in ("%APP%\..\..") do set "APP=%%~fR"
+for /f "delims=" %%P in ('py -c "import os, sys; print(os.path.join(sys.exec_prefix, 'pythonw.exe'))"') do set "PYW=%%P"
+if not exist "%PYW%" goto :failed
+py -m oregon_sync.agent.status_icon install "%APP%" || goto :failed
+start "" "%PYW%" -m oregon_sync.agent.status_icon run
+echo Done: the status icon is next to the clock (it may be in the hidden icons, the ^ arrow).
+pause
+exit /b 0
+:failed
+echo Could not set up the status icon - the agent itself is not affected. Send the messages above.
+pause
+exit /b 1
+"""
+
 UNINSTALL_CMD = r"""@echo off
 rem Removes the agent's autostart: the scheduled task and the startup entry ("not found" is fine). Stop it with 4_stop.cmd.
 rem This folder and @STATE@ (log, journal, secrets) are kept.
 cd /d "%~dp0"
 schtasks /Delete /TN "@TASK_NAME@" /F >nul 2>&1
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v OregonSyncAgent /f >nul 2>&1
-echo Autostart removed (scheduled task and startup entry, where present).
+reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v OregonSyncAgentIcon /f >nul 2>&1
+echo Autostart removed (scheduled task, startup entry and status icon entry, where present).
 pause
 """
 
@@ -307,9 +333,11 @@ agent refuses to start with `PM_TLS_UNAVAILABLE` rather than log in unencrypted)
 - Restart in one step (after changing `agent_config.json`, the secrets or the package files): **`6_restart.cmd`**.
 - Start again by hand: delete `@STATE@\\STOP`, then log off/on or run `schtasks /Run /TN "Oregon Sync Agent"`.
   The agent refuses to start while the STOP file exists or while another agent of yours is running.
-- Run 24x7, nobody signed in: **`7_always_on.cmd`**, signed in as the agent's user ("Run as administrator" when Windows
-  refuses). It starts with the server and is checked every 5 minutes. Windows asks for that user's password; run it again
+- Run 24x7, nobody signed in: **`7_always_on.cmd`**, signed in as the agent's user, who needs the "Log on as a batch job" right
+  (no administrator rights). It is started every 5 minutes, also after a reboot. Windows asks for that user's password; run it again
   after a password change. There is no tray icon then. `3_install_task.cmd` goes back to "only while signed in".
+- Status icon for the 24x7 agent: **`8_status_icon.cmd`** (once, no password; `7_always_on.cmd` also does it). The icon next to
+  the clock shows the agent's colour and hover text from `@STATE@\\status.json`; red = not running or not answering.
 - Remove the autostart: **`5_uninstall.cmd`** (deletes the scheduled task and the startup entry, where present).
 
 ## Updates
@@ -334,15 +362,12 @@ After an update, change settings in `versions\\<version>\\agent_config.json` (`2
 
 def task_xml(user: str, pythonw: str, app: str, always_on: bool = False) -> str:
     """Task Scheduler 1.2 definition, running as `user` (least privilege): at that user's logon only, or with always_on signed in
-    or not - from boot (2 minutes later, for the network) and every 5 minutes, which does nothing while the agent runs. One
+    or not - every 5 minutes, which also covers a reboot and does nothing while the agent runs (no boot trigger: Windows lets
+    only administrators register one, and the agent's user only has "Log on as a batch job"). One
     instance at a time, no execution time limit: `pythonw -m oregon_sync.agent.launcher` in folder `app`. Values are
     XML-escaped; the bundle ships it with @USER@ / @PYTHONW@ / @APP@ placeholders that RENDER_PY fills in at install time."""
     user, pythonw, app = escape(user), escape(pythonw), escape(app)
-    triggers = """    <BootTrigger>
-      <Enabled>true</Enabled>
-      <Delay>PT2M</Delay>
-    </BootTrigger>
-    <TimeTrigger>
+    triggers = """    <TimeTrigger>
       <Repetition>
         <Interval>PT5M</Interval>
         <StopAtDurationEnd>false</StopAtDurationEnd>
@@ -400,7 +425,8 @@ def readme(built: str) -> str:
 
 GENERATED = {"setup.cmd": SETUP_CMD, "1_set_secrets.cmd": SECRETS_CMD, "2_check.cmd": CHECK_CMD,
              "3_install_task.cmd": INSTALL_CMD, "4_stop.cmd": STOP_CMD, "5_uninstall.cmd": UNINSTALL_CMD,
-             "6_restart.cmd": RESTART_CMD, "7_always_on.cmd": ALWAYS_ON_CMD}
+             "6_restart.cmd": RESTART_CMD, "7_always_on.cmd": ALWAYS_ON_CMD,
+             "8_status_icon.cmd": STATUS_ICON_CMD}
 
 
 def _package_files() -> list[Path]:

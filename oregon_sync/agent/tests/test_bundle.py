@@ -17,7 +17,7 @@ from oregon_sync import build_agent_bundle as bb
 from oregon_sync.agent.version import AGENT_VERSION
 
 CMDS = ("setup.cmd", "1_set_secrets.cmd", "2_check.cmd", "3_install_task.cmd", "4_stop.cmd", "5_uninstall.cmd",
-        "6_restart.cmd", "7_always_on.cmd")
+        "6_restart.cmd", "7_always_on.cmd", "8_status_icon.cmd")
 TASK_NS = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
 
 
@@ -181,12 +181,12 @@ def test_the_readme_and_manifest_name_the_agent_version(bundle):
     assert (folder / "oregon_sync" / "agent" / "version.py").is_file()
 
 
-def test_always_on_task_runs_signed_out_from_boot_and_retries_every_five_minutes():
+def test_always_on_task_runs_signed_out_and_is_started_every_five_minutes_without_a_boot_trigger():
     root = ET.fromstring(bb.task_xml(r"DOM\user", "pythonw.exe", r"C:\agent", always_on=True))
     principal = root.find("t:Principals/t:Principal", TASK_NS)
     assert principal.find("t:LogonType", TASK_NS).text == "Password"          # S4U would have no access to the file shares
     assert principal.find("t:RunLevel", TASK_NS).text == "LeastPrivilege"
-    assert root.find("t:Triggers/t:BootTrigger/t:Enabled", TASK_NS).text == "true"
+    assert root.find("t:Triggers/t:BootTrigger", TASK_NS) is None   # Windows lets only administrators register a boot trigger
     repeat = root.find("t:Triggers/t:TimeTrigger/t:Repetition", TASK_NS)
     assert repeat.find("t:Interval", TASK_NS).text == "PT5M" and repeat.find("t:Duration", TASK_NS) is None   # no end
     assert root.find("t:Triggers/t:LogonTrigger", TASK_NS) is None
@@ -202,6 +202,11 @@ def test_always_on_cmd_registers_first_then_swaps_the_running_agent(bundle):
     assert '/RU "%USERDOMAIN%\\%USERNAME%" /RP *' in text          # Windows asks for the password: never in the file or a log
     assert "agent_task_always_on.xml" in text and bb.RENDER_PY in text
     assert (folder / "agent_task_always_on.xml").read_bytes().startswith(b"\xff\xfe")
+
+
+def test_always_on_cmd_does_not_ask_for_administrator_rights(bundle):
+    text = (bundle[0] / "7_always_on.cmd").read_text(encoding="utf-8")
+    assert "Run as administrator" not in text and "Log on as a batch job" in text
 
 
 def test_always_on_cmd_uses_the_fixed_folder_when_started_from_an_installed_version(bundle):

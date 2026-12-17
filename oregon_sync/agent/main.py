@@ -33,7 +33,7 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent import config as cfg
-from oregon_sync.agent import encounter_batch, launcher, note_pdf, tray
+from oregon_sync.agent import encounter_batch, launcher, note_pdf, status_icon, tray
 from oregon_sync.agent.config import AgentConfig, ConfigError, Secrets, load_document_roots
 from oregon_sync.agent.handlers import REGISTRY, AgentContext
 from oregon_sync.agent.journal import Journal
@@ -327,6 +327,7 @@ def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path, config_path: 
     status = tray.TrayStatus(AGENT_VERSION)
     icon = tray.start_tray(status, on_open_logs=lambda: os.startfile(config.state_dir),
                            on_stop=stop_file.touch)
+    status_file = status_icon.StatusFile(status, config.state_dir / status_icon.STATUS_FILE).start()   # for 8_status_icon.cmd
     try:
         queue = tray.TrackedQueue(SqsQueue(runtime.sqs, config.command_queue_url, config.result_queue_url), status)
         run_forever(queue, Journal(config.state_dir / "journal.jsonl"), runtime.ctx, tray.tracked_registry(REGISTRY, status),
@@ -336,6 +337,7 @@ def _serve(config: AgentConfig, secrets: Secrets, stop_file: Path, config_path: 
         log.error("agent_stopped code=%s", error_code(exc))
         return 1
     finally:
+        status_file.close()
         icon.close()
         runtime.close()
     if not runtime.ctx.restart_requested:
