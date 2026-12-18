@@ -1008,3 +1008,49 @@ def test_cli_requires_the_ona_rule_inputs(tmp_path, capsys, missing):           
     with pytest.raises(SystemExit):
         ac.main(["build", "--in", str(tmp_path), "--out", str(tmp_path / "out"), "--pm-patients", "x", *args[:i], *args[i + 2:]])
     assert missing in capsys.readouterr().err
+
+
+# ---------- social history: only the latest value per item (Natalie 12/17)
+def _soc(item: str, date: str, text: str) -> ac.NoteItem:
+    return ac.NoteItem("SOCIALHISTORY", date, "", "Social history", text, item)
+
+
+def test_social_history_keeps_only_the_latest_value_per_item():
+    items = [_soc("SMOK STATUS", "03/01/2023", "Smoking status: never"),
+             _soc("SMOK STATUS", "09/01/2025", "Smoking status: former"),
+             _soc("SMOK STATUS", "03/01/2024", "Smoking status: never"),
+             _soc("ALCOHOL USE", "01/01/2020", "Alcohol use: none")]
+    sources = [("q", "1"), ("q", "2"), ("q", "3"), ("q", "4")]
+    kept, kept_sources, dropped = ac.latest_per_item("SOCIALHISTORY", items, sources)
+    assert sorted((i.item, i.text) for i in kept) == [("ALCOHOL USE", "Alcohol use: none"),
+                                                       ("SMOK STATUS", "Smoking status: former")]
+    assert sorted(s for _, s in kept_sources) == ["2", "4"] and dropped == 2
+
+
+def test_latest_per_item_same_date_takes_the_later_entry_and_dated_beats_undated():
+    items = [_soc("SMOK STATUS", "09/01/2025", "Smoking status: never"),
+             _soc("SMOK STATUS", "09/01/2025", "Smoking status: former"),
+             _soc("VAPE_USE", "", "Vape use: yes"), _soc("VAPE_USE", "01/01/2019", "Vape use: no")]
+    kept, _, dropped = ac.latest_per_item("SOCIALHISTORY", items, [("q", "10"), ("q", "9"), ("q", "1"), ("q", "2")])
+    assert sorted(i.text for i in kept) == ["Smoking status: never", "Vape use: no"] and dropped == 2
+
+
+def test_latest_per_item_leaves_other_sections_untouched():
+    fam = [ac.NoteItem("FAMILYHISTORY", "01/01/2020", "", "Family history", "Mother: x", "A"),
+           ac.NoteItem("FAMILYHISTORY", "01/01/2021", "", "Family history", "Mother: y", "A")]
+    kept, _, dropped = ac.latest_per_item("FAMILYHISTORY", fam, [("q", "1"), ("q", "2")])
+    assert kept == fam and dropped == 0
+
+
+def test_build_social_note_has_one_line_per_item_and_counts_the_dropped(tmp_path):
+    out = tmp_path / "out"
+    ac.build(_batches(tmp_path), out)
+    notes = {(n["Client Record Number 1"], n["Section Name"]): n for n in _read(out / "Notesfield.csv")}
+    note = notes[("E2002", "SOCIALHISTORY")]
+    assert note["Notes"] == "01/01/2022 Social history: Smoking status: former"
+    rec = {(r["scope"], r["name"], r["metric"], r["reason"]): int(r["count"]) for r in _read(out / "reconciliation.csv")}
+    assert rec[("output", "Notesfield.csv", "items_not_latest_dropped", "SOCIALHISTORY")] == 1
+    affected = {d["id"]: int(d["rows_affected"]) for d in _read(out / "defaults.csv")}
+    assert affected["SOC_LATEST_ONLY"] == 1
+    keys = [k for k in _read(out / "baseline_keys.csv") if k["query"] == "EHR_S06_social_history_A"]
+    assert len(keys) == 1                                       # the dropped value is not sent, so it has no key

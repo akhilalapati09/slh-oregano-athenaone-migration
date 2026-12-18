@@ -148,6 +148,7 @@ class NoteItem:
     kind: str           # "" = clinical date, "entered" = database entry date used because no clinical date
     label: str
     text: str
+    item: str = ""      # what the line is about (social history: src_obs_name) - LATEST_ONLY_SECTIONS keep its newest line
 
 
 @dataclass(frozen=True)
@@ -306,8 +307,12 @@ DEFAULTS = (
             "Vitals spec: unit list", "rows with other unit spellings would be rejected by athena"),
     Default("VIT_VALUE_TRAILING_ZERO", "vitals", "Trailing zeros removed from vital values (150.0 -> 150)",
             "Vitals spec: no trailing zeroes", "athena would reject those rows"),
-    Default("SOC_NOTE", "social history", "All social history values go to the SOCIALHISTORY note (one per patient)",
+    Default("SOC_NOTE", "social history", "Social history values go to the SOCIALHISTORY note (one per patient)",
             "decision 4 / README D7", "-"),
+    Default("SOC_LATEST_ONLY", "social history", "Only the latest value of each social history item goes in the note (newest "
+            "date; same date: the later entry); older values of the item are left out (rows_affected = lines left out)",
+            "Natalie 12/17 (12/17/26-ONACallUpdates): 'Please only bring over the most recent/latest entry'",
+            "every dated value: 61% of lines repeat, and 2,566 notes are cut at 4,000 characters (12/17 build)"),
     Default("FHX_NOTE", "family history", "All family history goes to the FAMILYHISTORY note (there is no family history "
             "import spec)", "decision 4", "-"),
     Default("SRG_SNOMED", "surgical history", "S/P problems with a SNOMED code load as structured surgical history "
@@ -679,7 +684,10 @@ def classify_vital(r: dict[str, str]) -> Outcome:
 def classify_social(r: dict[str, str]) -> Outcome:
     if r["src_obs_name"].strip().upper() not in SOCIAL_BASICS:
         return _excluded("SOCIAL_NOT_BASIC", "SOC_BASICS_ONLY")
-    return _note("SOCIALHISTORY", item_date(r, "Note Date"), "Social history", r["Notes"].strip() or "(no text)", "SOC_NOTE")
+    when, kind = item_date(r, "Note Date")
+    item = NoteItem("SOCIALHISTORY", when, kind, "Social history", r["Notes"].strip() or "(no text)",
+                    r["src_obs_name"].strip().upper())
+    return Outcome(NOTE, note=item, defaults=("SOC_NOTE",))
 
 
 def classify_family(r: dict[str, str]) -> Outcome:
@@ -847,7 +855,8 @@ class NoteSpool:
         self.db = sqlite3.connect(path)
         self.db.executescript("PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
                               "CREATE TABLE patients (mrn TEXT PRIMARY KEY, last TEXT, first TEXT, dob TEXT, sex TEXT, middle TEXT);"
-                              "CREATE TABLE items (mrn TEXT, section TEXT, date TEXT, kind TEXT, label TEXT, text TEXT, query TEXT, source TEXT);")
+                              "CREATE TABLE items (mrn TEXT, section TEXT, date TEXT, kind TEXT, label TEXT, text TEXT, query TEXT, source TEXT, "
+                              "item TEXT);")
         self.pending: list[tuple] = []
         self.known: set[str] = set()
 
@@ -857,25 +866,26 @@ class NoteSpool:
             self.db.execute("INSERT INTO patients VALUES (?, ?, ?, ?, ?, ?)",
                             (patient["mrn"], patient["Last Name"], patient["First Name"], patient["DOB"], patient["sex"],
                              patient.get("Middle Name", "")))
-        self.pending.append((patient["mrn"], item.section, item.date, item.kind, item.label, item.text, query, source))
+        self.pending.append((patient["mrn"], item.section, item.date, item.kind, item.label, item.text, query, source, item.item))
         if len(self.pending) >= 10_000:
             self.flush()
 
     def flush(self) -> None:
-        self.db.executemany("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?)", self.pending)
+        self.db.executemany("INSERT INTO items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", self.pending)
         self.pending = []
 
     def groups(self) -> Iterator[tuple[dict[str, str], str, list[NoteItem], list[tuple[str, str]]]]:
         """(patient, section, items, (query, source id) per item) one patient-section at a time, by MRN then section."""
         self.flush()
         cur = self.db.execute("SELECT i.mrn, i.section, i.date, i.kind, i.label, i.text, p.last, p.first, p.dob, p.sex, p.middle, "
-                              "i.query, i.source FROM items i JOIN patients p ON p.mrn = i.mrn "
+                              "i.query, i.source, i.item FROM items i JOIN patients p ON p.mrn = i.mrn "
                               "ORDER BY i.mrn, i.section, i.rowid")
         for (mrn, section), rows in itertools.groupby(cur, key=lambda r: (r[0], r[1])):
             rows = list(rows)
             last, first, dob, sex, middle = rows[0][6:11]
             patient = {"mrn": mrn, "Last Name": last, "First Name": first, "DOB": dob, "sex": sex, "Middle Name": middle}
-            yield patient, section, [NoteItem(section, r[2], r[3], r[4], r[5]) for r in rows], [(r[11], r[12]) for r in rows]
+            yield (patient, section, [NoteItem(section, r[2], r[3], r[4], r[5], r[13]) for r in rows],
+                   [(r[11], r[12]) for r in rows])
 
     def close(self) -> None:
         self.db.close()
@@ -1073,11 +1083,38 @@ def _run(inputs: dict[str, list[tuple[int, Path]]], stage: Path, tally: Tally, e
         (stage / "notes.sqlite").unlink(missing_ok=True)
 
 
+LATEST_ONLY_SECTIONS = frozenset({"SOCIALHISTORY"})     # Natalie 12/17: only the latest value of each item
+
+
+def latest_per_item(section: str, items: list[NoteItem], sources: list[tuple[str, str]]
+                    ) -> tuple[list[NoteItem], list[tuple[str, str]], int]:
+    """For a LATEST_ONLY_SECTIONS note: the newest line of each item (dated beats undated; same date: the later entry, by
+    the numeric source id), with its source; plus how many lines were left out. Other sections come back unchanged."""
+    if section not in LATEST_ONLY_SECTIONS:
+        return items, sources, 0
+
+    def rank(pair: tuple[NoteItem, tuple[str, str]]) -> tuple[str, int, str]:
+        item, (_, src) = pair
+        return (_ymd(item.date) if item.date else "", int(src) if src.isdigit() else -1, src)
+
+    best: dict[str, tuple[NoteItem, tuple[str, str]]] = {}
+    for pair in zip(items, sources, strict=True):
+        key = pair[0].item or f"{pair[0].label}|{pair[0].text.split(':', 1)[0]}"
+        if key not in best or rank(pair) > rank(best[key]):
+            best[key] = pair
+    kept = [best[k] for k in sorted(best)]
+    return [i for i, _ in kept], [s for _, s in kept], len(items) - len(kept)
+
+
 def _write_notes(path: Path, spool: NoteSpool, tally: Tally, fallback: str | None, keys) -> None:
     with open(path, "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(NOTESFIELD_HEADERS)
         for n, (patient, section, items, sources) in enumerate(spool.groups(), 1):
+            items, sources, dropped = latest_per_item(section, items, sources)
+            if dropped:
+                tally.c[("output", "Notesfield.csv", "items_not_latest_dropped", section)] += dropped
+                tally.defaults["SOC_LATEST_ONLY"] += dropped
             for item, (query, source) in zip(items, sources, strict=True):
                 keys.writerow(("Notesfield.csv", n, query, source, patient["mrn"],
                                fingerprint(section, item.date, item.kind, item.label, item.text)))
