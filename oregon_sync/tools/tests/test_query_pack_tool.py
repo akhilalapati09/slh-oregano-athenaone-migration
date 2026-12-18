@@ -427,7 +427,7 @@ def test_build_writes_patient_level_only_for_those_queries(tmp_path):
     out = tool.build(_with_patient_level(_queries(tmp_path / "q")), tmp_path / "packs", "20261217.3", KEY)
     raw = {q["id"]: q for q in json.loads((out / "manifest.json").read_bytes())["queries"]}
     assert raw["L1"]["patient_level"] is True and all("patient_level" not in q for i, q in raw.items() if i != "L1")
-    assert raw["L1"]["max_rows"] == tool.PATIENT_LEVEL_MAX_ROWS
+    assert raw["L1"]["max_rows"] == qp.MAX_ROWS_LIMIT     # no 5,000 cap since 12/18: the CRN file is ~98k rows
 
 
 def _patient_level_result():

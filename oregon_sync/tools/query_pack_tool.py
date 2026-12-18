@@ -14,7 +14,8 @@ only inside the agent's window unless named in --daytime (a file code such as A0
 one. Extracts (agent 3.0.0): the athena import queries named in EXTRACTS (1_pm_extract/PM_E01..E03, E05) are rendered to one
 plain SELECT (DECLAREd values inlined, session SETs dropped), signed as kind "extract" and run only by run_extract; their
 file is patient data and is saved only outside the repo. Patient-level reports (agent 3.7.0): 8_ehr_patient_level/L<n>_*.sql
-may return MRNs / document ids (example charts for a call); signed patient_level with a 5,000-row cap, uploaded under
+may return MRNs / document ids (example charts for a call); signed patient_level with the agent's
+1,000,000-row ceiling (the 5,000 cap went 12/18: the CRN file), uploaded under
 sync/extracts/ and saved only under oregon_work (--phi-results). Every other report keeps the identifier guard.
 The key (32 random bytes, hex) lives in a file in your profile and in the box's secrets file; it is never printed,
 logged or passed on the command line."""
@@ -60,7 +61,6 @@ DEFAULTS = {"client": "migration/Oregon", "region": REGION, "bucket": "slh-rpa-i
             "result_queue_url": f"https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/slh-migration-oregano-sync-results"}
 AUDIT_DIR, REPORTS_DIR, PM_REPORTS_DIR, EXTRACT_DIR = "4_ehr_audit", "5_ehr_reports", "7_pm_reports", "1_pm_extract"
 PATIENT_LEVEL_DIR = "8_ehr_patient_level"   # reports that may return patient identifiers (MRNs, document ids): agent 3.7.0
-PATIENT_LEVEL_MAX_ROWS = 5_000              # example lists, not bulk pulls - a bulk pull is an extract
 EXTRACTS = ("PM_E01", "PM_E02", "PM_E03",   # demographicsmatch, patientinsurance, future appointments (athena import files)
             "PM_E05")                       # all appointments (review list, 12/15) - nothing else
 RUN_ID, EXTRACT_RUN_ID = "reports", "extracts"
@@ -203,7 +203,8 @@ def build(root: Path, out_dir: Path, version: str, key: bytes, daytime: set[str]
             if c.kind == "extract":
                 entry["kind"] = "extract"       # only for extracts: an agent before 3.0.0 refuses a pack holding one
             if c.patient_level:
-                entry["patient_level"], entry["max_rows"] = True, PATIENT_LEVEL_MAX_ROWS   # only when true (3.7.0)
+                # only when true (3.7.0); no 5,000 cap since 12/18 (the CRN file is ~98k rows)
+                entry["patient_level"], entry["max_rows"] = True, qp.MAX_ROWS_LIMIT
             if c.id in heavy:
                 entry["heavy"] = True           # only when true: an agent older than the time limits reads the rest
             entries.append(entry)

@@ -833,7 +833,7 @@ agent may be stopped or the query still running.
 
 **Patient-level reports (agent 3.7.0, 12/17).** A report that must return patient identifiers (MRN, PM id, document id) -
 e.g. real example charts for a client call - goes in `sql/oregon_migration_queries/8_ehr_patient_level/L<n>_*.sql` (EHR).
-`build` signs it with `patient_level: true` and a 5,000-row cap. The agent skips the identifier check for that query only,
+`build` signs it with `patient_level: true` and the agent's 1,000,000-row ceiling (the 5,000 cap was removed 12/18 for the CRN file). The agent skips the identifier check for that query only,
 and uploads it under `sync/extracts/<pack>/<report>/` (the patient-data prefix), never `sync/reports/`. `run` saves it only
 under `%USERPROFILE%\oregon_work\query_results\<date>` (`--phi-results`); a folder inside the project is refused and
 nothing is saved. Every other report keeps `REPORT_IDENTIFIES_PATIENTS`. An agent before 3.7.0 refuses a whole pack that
