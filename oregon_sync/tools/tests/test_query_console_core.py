@@ -172,6 +172,22 @@ def test_facade_runs_a_report_through_the_tool(tmp_path):
     assert path.read_bytes() == b"n\n1\n" and sqs.sent[0][0] == tool.DEFAULTS["command_queue_url"]
 
 
+def test_facade_saves_a_patient_level_report_only_in_the_patient_data_folder(tmp_path):
+    key = "migration/Oregon/sync/extracts/p/L2/x.csv.gz"
+    sqs = FakeSqs([[_result_for_sent(key=key)]])
+    s3 = FakeS3()
+    s3.objects[key] = gzip.compress(b"pm,mrn\n1,2\n")
+    aws = core.ConsoleAws(s3, sqs, bucket="b", clock=iter(range(0, 10_000, 20)).__next__,
+                          phi_results=tmp_path / "oregon_work" / "query_results")
+    path = aws.run_report("20261218.2", "L2", tmp_path / "results", wait_s=60)
+    assert path.parent.parent == tmp_path / "oregon_work" / "query_results" and path.read_bytes() == b"pm,mrn\n1,2\n"
+    assert not (tmp_path / "results").exists()
+
+
+def test_facade_patient_data_folder_defaults_to_oregon_work():
+    assert core.ConsoleAws(None, None, "b").phi_results == tool.DEFAULT_PHI_RESULTS
+
+
 # ---------- agent update ("restart with the latest bundle")
 def test_latest_release_is_the_highest_version_whose_release_json_is_in_s3():
     s3 = ListingS3()

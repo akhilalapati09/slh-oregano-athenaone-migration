@@ -312,9 +312,10 @@ class ConsoleAws:
     """Facade over query_pack_tool for the window: one S3 + SQS client pair, the bucket chosen in the console."""
 
     def __init__(self, s3: Any, sqs: Any, bucket: str, client: str = tool.DEFAULTS["client"],
-                 clock: Callable[[], float] | None = None):
+                 clock: Callable[[], float] | None = None, phi_results: Path = tool.DEFAULT_PHI_RESULTS):
         self.s3, self.sqs, self.bucket, self.client = s3, sqs, bucket, client
         self.clock = clock
+        self.phi_results = phi_results   # patient-level reports (L*) are saved only here, under oregon_work/<date>
         self.command_url, self.result_url = tool.DEFAULTS["command_queue_url"], tool.DEFAULTS["result_queue_url"]
 
     @classmethod
@@ -332,8 +333,10 @@ class ConsoleAws:
         return tool.publish(self.s3, self.bucket, self.client, pack_dir)
 
     def run_report(self, pack: str, report: str, out_dir: Path, wait_s: int) -> Path:
+        """Normal reports go to out_dir; a patient-level one (agent returns it under sync/extracts/) only to
+        phi_results/<today> - the tool refuses any folder inside the project."""
         return tool.run_report(self.sqs, self.s3, self.bucket, self.command_url, self.result_url, pack, report, out_dir,
-                               wait_s=wait_s, **self._clock())
+                               wait_s=wait_s, phi_dir=self.phi_results / datetime.now().strftime("%Y%m%d"), **self._clock())
 
     def health(self, deep: bool, wait_s: int = 90) -> list[str]:
         result = tool.health(self.sqs, self.command_url, self.result_url, deep, wait_s, **self._clock())
