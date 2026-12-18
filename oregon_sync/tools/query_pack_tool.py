@@ -13,7 +13,10 @@ file holds several) and 5_ehr_reports/<ID>_*.sql (id = the prefix). Each must pa
 only inside the agent's window unless named in --daytime (a file code such as A0 covers A0A, A0B, ...). A pack version is immutable: build and publish refuse an existing
 one. Extracts (agent 3.0.0): the athena import queries named in EXTRACTS (1_pm_extract/PM_E01..E03, E05) are rendered to one
 plain SELECT (DECLAREd values inlined, session SETs dropped), signed as kind "extract" and run only by run_extract; their
-file is patient data and is saved only outside the repo. The key (32 random bytes, hex) lives in a file in your profile and in the box's secrets file; it is never printed,
+file is patient data and is saved only outside the repo. Patient-level reports (agent 3.7.0): 8_ehr_patient_level/L<n>_*.sql
+may return MRNs / document ids (example charts for a call); signed patient_level with a 5,000-row cap, uploaded under
+sync/extracts/ and saved only under oregon_work (--phi-results). Every other report keeps the identifier guard.
+The key (32 random bytes, hex) lives in a file in your profile and in the box's secrets file; it is never printed,
 logged or passed on the command line."""
 from __future__ import annotations
 
@@ -49,12 +52,15 @@ APP = Path(__file__).resolve().parents[2]
 DEFAULT_QUERIES = APP / "sql" / "oregon_migration_queries"
 DEFAULT_OUT = APP / "dist" / "query_packs"
 DEFAULT_RESULTS = APP.parents[2] / "query_results"
+DEFAULT_PHI_RESULTS = Path.home() / "oregon_work" / "query_results"     # patient-level report files only (agent 3.7.0)
 DEFAULT_KEY_FILE = Path.home() / ".oregon_sync" / "query_pack.key"
 ACCOUNT, REGION = "366218099789", "us-east-1"
 DEFAULTS = {"client": "migration/Oregon", "region": REGION, "bucket": "slh-rpa-intg",
             "command_queue_url": f"https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/slh-migration-oregano-sync-commands",
             "result_queue_url": f"https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/slh-migration-oregano-sync-results"}
 AUDIT_DIR, REPORTS_DIR, PM_REPORTS_DIR, EXTRACT_DIR = "4_ehr_audit", "5_ehr_reports", "7_pm_reports", "1_pm_extract"
+PATIENT_LEVEL_DIR = "8_ehr_patient_level"   # reports that may return patient identifiers (MRNs, document ids): agent 3.7.0
+PATIENT_LEVEL_MAX_ROWS = 5_000              # example lists, not bulk pulls - a bulk pull is an extract
 EXTRACTS = ("PM_E01", "PM_E02", "PM_E03",   # demographicsmatch, patientinsurance, future appointments (athena import files)
             "PM_E05")                       # all appointments (review list, 12/15) - nothing else
 RUN_ID, EXTRACT_RUN_ID = "reports", "extracts"
@@ -73,6 +79,7 @@ class Collected:
     sql: str
     source: str = "ehr"                      # "pm": 7_pm_reports, run on the PM database (agent 2.4.0 and later)
     kind: str = "report"                     # "extract": 1_pm_extract athena file, run_extract only (agent 3.0.0)
+    patient_level: bool = False              # 8_ehr_patient_level: identifiers allowed, uploaded with the patient data
 
 
 # ---------- key ----------
@@ -144,6 +151,7 @@ def collect(root: Path) -> list[Collected]:
     sources = [(f, f.name.split("_")[1], "ehr") for f in sorted((root / AUDIT_DIR).glob("EHR_A*_*.sql"))]
     sources += [(f, f.stem.split("_")[0], "ehr") for f in sorted((root / REPORTS_DIR).glob("*.sql"))]
     sources += [(f, f.stem.split("_")[0], "pm") for f in sorted((root / PM_REPORTS_DIR).glob("P*_*.sql"))]
+    sources += [(f, f.stem.split("_")[0], "ehr") for f in sorted((root / PATIENT_LEVEL_DIR).glob("L*_*.sql"))]
     for code in EXTRACTS:
         files = sorted((root / EXTRACT_DIR).glob(f"{code}_*.sql"))
         if len(files) == 1:
@@ -154,7 +162,8 @@ def collect(root: Path) -> list[Collected]:
         for n, sql in enumerate(stmts, start=1):
             qid = base if len(stmts) == 1 else base + "ABCDEFGHIJ"[n - 1]
             qp.check_read_only(sql)
-            found.append(Collected(qid, f"{path.parent.name}/{path.name}#{n}", sql, source))
+            found.append(Collected(qid, f"{path.parent.name}/{path.name}#{n}", sql, source,
+                                   patient_level=path.parent.name == PATIENT_LEVEL_DIR))
     ids = [c.id for c in found]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
     if dupes or not all(qp.is_report_id(i) for i in ids):
@@ -193,6 +202,8 @@ def build(root: Path, out_dir: Path, version: str, key: bytes, daytime: set[str]
                      "max_rows": qp.MAX_ROWS_LIMIT if c.kind == "extract" else qp.DEFAULT_MAX_ROWS}
             if c.kind == "extract":
                 entry["kind"] = "extract"       # only for extracts: an agent before 3.0.0 refuses a pack holding one
+            if c.patient_level:
+                entry["patient_level"], entry["max_rows"] = True, PATIENT_LEVEL_MAX_ROWS   # only when true (3.7.0)
             if c.id in heavy:
                 entry["heavy"] = True           # only when true: an agent older than the time limits reads the rest
             entries.append(entry)
@@ -286,8 +297,18 @@ def _issued() -> str:
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _patient_data_folder(phi_dir: Path | None) -> Path:
+    if phi_dir is None or phi_dir.resolve().is_relative_to(APP.parents[2]):
+        raise ToolError("this report holds patient data: save it under oregon_work (--phi-results), never in the repo or "
+                        "the project folder")
+    return phi_dir
+
+
 def run_report(sqs: Any, s3: Any, bucket: str, command_url: str, result_url: str, pack: str, report: str, out_dir: Path,
-               wait_s: int = 3600, clock: Callable[[], float] = time.monotonic, stamp: str | None = None) -> Path:
+               wait_s: int = 3600, clock: Callable[[], float] = time.monotonic, stamp: str | None = None,
+               phi_dir: Path | None = None) -> Path:
+    """Send run_report and save the CSV in out_dir - or, for a patient-level report (its file comes back under
+    sync/extracts/, agent 3.7.0), in phi_dir, which must be outside the project folder; nothing is saved otherwise."""
     if not qp.is_pack_version(pack) or not qp.is_report_id(report):
         raise ToolError("pack must look like YYYYMMDD.N and report like Q5 / A12C")
     stamp = stamp or datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -295,7 +316,10 @@ def run_report(sqs: Any, s3: Any, bucket: str, command_url: str, result_url: str
     result = _send_and_wait(sqs, command_url, result_url, command, wait_s, clock)
     if result.status == "failed" or not result.artifacts:
         raise ToolError(f"{report} failed on the agent: {result.error_code or 'no file'}")
-    data = gzip.decompress(s3.get_object(Bucket=bucket, Key=result.artifacts[0].s3_key)["Body"].read())
+    s3_key = result.artifacts[0].s3_key
+    if "/sync/extracts/" in s3_key:
+        out_dir = _patient_data_folder(phi_dir)
+    data = gzip.decompress(s3.get_object(Bucket=bucket, Key=s3_key)["Body"].read())
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{report}_{stamp}.csv"
     path.write_bytes(data)
@@ -382,6 +406,8 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--pack", default=None, help="default: the newest pack in --out")
     run.add_argument("--wait", type=int, default=3600, help="seconds to wait for the result")
     run.add_argument("--results", type=Path, default=DEFAULT_RESULTS / datetime.now().strftime("%Y%m%d"))
+    run.add_argument("--phi-results", type=Path, default=DEFAULT_PHI_RESULTS / datetime.now().strftime("%Y%m%d"),
+                     help="where a patient-level report (8_ehr_patient_level) is saved - outside the project folder")
     ex = sub.choices["extract"]
     ex.add_argument("--report", required=True, help="an extract id: " + ", ".join(EXTRACTS))
     ex.add_argument("--pack", default=None, help="default: the newest pack in --out")
@@ -436,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
             s3, sqs = _session(a.profile, a.region)
             print(f"sent {a.report} (pack {pack}); waiting up to {a.wait}s ...")
             path = run_report(sqs, s3, a.bucket, a.command_queue_url, a.result_queue_url, pack, a.report, a.results,
-                              wait_s=a.wait)
+                              wait_s=a.wait, phi_dir=a.phi_results)
             print(f"saved {path}")
     except (ToolError, qp.PackError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)

@@ -615,8 +615,10 @@ PACK = "20261127.1"
 
 
 class FakePacks:
-    def __init__(self, error: Exception | None = None, after_hours: bool = True, heavy: bool = False, source: str = "ehr"):
+    def __init__(self, error: Exception | None = None, after_hours: bool = True, heavy: bool = False, source: str = "ehr",
+                 patient_level: bool = False):
         self.error, self.after_hours, self.heavy, self.source, self.calls = error, after_hours, heavy, source, []
+        self.patient_level = patient_level
 
     def query(self, pack: str, report: str):
         from oregon_sync.common.query_pack import Query
@@ -624,16 +626,17 @@ class FakePacks:
         if self.error is not None:
             raise self.error
         return "SELECT 1 AS n FROM DUAL", Query(report, self.source, f"{report}.sql", "ab" * 32, self.after_hours, 50, "x#1",
-                                                heavy=self.heavy)
+                                                heavy=self.heavy, patient_level=self.patient_level)
 
 
 class FakeReportEhr(FakeEhr):
     def __init__(self, rows: int = 3, error: Exception | None = None):
         super().__init__()
-        self.rows, self.report_error, self.reports = rows, error, []
+        self.rows, self.report_error, self.reports, self.patient_level = rows, error, [], []
 
-    def report(self, sql: str, out_path: Path, max_rows: int) -> int:
+    def report(self, sql: str, out_path: Path, max_rows: int, patient_level: bool = False) -> int:
         self.reports.append((sql, max_rows))
+        self.patient_level.append(patient_level)
         if self.report_error is not None:
             raise self.report_error
         _gz(out_path, "n\n" + "1\n" * self.rows)
@@ -714,10 +717,11 @@ def test_run_report_bad_params(tmp_path, params):
 class FakeReportPm(FakePm):
     def __init__(self, rows: int = 2, error: Exception | None = None):
         super().__init__()
-        self.rows, self.report_error, self.reports = rows, error, []
+        self.rows, self.report_error, self.reports, self.patient_level = rows, error, [], []
 
-    def report(self, sql: str, out_path: Path, max_rows: int) -> int:
+    def report(self, sql: str, out_path: Path, max_rows: int, patient_level: bool = False) -> int:
         self.reports.append((sql, max_rows))
+        self.patient_level.append(patient_level)
         if self.report_error is not None:
             raise self.report_error
         _gz(out_path, "n\n" + "1\n" * self.rows)
@@ -877,3 +881,27 @@ def test_run_extract_row_guard_and_failure_codes(tmp_path):
 def test_run_extract_bad_params(tmp_path, params):
     ctx = _extract_ctx(tmp_path)
     assert _run("run_extract", ctx, **params).error_code == "BAD_PARAMS" and ctx.packs.calls == []
+
+
+# ---------- patient-level reports (3.7.0): identifiers allowed, uploaded with the patient data, never under sync/reports/
+def test_run_report_patient_level_query_goes_to_the_patient_data_prefix(tmp_path):
+    up = FakeUploader()
+    ctx = _report_ctx(tmp_path, packs=FakePacks(patient_level=True), uploader=up)
+    result = _run("run_report", ctx, command_id="rpt-L1-1", pack=PACK, report="L1")
+    assert result.status == "ok" and ctx.ehr.patient_level == [True]
+    assert up.uploaded_keys() == [f"{CLIENT}/sync/extracts/{PACK}/L1/rpt-L1-1.csv.gz"]
+    assert result.data["patient_level"] is True
+
+
+def test_run_report_ordinary_query_keeps_the_identifier_guard(tmp_path):
+    ctx = _report_ctx(tmp_path)
+    result = _run("run_report", ctx, pack=PACK, report="Q5")
+    assert ctx.ehr.patient_level == [False] and "patient_level" not in result.data
+
+
+def test_run_report_pm_patient_level_query_goes_to_the_patient_data_prefix(tmp_path):
+    up = FakeUploader()
+    ctx = _ctx(tmp_path, now=IN_WINDOW, pm=FakeReportPm(), ehr=FakeReportEhr(), uploader=up)
+    ctx.packs = FakePacks(source="pm", patient_level=True)
+    _run("run_report", ctx, command_id="rpt-L2-1", pack=PACK, report="L2")
+    assert ctx.pm.patient_level == [True] and up.uploaded_keys() == [f"{CLIENT}/sync/extracts/{PACK}/L2/rpt-L2-1.csv.gz"]

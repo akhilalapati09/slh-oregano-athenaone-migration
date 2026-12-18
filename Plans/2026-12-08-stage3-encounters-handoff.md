@@ -1,5 +1,8 @@
 # Oregon Neurology (ONA) - Stage 3 handoff: encounter-level data (2026-12-08)
 
+> **Superseded for current state (12/18):** read `Jobs\Oregano\Plans\2026-12-16-HANDOFF-Stages-1-2-3.md` first. This file
+> keeps the 12/08 background; where they differ, the 12/16 handoff wins.
+
 Purpose: give a new session everything needed to start Stage 3 without re-reading the Stage 1 / 2 history. Stage 2 work
 continues in the main session; do not change Stage 2 code paths or deliverables from the Stage 3 session.
 

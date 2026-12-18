@@ -395,16 +395,17 @@ class PmSource:
                     counts[table] = self._snapshot_table(cur, table, out_dir / f"{table}.snapshot.csv.gz")
             return counts
 
-    def report(self, sql: str, out_path: Path, max_rows: int) -> int:
+    def report(self, sql: str, out_path: Path, max_rows: int, patient_level: bool = False) -> int:
         """One signed-pack PM report query (query_pack source 'pm', already checked read-only) streamed to out_path (gzip
         CSV); returns the row count. As the EHR reports: a column that identifies a patient stops it before any row is
         written (REPORT_IDENTIFIES_PATIENTS), more than max_rows rows stops it (REPORT_TOO_MANY_ROWS); any other fault is
-        PM_REPORT_FAILED with the class name only. No partial file is left behind."""
+        PM_REPORT_FAILED with the class name only. No partial file is left behind. A patient_level query (3.7.0) skips the
+        identifier check only."""
         written = 0
         with _guard("PM_REPORT_FAILED", "report"), self._session() as cur, _csv_out(out_path) as out:
             cur.execute(sql)
             names = _names(cur)
-            if query_pack.identifying_columns(names):
+            if not patient_level and query_pack.identifying_columns(names):
                 raise PmSourceError("REPORT_IDENTIFIES_PATIENTS", "report")
             out.writerow(names)
             for row in _rows(cur):

@@ -30,8 +30,11 @@ _VERSION = re.compile(r"\d{8}\.\d{1,3}")
 _ID = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,31}")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _ENTRY_KEYS = {"id", "source", "file", "sha256", "after_hours", "max_rows", "origin"}
-_OPTIONAL_KEYS = {"heavy", "kind"}  # heavy: longer time limits, written only when true; kind: written only for "extract"
+_OPTIONAL_KEYS = {"heavy", "kind", "patient_level"}  # each written only when it applies (heavy / patient_level: true;
+                                                     # kind: "extract")
 KINDS = ("report", "extract")       # extract (agent 3.0.0): a patient-level PM file for athena, run by run_extract only
+# patient_level (agent 3.7.0): a report allowed to return patient identifiers (e.g. example charts for a call). It is uploaded
+# with the patient data (sync/extracts/), never under sync/reports/; every other report keeps the identifier guard.
 _DOC_KEYS = {"format", "pack", "created_at", "queries"}
 _BLOCKED = re.compile(
     r"\b(INSERT|UPDATE|DELETE|MERGE|CREATE|ALTER|DROP|TRUNCATE|GRANT|REVOKE|RENAME|COMMIT|ROLLBACK|SAVEPOINT|EXEC|EXECUTE"
@@ -59,6 +62,7 @@ class Query:
     origin: str
     heavy: bool = False
     kind: str = "report"
+    patient_level: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,13 +127,15 @@ def _query(raw: object) -> Query:
         raise PackError("PACK_INVALID")
     if "kind" in raw and (raw["kind"] != "extract" or raw["source"] != "pm"):    # written only for a PM extract
         raise PackError("PACK_INVALID")
+    if "patient_level" in raw and (raw["patient_level"] is not True or "kind" in raw):    # only as true, only on a report
+        raise PackError("PACK_INVALID")
     ok = (is_report_id(raw["id"]) and raw["source"] in SOURCES and raw["file"] == f"{raw['id']}.sql"
           and isinstance(raw["sha256"], str) and _SHA.fullmatch(raw["sha256"]) and isinstance(raw["after_hours"], bool)
           and type(raw["max_rows"]) is int and 0 < raw["max_rows"] <= MAX_ROWS_LIMIT and isinstance(raw["origin"], str))
     if not ok:
         raise PackError("PACK_INVALID")
     return Query(raw["id"], raw["source"], raw["file"], raw["sha256"], raw["after_hours"], raw["max_rows"], raw["origin"],
-                 raw.get("heavy", False), raw.get("kind", "report"))
+                 raw.get("heavy", False), raw.get("kind", "report"), raw.get("patient_level", False))
 
 
 def parse_manifest(data: bytes) -> Manifest:

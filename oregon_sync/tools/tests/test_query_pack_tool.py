@@ -407,3 +407,47 @@ def test_all_appointments_extract_is_every_year_and_status_without_names_or_ssn(
     assert "a.ApptKind = 1" in sql and "@" not in sql
     assert not re.search(r"ApptStart|Canceled|Status\b", sql.split("\nWHERE ")[1].split("\nORDER BY ")[0])  # every year and status
     assert not re.search(r"pp\.(SSN|Last|First|Address1|Phone1|Email\w*)\b|a\.Notes", sql)    # minimum necessary
+
+
+# ---------- patient-level reports (agent 3.7.0)
+def _with_patient_level(root: Path) -> Path:
+    folder = root / "8_ehr_patient_level"
+    folder.mkdir()
+    (folder / "L1_call_examples.sql").write_text("SELECT p.PATIENTID AS ehr_mrn FROM ML.PERSON p;\n", encoding="utf-8")
+    return root
+
+
+def test_collect_marks_the_patient_level_folder_and_only_it(tmp_path):
+    found = {c.id: c for c in tool.collect(_with_patient_level(_queries(tmp_path / "q")))}
+    assert found["L1"].patient_level and found["L1"].source == "ehr" and found["L1"].kind == "report"
+    assert not any(c.patient_level for i, c in found.items() if i != "L1")
+
+
+def test_build_writes_patient_level_only_for_those_queries(tmp_path):
+    out = tool.build(_with_patient_level(_queries(tmp_path / "q")), tmp_path / "packs", "20261217.3", KEY)
+    raw = {q["id"]: q for q in json.loads((out / "manifest.json").read_bytes())["queries"]}
+    assert raw["L1"]["patient_level"] is True and all("patient_level" not in q for i, q in raw.items() if i != "L1")
+    assert raw["L1"]["max_rows"] == tool.PATIENT_LEVEL_MAX_ROWS
+
+
+def _patient_level_result():
+    return _result_for_sent(key="migration/Oregon/sync/extracts/p/L1/x.csv.gz")
+
+
+def test_run_report_saves_a_patient_level_file_in_the_phi_folder(tmp_path):
+    sqs, s3 = FakeSqs([[_patient_level_result()]]), FakeS3()
+    s3.objects["migration/Oregon/sync/extracts/p/L1/x.csv.gz"] = gzip.compress(b"ehr_mrn\nT-1\n")
+    path = tool.run_report(sqs, s3, BUCKET, "c", "r", "20261217.3", "L1", tmp_path / "counts", wait_s=60,
+                           clock=iter(range(0, 1000, 20)).__next__, stamp="20261217_100000", phi_dir=tmp_path / "phi")
+    assert path == tmp_path / "phi" / "L1_20261217_100000.csv" and not (tmp_path / "counts").exists()
+
+
+@pytest.mark.parametrize("phi_dir", [None, "inside"])
+def test_run_report_refuses_a_patient_level_file_without_a_safe_folder(tmp_path, phi_dir):
+    sqs, s3 = FakeSqs([[_patient_level_result()]]), FakeS3()
+    s3.objects["migration/Oregon/sync/extracts/p/L1/x.csv.gz"] = gzip.compress(b"ehr_mrn\nT-1\n")
+    target = tool.APP.parents[2] / "query_results" if phi_dir == "inside" else None
+    with pytest.raises(tool.ToolError, match="patient data"):
+        tool.run_report(sqs, s3, BUCKET, "c", "r", "20261217.3", "L1", tmp_path / "counts", wait_s=60,
+                        clock=iter(range(0, 1000, 20)).__next__, phi_dir=target)
+    assert not (tmp_path / "counts").exists()

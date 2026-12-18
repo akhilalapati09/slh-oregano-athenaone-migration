@@ -831,6 +831,16 @@ Agent refusals (`run` prints them): `OUTSIDE_WINDOW`, `PACK_NOT_CONFIGURED` (no 
 `REPORT_IDENTIFIES_PATIENTS`, `REPORT_TOO_MANY_ROWS`, `QUERY_FAILED`. If `run` times out the command stays queued; the
 agent may be stopped or the query still running.
 
+**Patient-level reports (agent 3.7.0, 12/17).** A report that must return patient identifiers (MRN, PM id, document id) -
+e.g. real example charts for a client call - goes in `sql/oregon_migration_queries/8_ehr_patient_level/L<n>_*.sql` (EHR).
+`build` signs it with `patient_level: true` and a 5,000-row cap. The agent skips the identifier check for that query only,
+and uploads it under `sync/extracts/<pack>/<report>/` (the patient-data prefix), never `sync/reports/`. `run` saves it only
+under `%USERPROFILE%\oregon_work\query_results\<date>` (`--phi-results`); a folder inside the project is refused and
+nothing is saved. Every other report keeps `REPORT_IDENTIFIES_PATIENTS`. An agent before 3.7.0 refuses a whole pack that
+holds a patient-level entry (`PACK_INVALID`): update the agent first, then publish the pack. Ask the project owner before
+each patient-level run; the SQL itself has no patient data and is committed like any other query. First one: `L1`
+(call examples: #3 appends with the real addendum link, D5 typed notes, #13 unsigned / on hold).
+
 
 **Is the agent running?**
 - On ONA0067: the tray icon next to the clock (green waiting, blue running a command, amber last command failed, red AWS not

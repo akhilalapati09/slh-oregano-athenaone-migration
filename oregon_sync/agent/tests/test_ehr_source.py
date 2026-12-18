@@ -385,3 +385,18 @@ def test_user_list_loads_from_the_first_existing_file(tmp_path):
 
 def test_the_repo_user_list_is_found():
     assert len(ehr.load_user_pvids()) == 400
+
+
+def test_a_patient_level_report_may_carry_identifying_columns(tmp_path):
+    db, _ = stream_db(lambda sql, p: (["EHR_MRN", "DOCUMENT_ID"], [("TEST-1", 11)]))
+    out = tmp_path / "report.csv.gz"
+    assert EhrSource(db).report("SELECT 1 FROM DUAL", out, 10, patient_level=True) == 1
+    assert gz_rows(out)[1] == ["TEST-1", "11"]
+
+
+def test_a_patient_level_report_still_stops_over_max_rows(tmp_path):
+    db, _ = stream_db(lambda sql, p: (["EHR_MRN"], [(str(i),) for i in range(11)]))
+    out = tmp_path / "report.csv.gz"
+    with pytest.raises(EhrSourceError) as err:
+        EhrSource(db).report("SELECT 1 FROM DUAL", out, 10, patient_level=True)
+    assert err.value.code == "REPORT_TOO_MANY_ROWS" and not out.exists()

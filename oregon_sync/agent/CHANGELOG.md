@@ -6,6 +6,23 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.7.0 - 2026-12-17 - enhancement
+Patient-level reports (8_ehr_patient_level): identifiers allowed, uploaded with the patient data; all other reports keep the guard
+
+- New: **patient-level reports**. A query in `sql/oregon_migration_queries/8_ehr_patient_level/L<n>_*.sql` is signed with
+  `patient_level: true` and may return patient identifiers (MRN, PM id, document id) - e.g. real example charts for a client
+  call. Before this, every report was stopped with `REPORT_IDENTIFIES_PATIENTS` (12/17: the call-examples query Q35).
+- Where the file goes: the agent uploads a patient-level report under `sync/extracts/` (the patient-data prefix, like
+  run_extract), never under `sync/reports/`. `query_pack_tool run` saves it only under `oregon_work\query_results\<date>`
+  (`--phi-results`) and refuses a folder inside the project; nothing is saved then.
+- Kept: every other report still stops on an identifying column (`REPORT_IDENTIFIES_PATIENTS`). The flag is part of the signed
+  manifest, so it cannot be added without the pack key; it is written only as `true` and only on a report (not an extract).
+  Patient-level queries get a 5,000-row cap (`REPORT_TOO_MANY_ROWS`): example lists, not bulk pulls.
+- First query: `L1` - example charts for the 12/18 ONA call (#3 Ken's appends with the real addendum link, D5 typed notes,
+  #13 unsigned / on hold). No names, DOB, SSN, address or phone.
+- Compatibility: an agent before 3.7.0 refuses a whole pack that holds a patient-level entry (PACK_INVALID) - update first.
+- Deploy: `update` as usual (no RDP). Verified: 2,602 tests passed, 4 skipped (17 new); ruff clean.
+
 ## 3.6.0 - 2026-12-17 - enhancement
 Status icon for the 24x7 agent (8_status_icon.cmd); tray start-up warnings fixed
 

@@ -1046,23 +1046,28 @@ def _pack_query(command: Command, ctx: AgentContext, kind: str) -> tuple[str, qu
 def _run_report(command: Command, ctx: AgentContext, work: Path) -> Outcome:
     """One report query of a signed query pack (query_packs.PackStore): verified, run read-only on the EHR (or the PM
     database for source pm, 2.4.0), CSV uploaded under sync/reports/. Shareable aggregates only: an output column that
-    identifies a patient or more than max_rows rows stops the report and nothing is uploaded. after_hours queries run only
+    identifies a patient or more than max_rows rows stops the report and nothing is uploaded. A query signed patient_level
+    (3.7.0) may return identifiers and is uploaded with the patient data under sync/extracts/ instead. after_hours queries run only
     inside ctx.window. An extract entry is refused (run_extract only)."""
     sql, query = _pack_query(command, ctx, "report")
     pack, report = command.params["pack"], command.params["report"]
     path = work / "report.csv.gz"
     try:
         if query.source == "pm":                 # PM connection: its own query timeout (pm.QUERY_TIMEOUT_S)
-            rows = ctx.pm.report(sql, path, query.max_rows)
+            rows = ctx.pm.report(sql, path, query.max_rows, patient_level=query.patient_level)
         else:
             with _limits(ctx, HEAVY_LIMITS if query.heavy else REPORT_LIMITS):
-                rows = ctx.ehr.report(sql, path, query.max_rows)
+                rows = ctx.ehr.report(sql, path, query.max_rows, patient_level=query.patient_level)
     except SOURCE_ERRORS as exc:
         if exc.code in REPORT_GUARDS:
             raise Refused(exc.code) from None
         raise
-    artifact = _upload(ctx, path, keys.report_key(ctx.client, pack, report, command.command_id), rows)
-    return Outcome({"rows": rows}, [artifact], data={"pack": pack, "report": report, "query_sha256": query.sha256})
+    key_of = keys.extract_key if query.patient_level else keys.report_key
+    artifact = _upload(ctx, path, key_of(ctx.client, pack, report, command.command_id), rows)
+    data = {"pack": pack, "report": report, "query_sha256": query.sha256}
+    if query.patient_level:
+        data["patient_level"] = True
+    return Outcome({"rows": rows}, [artifact], data=data)
 
 
 def _run_extract(command: Command, ctx: AgentContext, work: Path) -> Outcome:

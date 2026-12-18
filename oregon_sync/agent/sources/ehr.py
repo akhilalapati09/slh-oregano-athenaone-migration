@@ -184,10 +184,11 @@ class EhrSource:
         _log.info("EHR extract: %d patients; %s", len(ids), ", ".join(f"{k} {v} rows" for k, v in counts.items()))
         return counts
 
-    def report(self, sql: str, out_path: Path, max_rows: int) -> int:
+    def report(self, sql: str, out_path: Path, max_rows: int, patient_level: bool = False) -> int:
         """One signed-pack report query streamed to out_path (gzip CSV); returns the row count. The header is checked first:
         a column that identifies a patient stops it (REPORT_IDENTIFIES_PATIENTS) before any row is written; more than
-        max_rows rows stops it (REPORT_TOO_MANY_ROWS). On any error out_path is removed. A database fault is
+        max_rows rows stops it (REPORT_TOO_MANY_ROWS). A patient_level query (signed as such, 3.7.0) skips the identifier
+        check only; the row limit stays. On any error out_path is removed. A database fault is
         EHR_REPORT_FAILED with the runner's error (clinical_extract.Transient for a transient one) chained."""
         if clinical_extract.network_path(str(out_path)):
             raise EhrSourceError("OUT_DIR_NOT_LOCAL", "report")
@@ -198,7 +199,7 @@ class EhrSource:
                 out = csv.writer(text, lineterminator="\n")
 
                 def header(columns: list[str]) -> None:
-                    if query_pack.identifying_columns(columns):
+                    if not patient_level and query_pack.identifying_columns(columns):
                         raise _ReportStop("REPORT_IDENTIFIES_PATIENTS")
                     out.writerow(columns)
 

@@ -175,3 +175,21 @@ def test_pm_source_entries_are_accepted():
     """2.4.0: PM report queries (7_pm_reports) run on the PM database through the same signed pack."""
     manifest = qp.parse_manifest(qp.manifest_bytes(_manifest(_entry(source="pm"))))
     assert manifest.queries[0].source == "pm"
+
+
+# ---------- patient-level reports (agent 3.7.0)
+def test_a_patient_level_report_entry_is_read():
+    q = qp.parse_manifest(qp.manifest_bytes(_manifest(_entry(patient_level=True)))).queries[0]
+    assert q.patient_level is True and q.kind == "report"
+
+
+def test_a_report_is_not_patient_level_by_default():
+    assert qp.parse_manifest(qp.manifest_bytes(_manifest())).queries[0].patient_level is False
+
+
+@pytest.mark.parametrize("over", [{"patient_level": False}, {"patient_level": "yes"}, {"patient_level": 1},
+                                  {"patient_level": True, "kind": "extract", "source": "pm"}])
+def test_patient_level_is_written_only_as_true_and_only_on_a_report(over):
+    with pytest.raises(qp.PackError) as err:
+        qp.parse_manifest(qp.manifest_bytes(_manifest(_entry(**over))))
+    assert err.value.code == "PACK_INVALID"

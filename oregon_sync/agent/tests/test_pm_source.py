@@ -600,3 +600,10 @@ def test_extract_query_fault_hides_driver_text(tmp_path):
     with pytest.raises(PmSourceError) as err:
         source.extract_query(REPORT_SQL, tmp_path / "extract.csv.gz", 10)
     assert err.value.code == "PM_EXTRACT_QUERY_FAILED" and SECRET not in str(err.value)
+
+
+def test_a_patient_level_report_may_carry_identifying_columns(tmp_path):
+    source, _ = _source(lambda sql, params: (("PatientProfileId", "n"), [(1, 2)]))
+    out = tmp_path / "report.csv.gz"
+    assert source.report(REPORT_SQL, out, 10, patient_level=True) == 1
+    assert _read_gz(out) == [["PatientProfileId", "n"], ["1", "2"]]
