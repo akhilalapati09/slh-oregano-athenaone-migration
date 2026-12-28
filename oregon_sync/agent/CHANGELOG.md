@@ -6,6 +6,37 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.8.0 - 2026-12-28 - enhancement
+documents_bucket option: document files to slh-rpa (PROD, Identity Name = bucket) or slh-rpa-intg; parts stay in the config bucket
+
+### Added
+- **New command option `documents_bucket`** (user 12/28): the bucket the document FILES of a command go to. Accepted by the
+  four document commands only: `extract_documents`, `extract_pm_files`, `extract_ehr_images`, `extract_note_text`. Any other
+  command that sends it fails with `BAD_PARAMS`.
+- Allowed buckets: `slh-rpa-intg` (tests) and `slh-rpa` (PROD, athena loads). athena's guidance: the Documents Identity Name
+  is the bucket name, so PROD loads use `--identity-name slh-rpa`. Any other name fails with `BUCKET_NOT_ALLOWED`, before
+  any patient data is read. The list is one constant (`common/keys.DOCUMENT_BUCKETS`), shared by the agent and the tool.
+- Only the document files move. Metadata parts, query packs, agent updates and every other upload stay in the configured
+  `bucket` (agent_config.json is unchanged; no config edit on ONA0067). Without the option nothing changes.
+
+### ETL builder (our side - not in the agent bundle)
+- `documents_tool plan --documents-bucket {slh-rpa-intg,slh-rpa}` stores the bucket on the run and sends it with every
+  batch. `verify` and `build` use the run's bucket by default and refuse a different `--bucket`.
+- Same day, commit 722dd41: visit file labels `Related to Office Visit: <PM appointment type> <MM/DD/YYYY> - <title>`
+  (`documents_tool build --appointments <PM_E05 csv>`, ONA 12/24; never "Progress Note").
+
+### Deploy
+- Not published yet (needs the project owner's OK): `agent_release_tool publish --version 3.8.0 --profile
+  slh-oregano-agent`, then the console's "Update agent" or `agent_release_tool update --version 3.8.0 --wait 900`.
+- Before the first PROD run: the agent's AWS user must be allowed to write to `slh-rpa` under
+  `migration/Oregon/sync/documents/` (not checked yet). An agent older than 3.8.0 refuses the option (`BAD_PARAMS`),
+  so a PROD run can never land in INTG silently.
+
+### Verified
+- New tests: files to the named bucket while the part stays in the config bucket; no option = config bucket; unknown bucket
+  refused before the PM source is read; option refused on non-document commands; startup wires the factory on the same
+  S3 client; tool plan / verify / build bucket rules. Full suite 3,243 passed, 8 skipped; ruff clean.
+
 ## 3.7.1 - 2026-12-18 - fix
 Release built and published from another PC (Praveen, after the handoff); no code change from 3.7.0
 

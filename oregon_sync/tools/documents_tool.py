@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from oregon_sync.agent.note_page import Location
+from oregon_sync.common import keys
 from oregon_sync.controller import athena_documents, document_labels
 from oregon_sync.controller.document_verify import verify_documents
 from oregon_sync.controller.row_hash import LoadError
@@ -79,6 +80,15 @@ def verify(s3: Any, bucket: str, runs: Path, run_id: str, out: Path) -> dict[str
     os.replace(tmp, path)
     found = Counter(result.values())
     return {state: found[state] for state in VERIFY_STATES}
+
+
+def documents_bucket(runs: Path, run_id: str, given: str | None) -> str:
+    """The bucket the run's document files went to (plan --documents-bucket; default the tool's bucket). A different
+    --bucket for verify / build is refused: the files would be looked for in the wrong bucket."""
+    planned = ext.load(runs, run_id).get("options", {}).get("documents_bucket")
+    if planned and given and given != planned:
+        raise ext.ToolError(f"run '{run_id}' sent its documents to {planned} - drop --bucket or use --bucket {planned}")
+    return planned or given or tool.DEFAULTS["bucket"]
 
 
 def _verified(runs: Path, run_id: str) -> dict[str, str]:
@@ -225,6 +235,12 @@ def read_locations(path: Path) -> dict[str, Location]:
         return {r["location_id"]: Location(r["address"], r["phone"]) for r in csv.DictReader(fh)}
 
 
+def _plan_options(a: argparse.Namespace) -> dict[str, Any] | None:
+    options = {**(pdf_options(a.pdf) if a.pdf else {}),
+               **({"documents_bucket": a.documents_bucket} if a.documents_bucket else {})}
+    return options or None
+
+
 def pdf_options(locations: Path) -> dict[str, Any]:
     """The extract_note_text parameters that also make the encounter PDFs."""
     return {"pdf": True, "locations": {k: list(v) for k, v in read_locations(locations).items()}}
@@ -252,8 +268,13 @@ def main(argv: list[str] | None = None) -> int:
     sub.choices["plan"].add_argument("--pdf", type=Path, default=None, metavar="LOCATIONS_CSV",
                                      help="with --note-text: the agent also builds each note's encounter PDF (agent 3.4.0); "
                                           "CSV with location_id, address, phone for the clinic lines of the page header")
-    for name in ("send", "fetch", "verify", "build"):
+    sub.choices["plan"].add_argument("--documents-bucket", choices=keys.DOCUMENT_BUCKETS, default=None,
+                                     help="where the agent puts the document FILES (agent 3.8.0+): slh-rpa-intg for tests, "
+                                          "slh-rpa for athena loads; parts stay in slh-rpa-intg")
+    for name in ("send", "fetch"):
         sub.choices[name].add_argument("--bucket", default=tool.DEFAULTS["bucket"])
+    for name in ("verify", "build"):
+        sub.choices[name].add_argument("--bucket", default=None, help="default: the run's --documents-bucket")
     for name in ("send", "fetch", "verify"):
         sub.choices[name].add_argument("--profile", default=core.DEFAULT_PROFILE)
     sub.choices["send"].add_argument("--max-batches", type=int, default=None)
@@ -276,7 +297,7 @@ def main(argv: list[str] | None = None) -> int:
             kind = PM_FILES_KIND if a.pm_files else IMAGES_KIND if a.ehr_images else NOTES_KIND if a.note_text else KIND
             documents = documents_from_file(a.note_text) if a.note_text else None
             ledger = ext.plan(a.runs, a.run_id, ids, a.batch_size, limit=a.limit, kind=kind, documents=documents,
-                              options=pdf_options(a.pdf) if a.pdf else None)
+                              options=_plan_options(a))
             print(*ext.status_lines(ledger), sep="\n")
         elif a.cmd == "status":
             print(*ext.status_lines(ext.load(a.runs, a.run_id)), sep="\n")
@@ -295,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"fetched {fetched} part(s), {kept} already here and verified -> {a.out}")
         elif a.cmd == "verify":
             s3, _ = tool._session(a.profile, tool.REGION)
-            found = verify(s3, a.bucket, a.runs, a.run_id, a.out)
+            found = verify(s3, documents_bucket(a.runs, a.run_id, a.bucket), a.runs, a.run_id, a.out)
             print("documents in S3: " + ", ".join(f"{k} {v}" for k, v in found.items()))
         elif a.cmd == "rejects":
             report = a.out / "client_report"
@@ -305,7 +326,8 @@ def main(argv: list[str] | None = None) -> int:
         else:
             name = PLACEHOLDER_IDENTITY if a.placeholder_identity else a.identity_name
             load = a.load or a.out / "athena"
-            counts = build(a.runs, a.run_id, a.out, a.bucket, name, load, a.max_rows, a.appointments)
+            bucket = documents_bucket(a.runs, a.run_id, a.bucket)
+            counts = build(a.runs, a.run_id, a.out, bucket, name, load, a.max_rows, a.appointments)
             if a.placeholder_identity:
                 print(f"TEST BUILD - Identity Name is {PLACEHOLDER_IDENTITY}: do not send these files to athena")
             print(", ".join(f"{k} {v}" for k, v in counts.as_dict().items()) + f" -> {load}")

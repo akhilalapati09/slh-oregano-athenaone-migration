@@ -3,4 +3,4 @@ used as the release version (versions/<v> folder, S3 release folder). Bump rule:
 enhancement -> MINOR, bug fix -> PATCH. Written only by `agent_release_tool build --bump {feature,enhancement,fix}`
 (history in CHANGELOG.md next to this file). No imports: the launcher reads it even when the agent's packages are broken."""
 
-AGENT_VERSION = "3.7.1"
+AGENT_VERSION = "3.8.0"

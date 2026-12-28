@@ -417,3 +417,15 @@ def test_is_running_command_exit_codes(tmp_path, monkeypatch, capsys):
     assert m.main(["is-running"]) == 1 and "not running" in capsys.readouterr().out
     with m.single_instance(lock):
         assert m.main(["is-running"]) == 0 and "running" in capsys.readouterr().out
+
+
+def test_build_runtime_wires_the_documents_bucket_option(files, monkeypatch):
+    st = m.clinical_extract.st
+    monkeypatch.setattr(st, "TNS_ALIAS", st.TNS_ALIAS)
+    runtime = m.build_runtime(load_config(files.config), load_secrets(files.secrets))
+    try:
+        assert runtime.ctx.config_bucket == "acme-sync" and runtime.ctx.document_uploader is None
+        prod = runtime.ctx.uploader_for("slh-rpa")
+        assert prod._bucket == "slh-rpa" and prod._s3 is runtime.ctx.uploader._s3     # same client, timeouts, retries
+    finally:
+        runtime.close()

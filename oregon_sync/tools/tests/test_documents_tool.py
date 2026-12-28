@@ -346,3 +346,35 @@ def test_build_cli_stops_on_an_appointments_file_without_the_columns(tmp_path, c
     assert dt.main(["build", "--run-id", "docval1", "--runs", str(runs), "--out", str(out), "--bucket", "slh-rpa",
                     "--identity-name", "slh-rpa", "--appointments", str(appts), "--load", str(tmp_path / "load")]) == 1
     assert "APPOINTMENT_COLUMNS_MISSING" in capsys.readouterr().err
+
+
+def test_plan_with_a_documents_bucket_sends_it_with_every_batch(tmp_path):
+    runs = tmp_path / "runs"
+    assert dt.main(["plan", "--run-id", "pmf2", "--runs", str(runs), "--ids-file", str(_ids(tmp_path, 2)), "--pm-files",
+                    "--batch-size", "1", "--documents-bucket", "slh-rpa"]) == 0
+    sqs = FakeSqs([[_reply()], [_reply("ok")]])
+    ext.send(sqs, "cmd", "res", runs, "pmf2", wait_s=600, clock=_ticks())
+    cmds = [decode_command(body) for _, body in sqs.sent]
+    assert [c.params["documents_bucket"] for c in cmds] == ["slh-rpa", "slh-rpa"]
+
+
+def test_plan_refuses_a_bucket_that_is_not_an_oregon_bucket(tmp_path):
+    with pytest.raises(SystemExit):
+        dt.main(["plan", "--run-id", "x1", "--runs", str(tmp_path / "runs"), "--ids-file", str(_ids(tmp_path, 1)),
+                 "--documents-bucket", "other-bucket"])
+
+
+def test_verify_and_build_use_the_runs_documents_bucket(tmp_path):
+    runs = tmp_path / "runs"
+    ext.plan(runs, "docval2", ["P1"], kind="extract_documents", options={"documents_bucket": "slh-rpa"})
+    assert dt.documents_bucket(runs, "docval2", None) == "slh-rpa"
+    assert dt.documents_bucket(runs, "docval2", "slh-rpa") == "slh-rpa"
+    with pytest.raises(ext.ToolError, match="slh-rpa"):
+        dt.documents_bucket(runs, "docval2", "slh-rpa-intg")
+
+
+def test_a_run_without_a_documents_bucket_uses_the_default_bucket(tmp_path):
+    runs = tmp_path / "runs"
+    ext.plan(runs, "docval3", ["P1"], kind="extract_documents")
+    assert dt.documents_bucket(runs, "docval3", None) == dt.tool.DEFAULTS["bucket"]
+    assert dt.documents_bucket(runs, "docval3", "slh-rpa-intg") == "slh-rpa-intg"

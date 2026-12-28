@@ -22,7 +22,7 @@ import ntpath
 import shutil
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, time
 from pathlib import Path
 from typing import Any
@@ -108,6 +108,31 @@ class AgentContext:
     root_probe: Any = field(default_factory=lambda: document_files.RootProbe())   # share reachability, remembered 15 min
     job: Any = None            # encounter_job.EncounterJob, the saved encounter run (encounter_run refused without it)
     free_bytes: Callable[[Path], int] = lambda path: shutil.disk_usage(path).free     # work drive free space (DISK_LOW)
+    config_bucket: str = ""            # the configured bucket (parts, packs, updates)
+    uploader_for: Any = None           # bucket name -> Uploader, for the documents_bucket option (3.8.0)
+    document_uploader: Any = None      # where document FILES go in this command; None = uploader
+
+
+# documents_bucket (3.8.0, user 12/28): the bucket for the document FILES of a command - INTG for tests, PROD for athena
+# loads (athena Identity Name = bucket name). Parts / packs / updates stay in the configured bucket.
+DOCUMENT_BUCKETS = keys.DOCUMENT_BUCKETS
+DOCUMENT_KINDS = {"extract_documents", "extract_pm_files", "extract_ehr_images", "extract_note_text"}
+
+
+def _with_documents_bucket(command: Command, ctx: AgentContext) -> tuple[Command, AgentContext]:
+    """Takes documents_bucket out of the params (the handlers check their own keys) and points the document uploads at it."""
+    if "documents_bucket" not in command.params:
+        return command, ctx
+    if command.kind not in DOCUMENT_KINDS:
+        raise Refused("BAD_PARAMS")
+    params = dict(command.params)
+    name = params.pop("documents_bucket")
+    command = replace(command, params=params)
+    if name == ctx.config_bucket:
+        return command, ctx
+    if name not in DOCUMENT_BUCKETS or ctx.uploader_for is None:
+        raise Refused("BUCKET_NOT_ALLOWED")
+    return command, replace(ctx, document_uploader=ctx.uploader_for(name))
 
 
 class Refused(Exception):
@@ -232,8 +257,9 @@ def _handler(body: Callable[[Command, AgentContext, Path], Outcome]) -> Handler:
         try:
             if not keys.is_id(command.command_id) or not keys.is_id(command.run_id):
                 raise Refused("BAD_PARAMS")
+            run_command, run_ctx = _with_documents_bucket(command, ctx)       # before any source is read
             with _work_dir(ctx.work_dir / command.command_id) as work:
-                outcome = body(command, ctx, work)
+                outcome = body(run_command, run_ctx, work)
         except Refused as exc:
             log.info("command %s kind=%s status=failed code=%s", log_ids(command.command_id, command.run_id), command.kind,
                      exc.code)
@@ -415,7 +441,7 @@ def _upload_document(ctx: AgentContext, path: Path, key_for: Callable[[str], str
     except ValueError:
         return _DocResult("rejected", "NAME_PATH_MISMATCH")
     try:
-        ctx.uploader.put(path, key, sha, ref=ref)
+        (ctx.document_uploader or ctx.uploader).put(path, key, sha, ref=ref)
     except UploadError as exc:
         if exc.transient:
             raise

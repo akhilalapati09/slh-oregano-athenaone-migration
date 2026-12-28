@@ -18,6 +18,9 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _SUFFIX = re.compile(r"(\.[A-Za-z0-9]+)?")
 _UNSAFE_NAME = re.compile(r"[^A-Za-z0-9_.-]+")
 MAX_FOLDER_PARTS, MAX_PART_CHARS = 4, 64
+# the buckets document FILES may go to (documents_bucket, 3.8.0, user 12/28): INTG for tests, PROD for athena loads -
+# athena's Identity Name is the bucket name
+DOCUMENT_BUCKETS = ("slh-rpa-intg", "slh-rpa")
 MAX_NAME_CHARS = 120                 # the original file name's stem in a document key (S3 allows 1,024 bytes per key)
 
 

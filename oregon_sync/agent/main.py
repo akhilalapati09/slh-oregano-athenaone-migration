@@ -158,6 +158,7 @@ def build_runtime(config: AgentConfig, secrets: Secrets, config_path: Path | Non
         client=config.client, pm=PmSource(pm_connect(config, secrets.pm_password, tls)),
         ehr=EhrSource(db, load_user_pvids()), document_roots=config.document_roots or load_document_roots(),
         attachments_root=config.attachments_root, manifest_file=config.manifest_file, uploader=Uploader(s3, config.bucket),
+        config_bucket=config.bucket, uploader_for=lambda bucket: Uploader(s3, bucket),   # documents_bucket option (3.8.0)
         work_dir=config.work_dir, window=config.window, now=datetime.now, started=datetime.now(),
         packs=PackStore(s3, config.bucket, config.client, config.state_dir / "query-packs", key) if key else None,
         updater=Updater(s3, config.bucket, config.client, key, BUNDLE_DIR, config_path) if key and config_path else None,
