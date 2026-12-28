@@ -6,6 +6,28 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.8.1 - 2026-12-28 - fix
+PDF: literal \r\n stored in a note (interface messages) printed as a line break; includes unpublished 3.8.0 documents_bucket
+
+### Fixed
+- **Literal `\r\n` in notes printed as characters** (user 12/28, typed-note sample run notetypes20261228). Some
+  interface-written notes (LinkLogic appointment messages) store a line break as the four characters `\r\n` (RTF-escaped
+  `\\r\\n`). The PDF showed them as text. Now the pair becomes a line break in RTF notes (`\line`) and in plain-text notes.
+  Only the pair: a lone `\n` stays as written (share paths such as `\\NSCIMS01\...`). The stored note text uploaded to S3 is
+  unchanged - only the PDF is affected.
+
+### Includes 3.8.0 (never published)
+- `documents_bucket` option: document files to `slh-rpa` (PROD, Identity Name = bucket) or `slh-rpa-intg`; parts, packs and
+  updates stay in the config bucket. Details in the 3.8.0 entry below.
+
+### Deploy
+- `agent_release_tool publish --version 3.8.1 --profile slh-oregano-agent`, then `agent_release_tool update --version 3.8.1
+  --wait 900` (or the console's "Update agent"). 3.8.0 was built locally but not published; 3.8.1 replaces it.
+
+### Verified
+- New tests (note_pdf): literal `\r\n` in an RTF note and in a plain-text note -> line break; a lone `\n` kept. Re-render of the
+  14 sample notes from their stored text: literal codes left 0 (the affected note had 12). Full suite 3,246 passed, 8 skipped.
+
 ## 3.8.0 - 2026-12-28 - enhancement
 documents_bucket option: document files to slh-rpa (PROD, Identity Name = bucket) or slh-rpa-intg; parts stay in the config bucket
 

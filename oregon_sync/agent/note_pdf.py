@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from functools import cache
@@ -394,11 +395,12 @@ class _Flow:
         self._empty_line = True                       # the open line has no text yet
 
     def rtf(self, rtf: str) -> None:
+        rtf = RTF_LITERAL_CRLF.sub(r"\\line ", rtf)
         self.blocks += read_rtf(rtf)
         self._empty_line = ends_with_par(rtf)
 
     def text(self, text: str) -> None:
-        first, *rest = text.replace("\r\n", "\n").split("\n")
+        first, *rest = text.replace(LITERAL_CRLF, "\n").replace("\r\n", "\n").split("\n")
         if first or self._empty_line:
             rest.insert(0, first)
         self._empty_line = bool(rest) and not rest[-1]
@@ -409,6 +411,12 @@ class _Flow:
     def line(self, text: str, form: Run) -> None:
         self.blocks.append(_paragraph(text, form))
         self._empty_line = False
+
+
+# Some interface-written notes (appointment messages) hold the characters \r\n as text - a line break that was escaped
+# when stored (user 12/28: shown as \r\n on the PDF). Only the pair is a break: a lone \n is kept (share paths: \\nscims01).
+LITERAL_CRLF = "\\r\\n"
+RTF_LITERAL_CRLF = re.compile(r"\\\\r\\\\n")       # the same pair as RTF stores it: \\r\\n
 
 
 def page_blocks(page: Page) -> list[Block]:

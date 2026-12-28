@@ -190,3 +190,24 @@ def test_failed_render_leaves_no_file(tmp_path):
 def test_missing_arial_or_courier_is_a_clear_fault(tmp_path):
     with pytest.raises(np.FontsMissing, match="FONT_MISSING:arial.ttf"):
         np.check_fonts(tmp_path)
+
+
+def _texts(blocks):
+    return [b.text for b in blocks if hasattr(b, "text")]
+
+
+def test_a_literal_backslash_r_backslash_n_stored_in_an_rtf_note_becomes_a_line_break():
+    # some interface-written notes (e.g. appointment messages) store the characters \r\n as text (RTF-escaped \\r\\n)
+    body = "\n".join(_texts(np.page_blocks(page(rtf_parts=(HEAD + r"Reason: Seizures\\r\\n11/10 LM offering\par}",)))))
+    assert "\\r" not in body and "Reason: Seizures\n11/10 LM offering" in body
+
+
+def test_a_literal_backslash_r_backslash_n_in_a_plain_text_note_becomes_a_line_break():
+    got = _texts(np.page_blocks(page(rtf_parts=(), text_parts=("Reason: Seizures\\r\\n11/10 LM offering",))))
+    assert "Reason: Seizures" in got and "11/10 LM offering" in got and not any("\\r" in t for t in got)
+
+
+def test_a_backslash_n_alone_is_kept_as_written():
+    # share paths such as \\NSCIMS01\scans hold \N and \s: only the pair \r\n is a line break
+    got = _texts(np.page_blocks(page(rtf_parts=(), text_parts=("File: \\\\nscims01\\notes\\x.pdf",))))
+    assert "File: \\\\nscims01\\notes\\x.pdf" in got
