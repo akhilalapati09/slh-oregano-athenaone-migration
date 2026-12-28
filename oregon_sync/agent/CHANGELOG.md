@@ -6,6 +6,16 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.7.1 - 2026-12-18 - fix
+Release built and published from another PC (Praveen, after the handoff); no code change from 3.7.0
+
+- Changed: version number only. Compared 12/24 with 3.7.0 file by file (agent.zip from S3): only `version.py`,
+  `README.md` and `MANIFEST.txt` differ. Release note not recorded - ask Praveen.
+- Same days, our side (not in the agent): query pack **20261222.1** - PM_E03 leaves out the staff-meeting placeholder
+  patient MEETING, NA (athena rejected all 121 rows of the 12/11 appointment file). Local SQL brought in line 12/24;
+  the locally rendered PM_E03 is identical to the S3 copy.
+- Deploy: `s3://slh-rpa-intg/migration/Oregon/query-packs/agent-releases/3.7.1/`; local copy `dist/agent_releases/3.7.1`.
+
 ## 3.7.0 - 2026-12-17 - enhancement
 Patient-level reports (8_ehr_patient_level): identifiers allowed, uploaded with the patient data; all other reports keep the guard
 

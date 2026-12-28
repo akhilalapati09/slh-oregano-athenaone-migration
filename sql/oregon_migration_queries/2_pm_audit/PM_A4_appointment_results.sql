@@ -17,7 +17,7 @@ DECLARE @FromDate date = '2027-01-19';  -- client decision 2026-11-25: appointme
 
 IF OBJECT_ID('tempdb..#appt') IS NOT NULL DROP TABLE #appt;
 SELECT a.AppointmentsId, a.OwnerId, a.ApptStart, a.ApptTypeId, a.FacilityId,
-       CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END AS provider_id,
+       COALESCE(a.DoctorId, a.ResourceId) AS provider_id,
        NULLIF(LTRIM(RTRIM(COALESCE(t.Name, a.Type))), '') AS type_name, t.Duration AS type_minutes,
        fac.ListName AS department, prv.ListName AS provider, prv.Type AS provider_kind,
        COALESCE(NULLIF(a.Duration, 0), DATEDIFF(MINUTE, a.ApptStart, a.ApptStop), t.Duration) AS minutes,
@@ -35,7 +35,7 @@ SELECT a.AppointmentsId, a.OwnerId, a.ApptStart, a.ApptTypeId, a.FacilityId,
   LEFT JOIN dbo.MedLists st         ON st.MedListsId        = pp.PatientStatusMId
   LEFT JOIN dbo.DoctorFacility fac  ON fac.DoctorFacilityId = a.FacilityId
   LEFT JOIN dbo.DoctorFacility res  ON res.DoctorFacilityId = a.ResourceId   -- Resource wins (ONA lead 12/11)
-  LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
+  LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
   LEFT JOIN dbo.ApptType t          ON t.ApptTypeId         = a.ApptTypeId
  WHERE a.ApptStart >= @FromDate;
 

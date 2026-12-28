@@ -12,7 +12,8 @@
                    DoctorId / ResourceId = provider), ApptType, MedLists (patient status).
    RULES (same as the ETL that builds the file, etl/sql/32_xform_appointment.sql)
      R1 Left out: other kinds (blocks, resources), canceled, before @FromDate, obsolete patients, patients without a last
-        name, first name or date of birth (athena requires them).
+        name, first name or date of birth (athena requires them), and the staff-meeting placeholder patient
+        MEETING, NA (not a patient visit; athena rejected all 121 in the 12/11 file; project owner 12/22).
      R2 Department, Provider Name and Appointment Type are the PM names. The client maps them to athena's names
         (client decision 2026-11-25). A blank Appointment Type has no type in PM either: athena requires one.
      R3 Duration = the appointment's minutes, else stop - start, else the type's default.
@@ -72,9 +73,9 @@ FROM dbo.Appointments a
 JOIN dbo.PatientProfile pp        ON pp.PatientProfileId = a.OwnerId
 LEFT JOIN dbo.MedLists st         ON st.MedListsId       = pp.PatientStatusMId
 LEFT JOIN dbo.DoctorFacility fac  ON fac.DoctorFacilityId = a.FacilityId
--- a PM Resource (Type 6: VFT OCT, infusion chairs, EEG, Injections) is the calendar, not the doctor (ONA lead 12/11)
+-- Provider = the appointment's Doctor; only when the Doctor is empty, the Resource (user 12/24; replaces the 12/11 Type 6 rule)
 LEFT JOIN dbo.DoctorFacility res  ON res.DoctorFacilityId = a.ResourceId
-LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
+LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
 LEFT JOIN dbo.ApptType t          ON t.ApptTypeId        = a.ApptTypeId
 CROSS APPLY (SELECT REPLACE(REPLACE(pp.SSN, '-', ''), ' ', '') AS d) s
 CROSS APPLY (SELECT NULLIF(LEFT(LTRIM(RTRIM(REPLACE(REPLACE(REPLACE(pp.Last, CHAR(13), ' '),
@@ -108,5 +109,6 @@ WHERE a.ApptKind = 1
   AND ISNULL(st.Description, '') NOT LIKE 'Obsolete%'
   AND ISNULL(pp.pstatus, 'A') <> 'O'
   AND n.last_name IS NOT NULL AND n.first_name IS NOT NULL AND pp.Birthdate IS NOT NULL
+  AND NOT (UPPER(n.last_name) = 'MEETING' AND UPPER(n.first_name) = 'NA')   -- staff-meeting placeholder, not a visit (12/22)
   AND pp.Created < DATEADD(day, 1, @CutoffDate)   -- same patients as PM_E01
 ORDER BY a.ApptStart, a.AppointmentsId;

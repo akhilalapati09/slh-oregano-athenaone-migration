@@ -7,7 +7,7 @@
    RULES
      R1 ApptKind = 1 (patient appointment), as PM_E03. No date and no status filter: Canceled and Status are columns.
      R2 Same patients as PM_E01 / PM_E03: not obsolete, registered on or before the cutoff.
-     R3 Provider as PM_E03: a PM Resource (Type 6) is the calendar, else the doctor. Both are given.
+     R3 Provider as PM_E03: the Doctor, else the Resource (12/24). Both are given.
    RUN : agent run_extract (query_pack_tool extract --report PM_E05), or SSMS -> "Save Results As...".
    ===================================================================================================== */
 SET NOCOUNT ON;
@@ -38,7 +38,7 @@ LEFT JOIN dbo.MedLists sm         ON sm.MedListsId       = a.ApptStatusMId
 LEFT JOIN dbo.DoctorFacility fac  ON fac.DoctorFacilityId = a.FacilityId
 LEFT JOIN dbo.DoctorFacility res  ON res.DoctorFacilityId = a.ResourceId
 LEFT JOIN dbo.DoctorFacility doc  ON doc.DoctorFacilityId = a.DoctorId
-LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
+LEFT JOIN dbo.DoctorFacility prv  ON prv.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
 LEFT JOIN dbo.ApptType t          ON t.ApptTypeId        = a.ApptTypeId
 WHERE a.ApptKind = 1
   AND ISNULL(st.Description, '') NOT LIKE 'Obsolete%'

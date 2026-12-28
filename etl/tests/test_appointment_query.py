@@ -45,15 +45,15 @@ def test_results_query_is_counts_only():
     assert not re.search(r"\b(INSERT|UPDATE|DELETE|MERGE|EXEC)\b", c) and "INTO #appt" in c
 
 
-RESOURCE_RULE = "CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END"
+PROVIDER_RULE = "COALESCE(a.DoctorId, a.ResourceId)"
+OLD_TYPE6_RULE = "res.Type = 6"
 
 
-def test_a_pm_resource_is_the_calendar_when_the_appointment_has_one():
-    """ONA lead 12/11: VFT OCT / infusion chairs / EEG / Injections (DoctorFacility.Type 6) were sent to the doctor's
-    calendar because COALESCE(DoctorId, ResourceId) lets the doctor win. A Type 6 resource now wins."""
+def test_the_provider_is_the_doctor_else_the_resource():
+    """12/24 (pack 20261224.1, replaces the 12/11 Type 6 rule): the appointment's Doctor is the provider; only when it is empty,
+    the Resource. The Type 6 rule sent doctors' visits to 'F_' resource calendars that athena rejected (Natalie 12/18)."""
     files = (E03, A4, ROOT / "etl" / "sql" / "10_src_views.sql")
     for f in files:
         c = re.sub(r"\s+", " ", code(f))
-        assert RESOURCE_RULE in c, f.name
-        assert "DoctorFacility res ON res.DoctorFacilityId = a.ResourceId" in c, f.name
-        assert c.count("COALESCE(a.DoctorId, a.ResourceId)") == c.count(RESOURCE_RULE), f.name
+        assert PROVIDER_RULE in c, f.name
+        assert OLD_TYPE6_RULE not in c, f.name

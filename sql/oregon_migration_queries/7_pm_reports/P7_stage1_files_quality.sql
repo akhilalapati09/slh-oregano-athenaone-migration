@@ -50,7 +50,7 @@ SELECT ISNULL(cal.ListName, '(none)') AS calendar, ISNULL(NULLIF(LTRIM(RTRIM(a.T
   LEFT JOIN dbo.ApptType t ON t.ApptTypeId = a.ApptTypeId
   LEFT JOIN dbo.DoctorFacility res ON res.DoctorFacilityId = a.ResourceId
   LEFT JOIN dbo.DoctorFacility cal
-         ON cal.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
+         ON cal.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
  WHERE a.ApptKind = 1 AND ISNULL(a.Canceled, 0) = 0 AND a.ApptStart >= '2027-01-19' AND t.ApptTypeId IS NULL
  GROUP BY cal.ListName, a.Type
  ORDER BY appointments DESC;

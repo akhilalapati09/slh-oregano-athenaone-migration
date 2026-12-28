@@ -2,7 +2,7 @@
 -- Counts and names only - no patient data. Each statement is one report: P6A..P6I (file name prefix + letter).
 -- P6 (user 12/11, after the P5 resource-calendar bug): look for other ways a future appointment can land wrong or be
 -- rejected by athena. Scope of every report: patient appointments (ApptKind 1), not canceled, on or after 12/01/2026.
--- "calendar" = the rule now in PM_E03 / the ETL: a PM Resource (DoctorFacility Type 6) wins, else DoctorId, else ResourceId.
+-- "calendar" = the rule now in PM_E03 / the ETL: DoctorId, else ResourceId (12/24; replaces the 12/11 Type 6 rule).
 -- P6A: status - PM appointment status (ApptStatusMId) and the Status text: a 'cancelled' / 'no show' / 'rescheduled' status
 -- on a row whose Canceled flag is 0 would still be migrated as a live booking.
 SELECT ISNULL(sm.Description, '(blank)') AS appt_status, ISNULL(NULLIF(LTRIM(RTRIM(a.Status)), ''), '(blank)') AS status_text,
@@ -34,7 +34,7 @@ SELECT ISNULL(cal.ListName, '(none)') AS calendar,
   FROM dbo.Appointments a
   LEFT JOIN dbo.DoctorFacility res ON res.DoctorFacilityId = a.ResourceId
   LEFT JOIN dbo.DoctorFacility cal
-         ON cal.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
+         ON cal.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
  WHERE a.ApptKind = 1 AND ISNULL(a.Canceled, 0) = 0 AND a.ApptStart >= '2026-12-01'
  GROUP BY cal.ListName, cal.Type, cal.Inactive
  ORDER BY appointments DESC;
@@ -58,7 +58,7 @@ SELECT ISNULL(NULLIF(LTRIM(RTRIM(COALESCE(t.Name, a.Type))), ''), '(no type)') A
 -- the same patient booked twice at the same start (on any calendar).
 WITH b AS (
   SELECT a.AppointmentsId AS id, a.OwnerId AS owner, a.ApptStart AS s, a.ApptStop AS e,
-         CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END AS cal
+         COALESCE(a.DoctorId, a.ResourceId) AS cal
     FROM dbo.Appointments a
     LEFT JOIN dbo.DoctorFacility res ON res.DoctorFacilityId = a.ResourceId
    WHERE a.ApptKind = 1 AND ISNULL(a.Canceled, 0) = 0 AND a.ApptStart >= '2026-12-01'),
@@ -79,7 +79,7 @@ SELECT ISNULL(cal.ListName, '(none)') AS calendar, COUNT(*) AS appointments,
 -- members end up on different calendars or different days (they will arrive in athena as separate appointments).
 WITH b AS (
   SELECT a.AppointmentsId AS id, a.ApptSetId AS set_id, a.ApptChainId AS chain_id, CAST(a.ApptStart AS date) AS d,
-         CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END AS cal
+         COALESCE(a.DoctorId, a.ResourceId) AS cal
     FROM dbo.Appointments a
     LEFT JOIN dbo.DoctorFacility res ON res.DoctorFacilityId = a.ResourceId
    WHERE a.ApptKind = 1 AND ISNULL(a.Canceled, 0) = 0 AND a.ApptStart >= '2026-12-01'),

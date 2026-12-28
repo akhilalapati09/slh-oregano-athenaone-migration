@@ -100,14 +100,14 @@ GO
 CREATE OR ALTER VIEW src.appointment AS
 SELECT a.AppointmentsId AS appointments_id, a.OwnerId AS patient_profile_id, a.ApptKind AS appt_kind,
        a.Canceled AS canceled, a.ApptStart AS appt_start, a.ApptStop AS appt_stop, a.Duration AS duration,
-       a.FacilityId AS facility_id, fac.ListName AS facility_name, CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END AS provider_id,
+       a.FacilityId AS facility_id, fac.ListName AS facility_name, COALESCE(a.DoctorId, a.ResourceId) AS provider_id,
        prv.ListName AS provider_name, a.ApptTypeId AS appt_type_id, COALESCE(t.Name, a.Type) AS appt_type_name,
        t.Duration AS appt_type_duration, CAST(a.Notes AS nvarchar(max)) AS notes
   FROM $(SRC_DB).dbo.Appointments a
   LEFT JOIN $(SRC_DB).dbo.DoctorFacility fac ON fac.DoctorFacilityId = a.FacilityId
-  -- a PM Resource (Type 6: VFT OCT, infusion chairs, EEG, Injections) is the calendar, not the doctor (ONA lead 12/11)
+  -- Provider = the appointment's Doctor; only when the Doctor is empty, the Resource (user 12/24; replaces the 12/11 Type 6 rule)
   LEFT JOIN $(SRC_DB).dbo.DoctorFacility res ON res.DoctorFacilityId = a.ResourceId
-  LEFT JOIN $(SRC_DB).dbo.DoctorFacility prv ON prv.DoctorFacilityId = CASE WHEN res.Type = 6 THEN a.ResourceId ELSE COALESCE(a.DoctorId, a.ResourceId) END
+  LEFT JOIN $(SRC_DB).dbo.DoctorFacility prv ON prv.DoctorFacilityId = COALESCE(a.DoctorId, a.ResourceId)
   LEFT JOIN $(SRC_DB).dbo.ApptType t ON t.ApptTypeId = a.ApptTypeId;
 GO
 CREATE OR ALTER VIEW src.provider AS
