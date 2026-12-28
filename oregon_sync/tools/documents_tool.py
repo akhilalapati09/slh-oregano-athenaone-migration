@@ -14,7 +14,9 @@ build the athena Documents import files. Same ledger, send loop and fetch as cli
     py -m oregon_sync.tools.documents_tool rejects --run-id docval20261203 --out <same folder>   (client report of rejects)
     py -m oregon_sync.tools.documents_tool build  --run-id docval20261203 --out <same folder> --bucket slh-rpa-intg
                                                   (--identity-name <name from the athena Imports PM> | --placeholder-identity)
-                                                  [--load <folder>] [--max-rows 50000]
+                                                  [--load <folder>] [--max-rows 50000] [--appointments <PM_E05 csv>]
+       athena loads: --bucket slh-rpa --identity-name slh-rpa (Identity Name = the bucket name, athena guidance 12/28);
+       --appointments: visit files get 'Related to Office Visit: <PM appointment type> <date>' (ONA 12/24)
 
 verify writes <ledger folder>/verify.csv (S3 key -> verified | missing | mismatch; keys are content hashes, no PHI). build
 writes <load>/documents/Documents_NNNN.csv + exceptions.csv and <load>/reconciliation.json (default <out>/athena); then run
@@ -33,7 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from oregon_sync.agent.note_page import Location
-from oregon_sync.controller import athena_documents
+from oregon_sync.controller import athena_documents, document_labels
 from oregon_sync.controller.document_verify import verify_documents
 from oregon_sync.controller.row_hash import LoadError
 from oregon_sync.tools import clinical_extract_tool as ext
@@ -88,10 +90,13 @@ def _verified(runs: Path, run_id: str) -> dict[str, str]:
 
 
 def build(runs: Path, run_id: str, out: Path, bucket: str, identity_name: str, load: Path,
-          max_rows: int = athena_documents.DEFAULT_MAX_ROWS) -> athena_documents.DocumentCounts:
+          max_rows: int = athena_documents.DEFAULT_MAX_ROWS,
+          appointments: Path | None = None) -> athena_documents.DocumentCounts:
     verified = _verified(runs, run_id)
     try:
-        return athena_documents.build_documents(_parts(out), verified, bucket, identity_name, load, max_rows)
+        types = document_labels.AppointmentTypes.from_csv(appointments) if appointments else None
+        return athena_documents.build_documents(_parts(out), verified, bucket, identity_name, load, max_rows,
+                                                appointments=types)
     except LoadError as exc:
         raise ext.ToolError(exc.code) from exc
 
@@ -260,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     identity.add_argument("--placeholder-identity", action="store_true", help="TEST BUILD only - never send to athena")
     sub.choices["build"].add_argument("--load", type=Path, default=None, help="output folder (default <out>/athena)")
     sub.choices["build"].add_argument("--max-rows", type=int, default=athena_documents.DEFAULT_MAX_ROWS)
+    sub.choices["build"].add_argument("--appointments", type=Path, default=None, metavar="PM_E05_CSV",
+                                      help="PM_E05 appointments (PHI): the appointment type in visit file labels")
     a = ap.parse_args(argv)
     try:
         if a.cmd == "plan":
@@ -298,7 +305,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             name = PLACEHOLDER_IDENTITY if a.placeholder_identity else a.identity_name
             load = a.load or a.out / "athena"
-            counts = build(a.runs, a.run_id, a.out, a.bucket, name, load, a.max_rows)
+            counts = build(a.runs, a.run_id, a.out, a.bucket, name, load, a.max_rows, a.appointments)
             if a.placeholder_identity:
                 print(f"TEST BUILD - Identity Name is {PLACEHOLDER_IDENTITY}: do not send these files to athena")
             print(", ".join(f"{k} {v}" for k, v in counts.as_dict().items()) + f" -> {load}")

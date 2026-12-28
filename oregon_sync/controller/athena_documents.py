@@ -24,6 +24,8 @@ Category 1 / Client Record Number 1 from the part; Document Link = s3://<bucket>
 address and phones blank. Tab characters are replaced by spaces (athena refuses them in notes). Department is passed through
 as the EHR location name: the department crosswalk (etl/ref/oregano/department.csv) is still empty - the validator
 (etl/validate_load.py) reports DEPARTMENT_CROSSWALK_EMPTY once.
+Internal Notes of files of visit documents: document_labels.label ('Related to Office Visit: <PM appointment type> <date>
+- <title>', ONA 12/24); appointment types from PM_E05 when given (reconciliation 'pm_appointment_types').
 Parts are read row by row, never all in memory."""
 from __future__ import annotations
 
@@ -36,6 +38,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
+from oregon_sync.controller.document_labels import NOTE, AppointmentTypes, label
 from oregon_sync.controller.document_verify import DocRef
 from oregon_sync.controller.row_hash import LoadError
 
@@ -201,7 +204,8 @@ def _merge_reconciliation(out_dir: Path, entry: dict) -> None:
 
 
 def build_documents(parts: Sequence[Path], verified: Mapping[str, str], bucket: str, identity_name: str, out_dir: Path,
-                    max_rows: int = DEFAULT_MAX_ROWS, now: datetime | None = None) -> DocumentCounts:
+                    max_rows: int = DEFAULT_MAX_ROWS, now: datetime | None = None,
+                    appointments: AppointmentTypes | None = None) -> DocumentCounts:
     if not identity_name.strip():
         raise LoadError("IDENTITY_NAME_MISSING", FOLDER)
     if max_rows < 1:
@@ -218,8 +222,10 @@ def build_documents(parts: Sequence[Path], verified: Mapping[str, str], bucket: 
         with (folder / EXCEPTIONS).open("w", newline="", encoding="utf-8") as exc_fh:
             exceptions = csv.writer(exc_fh, lineterminator="\n")
             exceptions.writerow(EXCEPTION_COLUMNS)
+            types = appointments or AppointmentTypes({})
             for row in read_parts(parts):
                 counts.rows += 1
+                row[NOTE] = label(row, types)            # visit files: 'Related to Office Visit: <type> <date>' (ONA 12/24)
                 kind, reason, athena = _classify(row, verified, bucket, identity_name.strip(), now)
                 setattr(counts, kind, getattr(counts, kind) + 1)
                 if athena is not None:
@@ -236,5 +242,6 @@ def build_documents(parts: Sequence[Path], verified: Mapping[str, str], bucket: 
     _merge_reconciliation(out_dir, {"counts": counts.as_dict(), "files": split.files,
                                     "may_error_files": [f"{MAY_ERROR_FOLDER}/{n}" for n in may_split.files],
                                     "identity_name": identity_name.strip(), "bucket": bucket,
+                                    "pm_appointment_types": appointments is not None,
                                     "built": now.strftime("%Y-%m-%d %H:%M")})
     return counts

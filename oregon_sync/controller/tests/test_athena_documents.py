@@ -274,3 +274,28 @@ def test_a_confidential_reject_is_not_in_the_may_error_index(tmp_path):
     row = meta("3", "1", status="rejected", reason="OVER_PAGE_LIMIT", s3_key=KEY_B, sha256=SHA_B, size="9",
                src_confidentiality="5")
     assert build(tmp_path, [row]).may_error == 0
+
+
+def test_a_visit_file_gets_the_related_to_label_with_the_pm_appointment_type(tmp_path):
+    from oregon_sync.controller.document_labels import AppointmentTypes
+    row = meta(src_doc_type="Office Visit", **{"Internal Notes/Description": "Office Visit 03/04/2020 - Follow up",
+                                               "Document Category": "Encounter Document - Progress Note"})
+    types = AppointmentTypes({("TP-1001", "03/04/2020"): ("Follow Up",)})
+    build(tmp_path, [row], appointments=types)
+    out = dict(zip(ad.HEADERS, read_csv(tmp_path / "load" / "documents" / "Documents_0001.csv")[1], strict=True))
+    assert out["Internal Notes/Description"] == "Related to Office Visit: Follow Up 03/04/2020 - Follow up"
+
+
+def test_without_an_appointments_file_a_visit_file_still_gets_the_label_without_progress_note(tmp_path):
+    row = meta(src_doc_type="Office Visit", **{"Internal Notes/Description": "Office Visit 03/04/2020 - Follow up",
+                                               "Document Category": "Encounter Document - Progress Note"})
+    build(tmp_path, [row])
+    out = dict(zip(ad.HEADERS, read_csv(tmp_path / "load" / "documents" / "Documents_0001.csv")[1], strict=True))
+    assert out["Internal Notes/Description"] == "Related to Office Visit: 03/04/2020 - Follow up"
+
+
+def test_the_reconciliation_says_whether_pm_appointment_types_were_used(tmp_path):
+    from oregon_sync.controller.document_labels import AppointmentTypes
+    build(tmp_path, [meta()], appointments=AppointmentTypes({}))
+    data = json.loads((tmp_path / "load" / "reconciliation.json").read_text(encoding="utf-8"))
+    assert data["documents"]["pm_appointment_types"] is True

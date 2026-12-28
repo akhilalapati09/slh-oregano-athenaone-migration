@@ -321,3 +321,28 @@ def test_external_user_documents_carry_no_names_birth_dates_or_file_paths(tmp_pa
     dt.rejects(_external_fixture(tmp_path), tmp_path / "report")
     text = (tmp_path / "report" / dt.EXTERNAL_FILE).read_text(encoding="utf-8")
     assert not any(s in text for s in ("TESTPATIENT", "01/15/1970", "Scan_", "\\\\server", "DOCTOR"))
+
+
+def test_build_cli_reads_pm_appointment_types_for_visit_labels(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    ext.plan(runs, "docval1", ["P1"], kind="extract_documents")
+    out = _fetched(tmp_path, {"b0001": [meta()]})
+    dt.verify(HeadS3({KEY_A: (10, SHA_A, False)}), "bucket", runs, "docval1", out)
+    appts = tmp_path / "appts.csv"
+    appts.write_text("Client Record Number,Appointment Date,Start Time,Appointment Type,Canceled\n", encoding="utf-8")
+    assert dt.main(["build", "--run-id", "docval1", "--runs", str(runs), "--out", str(out), "--bucket", "slh-rpa",
+                    "--identity-name", "slh-rpa", "--appointments", str(appts), "--load", str(tmp_path / "load")]) == 0
+    recon = json.loads((tmp_path / "load" / "reconciliation.json").read_text(encoding="utf-8"))
+    assert recon["documents"]["pm_appointment_types"] is True and recon["documents"]["identity_name"] == "slh-rpa"
+
+
+def test_build_cli_stops_on_an_appointments_file_without_the_columns(tmp_path, capsys):
+    runs = tmp_path / "runs"
+    ext.plan(runs, "docval1", ["P1"], kind="extract_documents")
+    out = _fetched(tmp_path, {"b0001": [meta()]})
+    dt.verify(HeadS3({KEY_A: (10, SHA_A, False)}), "bucket", runs, "docval1", out)
+    appts = tmp_path / "appts.csv"
+    appts.write_text("a,b\n", encoding="utf-8")
+    assert dt.main(["build", "--run-id", "docval1", "--runs", str(runs), "--out", str(out), "--bucket", "slh-rpa",
+                    "--identity-name", "slh-rpa", "--appointments", str(appts), "--load", str(tmp_path / "load")]) == 1
+    assert "APPOINTMENT_COLUMNS_MISSING" in capsys.readouterr().err
