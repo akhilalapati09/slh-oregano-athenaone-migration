@@ -67,6 +67,9 @@ class FakeEhr:
         self.calls.append(f"image:{image_id}")
         return self.images.get(image_id)
 
+    def locations(self) -> dict:
+        return {}
+
     def note_text(self, document_id: str) -> list[tuple[str, str, str]]:
         self.calls.append(f"note:{document_id}")
         return self.notes.get(document_id, [])

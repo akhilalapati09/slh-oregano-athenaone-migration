@@ -95,3 +95,51 @@ def test_bad_parameters_are_refused(tmp_path, params):
     assert result.error_code == "BAD_PARAMS" and not up.files
 
 
+
+
+class PlacesEhr(FakeEhr):
+    """FakeEhr that also answers ehr.locations() (the EHR location table)."""
+
+    def __init__(self, *a, places=None, **kw):
+        super().__init__(*a, **kw)
+        self.places = places
+
+    def locations(self):
+        self.calls.append("locations")
+        if isinstance(self.places, Exception):
+            raise self.places
+        return dict(self.places or {})
+
+
+def run_places(tmp_path, notes, places, **params):
+    uploader = FakeUploader()
+    ehr = PlacesEhr(s09=[doc(n, src_location_id="9") for n in notes], notes={n: [("0", n, t)] for n, t in notes.items()},
+                    prints={n: PRINT for n in notes}, places=places)
+    params = {"pdf": True, "locations": PLACES, **params}
+    return _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", document_ids=list(notes), **params), uploader, ehr
+
+
+def test_a_clinic_missing_from_the_command_comes_from_the_ehr_location_table(tmp_path):
+    # user 12/28: notes of a 4th clinic had no address - every location of care is read from the EHR (LOCREG)
+    from oregon_sync.agent.note_page import Location
+    _result, up, ehr = run_places(tmp_path, {"301": RTF}, {"9": Location("9 Other Rd  Town, OR 97000", "(555) 010-0900")})
+    text = PdfReader(io.BytesIO(up.files[key("301")])).pages[0].extract_text()
+    assert "9 Other Rd" in text and "address" not in _part(up, "note_text")[0]["pdf_missing"]
+    assert ehr.calls.count("locations") == 1                                   # read once per command
+
+
+def test_the_command_locations_override_the_ehr_ones(tmp_path):
+    from oregon_sync.agent.note_page import Location
+    _result, up, _ehr = run_places(tmp_path, {"301": RTF}, {"9": Location("EHR address", "1")},
+                                   locations={"9": ["Given address", "2"]})
+    assert "Given address" in PdfReader(io.BytesIO(up.files[key("301")])).pages[0].extract_text()
+
+
+def test_the_ehr_locations_are_not_read_without_the_pdf_switch(tmp_path):
+    _result, _up, ehr = run_places(tmp_path, {"301": RTF}, {}, pdf=False)
+    assert "locations" not in ehr.calls
+
+
+def test_a_location_table_fault_fails_the_command_with_a_code(tmp_path):
+    result, up, _ehr = run_places(tmp_path, {"301": RTF}, EhrSourceError("EHR_LOCATIONS_READ_FAILED", "locations"))
+    assert result.status == "failed" and not up.files

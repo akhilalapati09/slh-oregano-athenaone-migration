@@ -6,6 +6,23 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.8.2 - 2026-12-28 - fix
+Note PDFs: clinic address/phone from the EHR location table for every location of care (a 4th clinic had none)
+
+### Fixed
+- **Clinic address missing on note PDFs** (user 12/28, sample run notetypes20261228). The clinic lines of the PDF header came
+  only from the command's `locations` (the controller's locations.csv, 3 clinics). Notes of another location of care got no
+  address (`pdf_missing=address`). With `pdf=true` the agent now reads every location from the EHR location table once per
+  command (`ehr.locations()`, as the visit run has since 3.5.0); the command's `locations` still override an entry. A location
+  table fault fails the command with `EHR_LOCATIONS_READ_FAILED` - no PDF with a missing header.
+
+### Verified
+- 4 new tests (test_extract_note_pdf): EHR location fills a clinic missing from the command, the command wins, not read without
+  pdf, a table fault fails the command. Full suite 3,250 passed, 8 skipped; ruff clean.
+
+### Deploy
+- `agent_release_tool publish --version 3.8.2`, then `agent_release_tool update --version 3.8.2 --wait 900`.
+
 ## 3.8.1 - 2026-12-28 - fix
 PDF: literal \r\n stored in a note (interface messages) printed as a line break; includes unpublished 3.8.0 documents_bucket
 

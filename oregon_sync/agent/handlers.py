@@ -940,7 +940,8 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     user (the user list must be loaded); anything else is NOT_IN_SCOPE and never read. One part per batch: the S09 columns
     + NOTE_PART_EXTRA + METADATA_DOC_EXTRA + NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA. The text itself is never converted.
     pdf=true (3.4.0) also builds each note's encounter PDF as athenaFlow prints it -> <patient>/<SDID>_encounter.pdf;
-    locations = {src_location_id: [address, phone]} gives the clinic lines of its header."""
+    The clinic lines of its header come from the EHR location table (3.8.2); locations = {src_location_id: [address, phone]}
+    overrides them."""
     params = command.params
     _check_keys(params, ("batch_id", "pm_patient_ids", "document_ids"), ("phase", "pdf", "locations"))
     pdf, places = _flag(params, "pdf"), _locations(params.get("locations", {}))
@@ -959,6 +960,8 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     out = work / "s09"
     with _limits(ctx, DOCUMENT_LIMITS):
         ctx.ehr.extract(ids, out, [NOTE_QUERY.split("_")[1]])
+        if pdf:     # every location of care from the EHR (3.8.2, user 12/28: a 4th clinic had no address); the command's win
+            places = {**ctx.ehr.locations(), **places}
     path = out / f"{NOTE_QUERY}.csv.gz"
     if not path.is_file():
         raise Refused("QUERY_FAILED")
