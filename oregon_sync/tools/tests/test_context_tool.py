@@ -227,6 +227,40 @@ def test_add_to_index_gives_up_after_five():
     assert s3.index()["objects"] == {"entries/2026/12/a.md": '"1"'}
 
 
+class NoListS3(FakeS3):
+    """Our IAM user has no s3:ListBucket: S3 answers a missing key with 403 AccessDenied, not 404."""
+
+    def get_object(self, Bucket: str, Key: str) -> dict[str, Any]:
+        if Key not in self.objects:
+            raise _client_error("AccessDenied", 403, "GetObject")
+        return super().get_object(Bucket=Bucket, Key=Key)
+
+
+def test_denied_read_counts_as_missing_without_list_permission():
+    s3 = NoListS3()
+    store = tool.Store(s3, denied_is_missing=True)
+    assert store.get("index.json") is None
+    store.put_new("entries/2026/12/a.md", b"x")
+    assert store.get("entries/2026/12/a.md")[0] == b"x"
+    with pytest.raises(tool.ContextError) as e:                 # an existing key is still never replaced
+        store.put_if("entries/2026/12/a.md", b"y", None)
+    assert _code(e) == "CONTEXT_CHANGED_SINCE_PULL"
+
+
+def test_denied_read_is_an_error_by_default():
+    with pytest.raises(tool.ContextError) as e:
+        tool.Store(NoListS3()).get("index.json")
+    assert _code(e) == "CONTEXT_S3_FAILED"
+
+
+def test_cli_store_treats_denied_as_missing(monkeypatch):
+    class Session:
+        def __init__(self, **_: Any) -> None: ...
+        def client(self, *a: Any, **k: Any) -> NoListS3: return NoListS3()
+    monkeypatch.setattr("boto3.session.Session", Session)
+    assert tool._store("p").denied_is_missing is True
+
+
 def test_s3_fault_is_context_s3_failed():
     with pytest.raises(tool.ContextError) as e:
         tool.Store(OfflineS3()).get("index.json")

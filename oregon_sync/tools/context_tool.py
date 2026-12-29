@@ -131,8 +131,10 @@ def _error(exc: ClientError) -> tuple[str, int | None]:
 class Store:
     """Get and conditional put under one prefix. Keys are relative to the prefix; nothing here deletes or lists."""
 
-    def __init__(self, s3: Any, bucket: str = BUCKET, prefix: str = PREFIX) -> None:
-        self.s3, self.bucket, self.prefix = s3, bucket, prefix
+    def __init__(self, s3: Any, bucket: str = BUCKET, prefix: str = PREFIX, denied_is_missing: bool = False) -> None:
+        """denied_is_missing: the caller has no s3:ListBucket, so S3 answers a missing key with 403 AccessDenied (12/29: our
+        user). Safe because every write is conditional - an existing key is still never replaced; a denied put still fails."""
+        self.s3, self.bucket, self.prefix, self.denied_is_missing = s3, bucket, prefix, denied_is_missing
 
     def get(self, key: str) -> tuple[bytes, str] | None:
         try:
@@ -141,6 +143,8 @@ class Store:
         except ClientError as exc:
             code, status = _error(exc)
             if code in ("NoSuchKey", "NotFound", "404") or status == 404:
+                return None
+            if self.denied_is_missing and (code == "AccessDenied" or status == 403):
                 return None
             raise ContextError("CONTEXT_S3_FAILED", f"get {key}: {code or status}") from exc
         except BotoCoreError as exc:
@@ -553,7 +557,7 @@ def _store(profile: str | None) -> Store:
     from botocore.config import Config
     session = boto3.session.Session(profile_name=profile, region_name=REGION)
     config = Config(connect_timeout=10, read_timeout=60, retries={"mode": "standard", "total_max_attempts": 3})
-    return Store(session.client("s3", config=config))
+    return Store(session.client("s3", config=config), denied_is_missing=True)     # no ListBucket on our user
 
 
 def _person(value: str | None) -> str:
