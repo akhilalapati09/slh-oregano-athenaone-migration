@@ -58,7 +58,7 @@ CATEGORICAL = {  # code columns counted by value; ONLY these known values are pr
                    "O2 Saturation", "Head Circumference", "Waist Circumference", "Pain Scale"},
     "Section Name": {"SOCIALHISTORY", "FAMILYHISTORY"}, "Document Category": DOC_CATEGORIES,
     "src_category": DOC_CATEGORIES | {"DROP", "SKIP", "UNMAPPED", "APPEND"},
-    "practice_owned": {"OWNER", "SIGNER", "BOTH", "N", "UNCONFIRMED"}, "home_location_expected": YN, "src_origin": {"I", "E"},
+    "practice_owned": {"OWNER", "SIGNER", "BOTH", "ADDENDUM", "N", "UNCONFIRMED"}, "home_location_expected": YN, "src_origin": {"I", "E"},
     "src_ehr_status": {"A", "I", "X", "O"}, "restricted_chart": YN,
     "src_status": {"S", "U", "H", "A"}, "src_was_given": {"Y", "N"}, "src_med_category": {"N", "D"}}
 DATE_RE = re.compile(r"^\d{2}/\d{2}/\d{4}( \d{2}:\d{2})?$")

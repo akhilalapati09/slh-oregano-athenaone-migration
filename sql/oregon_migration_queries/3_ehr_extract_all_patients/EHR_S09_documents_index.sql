@@ -27,6 +27,8 @@
                       owned nor signed by a practice user -> include_flag N. practice_owned shows which condition
                       matched (OWNER / SIGNER / BOTH / N); until the allowlist is signed off it shows 'UNCONFIRMED'
                       and nothing is excluded (README D12).
+                   R7b #37 (client 12/28 'If attached, keep attached. Bring both.'): another practice's signed document
+                      that carries a signed ONA addendum moves too - practice_owned ADDENDUM (oadd CTE).
    Audit columns : src_signed_by / src_final_signature, src_origin (I internal / E external) + src_external_source /
                    src_external_doc_id (interface or C-CDA sender), src_confidentiality, src_visible_doc_id (the ID users
                    see in athenaFlow), src_db_created / src_db_updated, practice_owned.
@@ -96,7 +98,11 @@ dmap AS (
              THEN 'SKIP'
            WHEN dt.DESCRIPTION IS NULL THEN 'SKIP'
            ELSE 'UNMAPPED' END AS category
-    FROM ML.DOCTYPES dt)
+    FROM ML.DOCTYPES dt),
+oadd AS (  -- #37 (client 12/28): a signed ONA addendum (Append) on another practice's document - "Bring both"
+  SELECT DISTINCT a.XID AS SDID FROM ML.DOCUMENT a JOIN pat ON pat.PID = a.PID JOIN dmap am ON am.DTID = a.DOCTYPE
+   WHERE a.STATUS = 'S' AND am.category = 'APPEND'
+     AND (a.USRID IN (SELECT PVID FROM ona) OR a.PUBUSER IN (SELECT PVID FROM ona)))
 SELECT /*csv*/
   'Legacy Patient ID' AS "Record Number Category 1", pat.pm_patient_id AS "Client Record Number 1",
   pat.LASTNAME AS "Last Name", pat.FIRSTNAME AS "First Name", TO_CHAR(pat.DATEOFBIRTH, 'MM/DD/YYYY') AS "DOB",
@@ -126,21 +132,23 @@ SELECT /*csv*/
   TO_CHAR(d.DB_CREATE_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_created,
   TO_CHAR(d.DB_UPDATED_DATE, 'MM/DD/YYYY HH24:MI') AS src_db_updated,
   CASE WHEN os.n = 0 THEN 'UNCONFIRMED' WHEN ow.PVID IS NOT NULL AND sg.PVID IS NOT NULL THEN 'BOTH'
-       WHEN ow.PVID IS NOT NULL THEN 'OWNER' WHEN sg.PVID IS NOT NULL THEN 'SIGNER' ELSE 'N' END AS practice_owned,
+       WHEN ow.PVID IS NOT NULL THEN 'OWNER' WHEN sg.PVID IS NOT NULL THEN 'SIGNER'
+       WHEN ad.SDID IS NOT NULL THEN 'ADDENDUM' ELSE 'N' END AS practice_owned,
   CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'N'
        WHEN NVL(m.category, 'SKIP') IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN 'N'
-       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'N' ELSE 'Y' END             AS include_flag,
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL AND ad.SDID IS NULL THEN 'N' ELSE 'Y' END             AS include_flag,
   CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'not signed (unsigned / on hold / in progress) - review'
        WHEN m.category = 'DROP' THEN 'system / superseded / error document type'
        WHEN NVL(m.category, 'SKIP') = 'SKIP' THEN 'client decision: document type not migrated (mapping sheet 11/29)'
        WHEN m.category = 'APPEND' THEN 'addendum - added to parent'
        WHEN m.category = 'UNMAPPED' THEN 'document type not mapped'
-       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'document not owned or signed by a practice user' END AS exclude_reason
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL AND ad.SDID IS NULL THEN 'document not owned or signed by a practice user' END AS exclude_reason
 FROM ML.DOCUMENT d
 JOIN pat ON pat.PID = d.PID
 CROSS JOIN onaset os
 LEFT JOIN ona ow      ON ow.PVID = d.USRID
 LEFT JOIN ona sg      ON sg.PVID = d.PUBUSER
+LEFT JOIN oadd ad     ON ad.SDID = d.SDID
 LEFT JOIN dmap m      ON m.DTID = d.DOCTYPE
 LEFT JOIN ML.LOCREG l ON l.LOCID = d.LOCOFCARE
 LEFT JOIN ML.USR u    ON u.PVID = d.USRID

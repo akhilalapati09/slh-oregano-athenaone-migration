@@ -867,6 +867,9 @@ NOTE_PRINT_EXTRA = ("print_home_phone", "print_provider", "print_signatures",  #
                     "print_header", "print_filed")                             # exact print (3.3.0)
 NOTE_PDF_EXTRA = ("pdf_status", "pdf_reason", "pdf_missing", "pdf_s3_key", "pdf_sha256")     # encounter PDF (3.4.0)
 IN_SCOPE_OWNERS = ("OWNER", "SIGNER", "BOTH")
+# documents also move when another practice's note carries a signed ONA addendum (#37, client 12/28: "Bring both");
+# the visit run (encounter_batch) keeps IN_SCOPE_OWNERS
+DOCUMENT_OWNERS = (*IN_SCOPE_OWNERS, "ADDENDUM")
 MAX_NOTE_DATA2_BYTES = 50 * 1024 * 1024       # athena's per-file limit; a DOCDATA2 note larger than this is not read (3.8.3)
 DATA2_PDF_CELLS = ["not_built", "NOTE_DOCDATA2", "", "", ""]   # XML notes: rendered once the sample shows the format
 
@@ -1006,7 +1009,7 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     lines: list[list[str]] = []
     for doc_id in dict.fromkeys(wanted):
         row = docs.get(doc_id)
-        if row is None or row.get("src_status") != "S" or row.get("practice_owned") not in IN_SCOPE_OWNERS:
+        if row is None or row.get("src_status") != "S" or row.get("practice_owned") not in DOCUMENT_OWNERS:
             counts["excluded"] += 1
             items.append(Item(doc_id, "excluded", "NOT_IN_SCOPE"))
             continue

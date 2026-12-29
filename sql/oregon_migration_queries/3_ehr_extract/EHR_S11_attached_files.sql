@@ -7,7 +7,8 @@
                    ML.USR.
    Rules         : the parent document's rules are S09's, unchanged: R1 status, R2 clinical date, R3 the dmap category
                    mapping (identical text - a test enforces it), R5 department, R6 internal notes, R7 ownership (owner OR
-                   signer in the ona user list). practice_owned / include_flag / exclude_reason are computed exactly as S09.
+                   signer in the ona user list; R7b #37: another practice's document with a signed ONA addendum ->
+                   ADDENDUM). practice_owned / include_flag / exclude_reason are computed exactly as S09.
                    F1 src_file_ref = the file reference as stored (TRIM(MONIKER)): folder and file names (PHI). Only the
                       agent reads it (to find the file); it is never logged or sent in a message.
                    F2 src_file_extension = lower-case extension of the reference ('pdf'), blank when it has none.
@@ -93,7 +94,11 @@ dmap AS (
              THEN 'SKIP'
            WHEN dt.DESCRIPTION IS NULL THEN 'SKIP'
            ELSE 'UNMAPPED' END AS category
-    FROM ML.DOCTYPES dt)
+    FROM ML.DOCTYPES dt),
+oadd AS (  -- #37 (client 12/28): a signed ONA addendum (Append) on another practice's document - "Bring both"
+  SELECT DISTINCT a.XID AS SDID FROM ML.DOCUMENT a JOIN pat ON pat.PID = a.PID JOIN dmap am ON am.DTID = a.DOCTYPE
+   WHERE a.STATUS = 'S' AND am.category = 'APPEND'
+     AND (a.USRID IN (SELECT PVID FROM ona) OR a.PUBUSER IN (SELECT PVID FROM ona)))
 SELECT /*csv*/
   'Legacy Patient ID' AS "Record Number Category 1", pat.pm_patient_id AS "Client Record Number 1",
   pat.LASTNAME AS "Last Name", pat.FIRSTNAME AS "First Name", pat.MIDDLENAME AS "Middle Name",
@@ -124,14 +129,15 @@ SELECT /*csv*/
   CASE WHEN m.category = 'APPEND' THEN CASE WHEN os.n = 0 THEN 'UNCONFIRMED' WHEN COALESCE(ow.PVID, pow.PVID) IS NOT NULL AND COALESCE(sg.PVID, psg.PVID) IS NOT NULL THEN 'BOTH'
             WHEN COALESCE(ow.PVID, pow.PVID) IS NOT NULL THEN 'OWNER' WHEN COALESCE(sg.PVID, psg.PVID) IS NOT NULL THEN 'SIGNER' ELSE 'N' END
   ELSE CASE WHEN os.n = 0 THEN 'UNCONFIRMED' WHEN ow.PVID IS NOT NULL AND sg.PVID IS NOT NULL THEN 'BOTH'
-       WHEN ow.PVID IS NOT NULL THEN 'OWNER' WHEN sg.PVID IS NOT NULL THEN 'SIGNER' ELSE 'N' END END AS practice_owned,
+       WHEN ow.PVID IS NOT NULL THEN 'OWNER' WHEN sg.PVID IS NOT NULL THEN 'SIGNER'
+       WHEN ad.SDID IS NOT NULL THEN 'ADDENDUM' ELSE 'N' END END AS practice_owned,
   CASE WHEN m.category = 'APPEND' AND NVL(d.STATUS, '-') = 'S'
        THEN CASE WHEN pd.SDID IS NULL OR NVL(pd.STATUS, '-') <> 'S' THEN 'N'
                  WHEN NVL(pmap.category, 'SKIP') IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN 'N'
                  WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL AND pow.PVID IS NULL AND psg.PVID IS NULL THEN 'N' ELSE 'Y' END
   ELSE CASE WHEN NVL(d.STATUS, '-') <> 'S' THEN 'N'
        WHEN NVL(m.category, 'SKIP') IN ('DROP', 'SKIP', 'UNMAPPED', 'APPEND') THEN 'N'
-       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'N' ELSE 'Y' END END             AS include_flag,
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL AND ad.SDID IS NULL THEN 'N' ELSE 'Y' END END             AS include_flag,
   CASE WHEN m.category = 'APPEND' AND NVL(d.STATUS, '-') = 'S'
        THEN CASE WHEN pd.SDID IS NULL THEN 'addendum - parent document not found'
                  WHEN NVL(pd.STATUS, '-') <> 'S' THEN 'addendum - parent document not signed'
@@ -143,7 +149,7 @@ SELECT /*csv*/
        WHEN NVL(m.category, 'SKIP') = 'SKIP' THEN 'client decision: document type not migrated (mapping sheet 11/29)'
        WHEN m.category = 'APPEND' THEN 'addendum - added to parent'
        WHEN m.category = 'UNMAPPED' THEN 'document type not mapped'
-       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL THEN 'document not owned or signed by a practice user' END END AS exclude_reason,
+       WHEN os.n > 0 AND ow.PVID IS NULL AND sg.PVID IS NULL AND ad.SDID IS NULL THEN 'document not owned or signed by a practice user' END END AS exclude_reason,
   d.USRID AS src_owner_pvid, d.PUBUSER AS src_signer_pvid,                             -- user IDs only (B3: who owns it)
   d.CONFTYPE AS src_confidentiality,                                                    -- ML.CONFTYPES id; 0 / blank = none
   pd.SDID AS src_parent_document_id,                                                    -- addendum files only: the parent SDID
@@ -154,6 +160,7 @@ JOIN pat ON pat.PID = d.PID
 CROSS JOIN onaset os
 LEFT JOIN ona ow      ON ow.PVID = d.USRID
 LEFT JOIN ona sg      ON sg.PVID = d.PUBUSER
+LEFT JOIN oadd ad     ON ad.SDID = d.SDID
 LEFT JOIN dmap m      ON m.DTID = d.DOCTYPE
 LEFT JOIN ML.LOCREG l ON l.LOCID = d.LOCOFCARE
 LEFT JOIN ML.USR u    ON u.PVID = d.USRID

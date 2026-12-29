@@ -325,3 +325,16 @@ def test_the_visit_run_reads_no_docdata2(tmp_path):
     ctx, counts, items, lines = _ctx(tmp_path, ehr), {"rows": 0, "rejected": 0}, [], []
     texts, cells = h.move_note(ctx, _doc("301"), list(_doc("301")), False, {}, {}, tmp_path, counts, items, lines)
     assert (texts, cells) == ([], {}) and items[0].reason == "NOTE_EMPTY" and "data2:301" not in ehr.calls
+
+
+def test_other_practice_note_with_an_ona_addendum_is_moved_with_it(tmp_path):
+    """#37 (client 12/28): 'If attached, keep attached. Bring both.' - practice_owned ADDENDUM from S09."""
+    ehr = FakeEhr(s09=[_doc("301", owned="ADDENDUM")], notes={"301": [("0", "301", "Outside note"), ("1", "305", "ONA addendum")]})
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", document_ids=["301"])
+    assert result.counts["uploaded"] == 2 and not result.items
+    assert keys.patient_document_key(CLIENT, "TP-1001", "301", "note.txt", attachment_id="305") in uploader.files
+
+
+def test_the_visit_run_scope_is_unchanged_by_addendum_ownership():
+    assert "ADDENDUM" not in h.IN_SCOPE_OWNERS and "ADDENDUM" in h.DOCUMENT_OWNERS
