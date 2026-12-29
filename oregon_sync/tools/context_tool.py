@@ -65,6 +65,7 @@ _PASSWORD = re.compile(r"\b(?:password|passwd|pwd)\b[ \t]*[:=][ \t]*\S", re.IGNO
 _STANDALONE = r"(?<!\w)(?<!\d[,.])\d{%d,}(?!\w|[,.]\d)"
 _LONG_ID = re.compile(_STANDALONE % 9)
 _ID_LIKE = re.compile(_STANDALONE % 6)
+_YYYYMMDD = re.compile(r"20\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")   # a date in a file name, not an id
 _DATE = r"(?:\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[/-]\d{1,2}[/-]\d{2,4})"
 _DOB = re.compile(r"\b(?:dob|date of birth|birth ?date)\b[^\n]{0,20}?" + _DATE, re.IGNORECASE)
 
@@ -85,7 +86,7 @@ def guard(text: str, source: Path | None = None) -> None:
     m = _LONG_ID.search(text)
     if m:
         raise ContextError("CONTEXT_PHI_IDS", f"line {_line(text, m.start())} has a 9+ digit number (patient / document id?)")
-    ids = list(_ID_LIKE.finditer(text))
+    ids = [m for m in _ID_LIKE.finditer(text) if not _YYYYMMDD.fullmatch(m.group())]
     if len(ids) >= 3:
         raise ContextError("CONTEXT_PHI_IDS", f"{len(ids)} numbers of 6+ digits from line {_line(text, ids[0].start())} "
                                               "(an id list?)")

@@ -130,6 +130,16 @@ def test_guard_passes_project_text():
                "Patient files are saved only under oregon_work, never in the repo. 140,607 files / 98.8 GB.\n")
 
 
+def test_guard_passes_yyyymmdd_dates_in_file_names():
+    tool.guard("query_results/20261228, client-call-answers-20261126.md, Q39_20261228_203837.csv, run 20261229.\n")
+
+
+def test_guard_still_refuses_eight_digit_ids_that_are_not_dates():
+    with pytest.raises(tool.ContextError) as e:
+        tool.guard("ids 12345678, 23456789, 34567890\n")
+    assert _code(e) == "CONTEXT_PHI_IDS"
+
+
 def test_entry_key_layout():
     assert tool.entry_key(NOW, "akhil", "q40-findings") == "entries/2026/12/2026-12-29T101500_akhil_q40-findings.md"
 
