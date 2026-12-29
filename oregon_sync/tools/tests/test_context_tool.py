@@ -504,6 +504,26 @@ def test_cli_push_entry_and_status(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "nothing to push" in capsys.readouterr().out
 
 
+def test_local_version_follows_pushes_and_pulls(tmp_path: Path):
+    store = tool.Store(FakeS3())
+    assert tool.local_version(tmp_path / "a") == 0
+    tool.push_entry(store, tmp_path / "a", "akhil", "status", "pm", "one", "synthetic", now=NOW)
+    tool.push_entry(store, tmp_path / "a", "akhil", "status", "pm", "two", "synthetic", now=NOW)
+    assert tool.local_version(tmp_path / "a") == 2
+    tool.pull(store, tmp_path / "b", "praveen")
+    assert tool.local_version(tmp_path / "b") == 2
+
+
+def test_cli_shows_context_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture):
+    monkeypatch.setenv(tool.PERSON_ENV, "akhil")
+    monkeypatch.setattr(tool, "_store", lambda profile: tool.Store(FakeS3()))
+    ctx = str(tmp_path / "ctx")
+    assert tool.main(["push-entry", "--local", ctx, "--type", "status", "--stream", "pm", "--slug", "x", "--text", "y"]) == 0
+    assert "context: now v1" in capsys.readouterr().out
+    assert tool.main(["status", "--local", ctx]) == 0
+    assert capsys.readouterr().out.splitlines()[0] == "context: local copy at v1"
+
+
 # ---------- Task 4: init + templates ----------
 
 def _init(tmp_path: Path, confirm: Callable[[str], bool] = lambda text: True) -> list[Path]:

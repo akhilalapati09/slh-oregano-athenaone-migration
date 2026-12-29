@@ -408,6 +408,12 @@ def push_local(store: Store, local: Path, person: str) -> list[str]:
     return pushed
 
 
+def local_version(local: Path) -> int:
+    """The overall context number (index.json version) this copy last pulled or pushed; 0 = never synced."""
+    state = _load_state(local)
+    return max(state["pulled_version"], state["pushed_version"])
+
+
 def status(local: Path) -> list[str]:
     """Local changes not in S3 yet: edited or new summaries, entries never pushed, pushed keys not in the index."""
     state = _load_state(local)
@@ -648,6 +654,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.cmd == "status":
             pending = status(a.local)
+            print(f"context: local copy at v{local_version(a.local)}")
             print(*(f"not pushed: {k}" for k in pending), sep="\n") if pending else print("context: nothing to push")
             return 1 if pending else 0
         person = _person(a.person)
@@ -671,6 +678,7 @@ def main(argv: list[str] | None = None) -> int:
         elif a.cmd == "push-local":
             done = push_local(_store(a.profile), a.local, person)
             print(*(f"pushed {k}" for k in done), sep="\n") if done else print("context: nothing new to push")
+        print(f"context: now v{local_version(a.local)}")
         queued = _load_state(a.local)["unindexed"]
         if queued:
             print(f"WARNING: {len(queued)} pushed file(s) not in index.json yet - the next push adds them", file=sys.stderr)
