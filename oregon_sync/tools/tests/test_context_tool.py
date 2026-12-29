@@ -312,6 +312,12 @@ def test_pull_empty_bucket_is_version_zero(tmp_path: Path):
     assert (report.new_entries, report.changed, report.version) == ([], [], 0)
 
 
+def test_pull_with_no_index_says_so(tmp_path: Path):
+    report = tool.pull(tool.Store(FakeS3()), tmp_path / "a", "akhil")
+    (line,) = tool._pull_lines(report, tmp_path / "a")
+    assert "no shared index in S3 yet (or no read access)" in line and "up to date" not in line
+
+
 def test_pull_keeps_local_edit_and_saves_remote_copy(tmp_path: Path):
     store, a, b = tool.Store(FakeS3()), tmp_path / "a", tmp_path / "b"
     (b / "status.md").parent.mkdir(parents=True)

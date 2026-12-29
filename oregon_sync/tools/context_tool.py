@@ -589,6 +589,8 @@ def _confirm(text: str, yes: bool) -> bool:
 
 def _pull_lines(report: PullReport, local: Path) -> list[str]:
     if not (report.new_entries or report.changed or report.conflicts or report.skipped or report.missing):
+        if report.version == 0:
+            return [f"context: no shared index in S3 yet (or no read access) - working from the local copy {local}"]
         return [f"context: up to date (index v{report.version}) - {local}"]
     lines = [f"context: pulled index v{report.version} into {local}"]
     if report.new_entries:
