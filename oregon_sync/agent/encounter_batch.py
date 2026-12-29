@@ -118,7 +118,7 @@ class EncounterBatch:
         header = list(listed[0]) if listed else []
         names = {r["src_signer_pvid"]: r["src_signed_by"] for r in listed if r["src_signer_pvid"] and r["src_signed_by"]}
         counts: dict[str, int] = {"uploaded": 0, "rejected": 0, "failed": 0, "rows": 0, "print_failed": 0, "pdf": 0,
-                                  "pdf_failed": 0}
+                                  "pdf_failed": 0, "pdf_rejected": 0}
         items: list[Item] = []
         lines: list[list[str]] = []
         report: list[dict[str, Any]] = []

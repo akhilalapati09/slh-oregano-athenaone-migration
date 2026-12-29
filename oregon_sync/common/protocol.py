@@ -26,8 +26,8 @@ REASONS = (
     # extract_documents: attached files checked against athena's Documents limits (agent/sources/document_files.py)
     "FILE_REF_NOT_SUPPORTED", "UNSUPPORTED_FORMAT", "OVER_SIZE_LIMIT", "OVER_PAGE_LIMIT", "PAGE_COUNT_UNREADABLE",
     "FILE_READ_TIMEOUT", "ROOT_UNAVAILABLE", "DOCUMENT_KEY_INVALID", "DISK_LOW",
-    # extract_pm_files: a PM file shorter than the size the database reports for it
-    "SIZE_MISMATCH",
+    # extract_pm_files: a PM file shorter than the size the database reports for it; (3.11.0) its gzip storage is damaged
+    "SIZE_MISMATCH", "FILE_UNZIP_FAILED",
     # extract_note_text (2.7.0): a requested document that is not this batch's, not signed or not the practice's; no text
     "NOT_IN_SCOPE", "NOTE_EMPTY",
     # extract_note_text (3.1.0): the print fields (home phone, provider, signatures) of a note could not be read

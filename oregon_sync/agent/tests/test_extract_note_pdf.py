@@ -152,3 +152,16 @@ def test_docdata2_note_gets_no_pdf_yet(tmp_path):
     (row,) = _part(uploader, "note_text")
     assert (row["pdf_status"], row["pdf_reason"]) == ("not_built", "NOTE_DOCDATA2") and key("301") not in uploader.files
     assert result.counts["pdf"] == 0 and result.counts["pdf_failed"] == 0 and result.status == "ok"
+
+
+@pytest.mark.parametrize(("limit", "value", "reason"), [("MAX_PAGES", 0, "OVER_PAGE_LIMIT"),
+                                                        ("ATHENA_MAX_BYTES", 10, "OVER_SIZE_LIMIT")])
+def test_pdf_over_the_athena_limit_is_uploaded_and_flagged(tmp_path, monkeypatch, limit, value, reason):
+    from oregon_sync.agent.sources import document_files
+    monkeypatch.setattr(document_files, limit, value)
+    result, up = run(tmp_path, {"301": RTF})
+    (row,) = _part(up, "note_text")
+    assert key("301") in up.files and row["pdf_s3_key"] == key("301")
+    assert (row["pdf_status"], row["pdf_reason"]) == ("rejected", reason)
+    assert (result.counts["pdf"], result.counts["pdf_rejected"]) == (0, 1)
+    assert [(i.ref, i.status, i.reason) for i in result.items] == [("301:pdf", "rejected", reason)]

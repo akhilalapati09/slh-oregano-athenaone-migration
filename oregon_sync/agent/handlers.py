@@ -20,6 +20,7 @@ import json
 import logging
 import ntpath
 import shutil
+import zlib
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -672,7 +673,7 @@ def _pm_file_cells(f: pm_source.PmFile) -> list[str]:
 
 
 def _pm_file(ctx: AgentContext, f: pm_source.PmFile, data: bytes | None, files: Path) -> _FileResult:
-    """One PM file AS IT IS: empty -> FILE_EMPTY; over the ship limit -> OVER_SIZE_LIMIT (never read); fewer bytes than
+    """One PM file AS IT IS (gzip storage undone first: _pm_original): empty -> FILE_EMPTY; over the ship limit -> OVER_SIZE_LIMIT (never read); fewer bytes than
     the database size -> SIZE_MISMATCH (failed, never uploaded); otherwise checked against athena's limits (format, size,
     pages) and uploaded to keys.patient_document_key(<PM PatientId>, PM<attachment id>, pm_file_name) - a file rejected only
     for athena's limits is uploaded too and stays rejected with its key, as the EHR attached files."""
@@ -684,6 +685,12 @@ def _pm_file(ctx: AgentContext, f: pm_source.PmFile, data: bytes | None, files: 
         return _FileResult("rejected", "OVER_SIZE_LIMIT", size=str(f.bytes))
     if len(data) != f.bytes:
         return _FileResult("failed", "SIZE_MISMATCH", size=str(len(data)))
+    try:
+        data = _pm_original(data, document_files.SHIP_MAX_BYTES)
+    except ValueError:
+        return _FileResult("failed", "FILE_UNZIP_FAILED", size=str(f.bytes))
+    if data is None:
+        return _FileResult("rejected", "OVER_SIZE_LIMIT", size=str(f.bytes))
     name = pm_file_name(f)
     try:
         key = keys.patient_document_key(ctx.client, f.patient_id, f"PM{f.attachment_id}", name)
@@ -696,7 +703,7 @@ def _pm_file(ctx: AgentContext, f: pm_source.PmFile, data: bytes | None, files: 
         reason, pages = "", None
         if suffix not in document_files.ACCEPTED:
             reason = "UNSUPPORTED_FORMAT"
-        elif f.bytes > document_files.ATHENA_MAX_BYTES:
+        elif len(data) > document_files.ATHENA_MAX_BYTES:
             reason = "OVER_SIZE_LIMIT"
         else:
             try:
@@ -709,7 +716,28 @@ def _pm_file(ctx: AgentContext, f: pm_source.PmFile, data: bytes | None, files: 
         local.unlink(missing_ok=True)
     if up.status != "uploaded":
         return _FileResult(up.status, up.reason)
-    return _FileResult("rejected" if reason else "uploaded", reason, up.s3_key, up.sha256, str(f.bytes), _text(pages))
+    return _FileResult("rejected" if reason else "uploaded", reason, up.s3_key, up.sha256, str(len(data)), _text(pages))
+
+
+GZIP_MAGIC = b"\x1f\x8b"
+
+
+def _pm_original(data: bytes, limit: int) -> bytes | None:
+    """PM keeps most files gzip-compressed in PatientProfileAttachment.Data (pilot 12/29: every TIF and JPG): the original
+    file bytes; data that is not gzip is returned as it is. None = it unzips past limit (never fully unzipped); a damaged
+    or multi-part stream -> ValueError."""
+    if not data.startswith(GZIP_MAGIC):
+        return data
+    unzip = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        out = unzip.decompress(data, limit + 1)
+    except zlib.error as exc:
+        raise ValueError("gzip") from exc
+    if len(out) > limit:
+        return None
+    if not unzip.eof or unzip.unused_data:
+        raise ValueError("gzip")
+    return out
 
 
 def _extract_pm_files(command: Command, ctx: AgentContext, work: Path) -> Outcome:
@@ -1003,7 +1031,7 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     files = work / "files"
     files.mkdir()
     counts = {"rows": 0, "uploaded": 0, "excluded": 0, "rejected": 0, "failed": 0, "print_failed": 0,
-              **({"pdf": 0, "pdf_failed": 0} if pdf else {})}
+              **({"pdf": 0, "pdf_failed": 0, "pdf_rejected": 0} if pdf else {})}
     names = {r["src_signer_pvid"]: r["src_signed_by"] for r in docs.values() if r.get("src_signer_pvid") and r.get("src_signed_by")}
     items: list[Item] = []
     lines: list[list[str]] = []
@@ -1042,6 +1070,7 @@ def _note_pdf_cells(ctx: AgentContext, row: dict[str, str], texts: list[str], na
         unknown = note_pdf.PdfRenderer(ctx.now().date()).render(page, local)
         missing = " ".join([*page.missing, *(["characters"] if unknown else [])])
         key = keys.patient_document_key(ctx.client, row["Client Record Number 1"].strip(), doc_id, "encounter.pdf")
+        over = _over_athena_limit(local)
         up = _upload_document(ctx, local, lambda _sha: key, ref=f"{doc_id}:pdf")
     except UploadError:
         raise                                         # transient: the whole command is retried
@@ -1052,12 +1081,23 @@ def _note_pdf_cells(ctx: AgentContext, row: dict[str, str], texts: list[str], na
         up = _DocResult("failed", "PDF_RENDER_FAILED")
     finally:
         local.unlink(missing_ok=True)
+    if up.status == "uploaded" and over:              # moved like an over-limit attached file: in S3, on the reject list
+        counts["pdf_rejected"] += 1
+        items.append(Item(f"{doc_id}:pdf"[:MAX_REF_CHARS], "rejected", over))
+        return ["rejected", over, missing, up.s3_key, up.sha256]
     if up.status == "uploaded":
         counts["pdf"] += 1
         return [up.status, "", missing, up.s3_key, up.sha256]
     counts["pdf_failed"] += 1
     items.append(Item(f"{doc_id}:pdf"[:MAX_REF_CHARS], up.status, up.reason))
     return [up.status, up.reason or "", missing, "", ""]
+
+
+def _over_athena_limit(pdf: Path) -> str:
+    """athena's per-file limits for a built encounter PDF: OVER_SIZE_LIMIT (50 MB), OVER_PAGE_LIMIT (175 pages) or ""."""
+    if pdf.stat().st_size > document_files.ATHENA_MAX_BYTES:
+        return "OVER_SIZE_LIMIT"
+    return "OVER_PAGE_LIMIT" if document_files.count_pages(pdf, ".pdf") > document_files.MAX_PAGES else ""
 
 
 def _note_print_cells(ctx: AgentContext, doc_id: str, counts: dict[str, int], items: list[Item]) -> list[str]:

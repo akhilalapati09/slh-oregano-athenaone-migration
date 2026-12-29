@@ -160,3 +160,41 @@ def test_an_extensionless_pm_tif_is_checked_and_stored_as_a_tif(tmp_path):
     assert uploader.uploaded_keys()[0] == _key(41, "Scan_TESTPATIENT.tif")
     row = _part(uploader)[0]
     assert (row["src_file_extension"], row["pages"], row["Internal Notes/Description"]) ==         (".tif", "1", "PM file - Scan_TESTPATIENT.tif")
+
+
+def _tif(frames: int = 1) -> bytes:
+    from PIL import Image
+    buf = io.BytesIO()
+    first, *rest = [Image.new("1", (8, 8)) for _ in range(frames)]
+    first.save(buf, format="TIFF", save_all=True, append_images=rest)
+    return buf.getvalue()
+
+
+def test_a_gzip_stored_pm_file_is_unzipped_checked_and_uploaded_as_the_original(tmp_path):
+    tif = _tif(frames=2)
+    stored = gzip.compress(tif)
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, FakePmFiles([(_file(42, "Scan_TESTPATIENT", stored, ftype="tif"), stored)]), uploader))
+    assert result.counts["uploaded"] == 1 and not result.items
+    assert uploader.files[_key(42, "Scan_TESTPATIENT.tif")] == tif
+    row = _part(uploader)[0]
+    assert (row["status"], row["pages"], row["size"]) == ("uploaded", "2", str(len(tif)))
+    assert row["sha256"] == hashlib.sha256(tif).hexdigest()
+
+
+def test_a_gzip_pm_file_that_unzips_past_the_ship_limit_is_rejected_unread(tmp_path, monkeypatch):
+    from oregon_sync.agent.sources import document_files
+    stored = gzip.compress(b"\x00" * 4096)
+    monkeypatch.setattr(document_files, "SHIP_MAX_BYTES", 1024)
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, FakePmFiles([(_file(43, "Big_TESTPATIENT", stored, ftype="tif"), stored)]), uploader))
+    assert _key(43, "Big_TESTPATIENT.tif") not in uploader.files
+    assert [(i.status, i.reason) for i in result.items] == [("rejected", "OVER_SIZE_LIMIT")]
+
+
+def test_a_broken_gzip_pm_file_fails_and_is_not_uploaded(tmp_path):
+    stored = gzip.compress(_tif())[:-12]                         # cut short: no end of stream
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, FakePmFiles([(_file(44, "Cut_TESTPATIENT", stored, ftype="tif"), stored)]), uploader))
+    assert _key(44, "Cut_TESTPATIENT.tif") not in uploader.files
+    assert [(i.status, i.reason) for i in result.items] == [("failed", "FILE_UNZIP_FAILED")]

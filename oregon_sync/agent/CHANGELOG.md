@@ -6,6 +6,35 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.10.1 - 2026-12-29 - fix
+PM files unzipped to the original before checks and upload; encounter PDFs checked against athena's 50 MB / 175 pages
+
+### Fixed
+- **PM files are stored gzip-compressed** (`extract_pm_files`). The 12/29 pilot (`pmfpilot20261229`, 20 patients,
+  44 files) found every PM file in `PatientProfileAttachment.Data` starts with the gzip header `1f 8b`: all 36 TIFs
+  were rejected `PAGE_COUNT_UNREADABLE`, and the 8 JPGs were uploaded still compressed (athena could not open them).
+  The agent now undoes the gzip storage before any check (`handlers._pm_original`) and uploads the original file;
+  data without the gzip header is moved as before. Size limits, `size`, `sha256` and the page count are now of the
+  original file. A file that unzips past the ship limit is rejected `OVER_SIZE_LIMIT` without being fully unzipped;
+  a damaged or multi-part stream fails with the new reason `FILE_UNZIP_FAILED` and is not uploaded.
+- **Encounter PDFs are checked against athena's limits** (`extract_note_text` with `pdf`, and the visit run). A built
+  PDF over 50 MB or 175 pages is still uploaded but marked `rejected` / `OVER_SIZE_LIMIT` or `OVER_PAGE_LIMIT`, counted
+  in the new count `pdf_rejected` and listed as an item - the same rule as attached files. Before, it was marked
+  `uploaded` (risk: the 43 notes over 50 text chunks).
+
+### Changed
+- `common/protocol.REASONS` gains `FILE_UNZIP_FAILED`.
+
+### Verification
+- New tests: 3 in `test_extract_pm_files.py` (gzip original uploaded with 2 pages and the original's SHA-256; unzip
+  past the limit rejected; damaged stream failed), 2 in `test_extract_note_pdf.py` (page and size limit).
+- oregon_sync suite 2,729 passed / 4 skipped; ehr_bridge 373 passed.
+
+### Deploy
+- Publish, then `agent_release_tool update --version 3.10.1 --wait 900`; re-run the PM files pilot for the same 20
+  patients (expect 44 files, none `PAGE_COUNT_UNREADABLE`, every uploaded file starts with its real format header).
+- PM files moved by earlier runs (INTG tests only) are gzip blobs; they are replaced by re-running, never used.
+
 ## 3.10.0 - 2026-12-29 - enhancement
 Other practices' documents with a signed ONA addendum move with it (#37, practice_owned ADDENDUM)
 

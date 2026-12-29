@@ -23,7 +23,7 @@ def found() -> dict:
 def test_p1_is_three_pm_reports_in_the_pack():
     reports = found()
     assert {i: reports[i].source for i in P1} == dict.fromkeys(P1, "pm")
-    assert all(c.source == "ehr" for i, c in reports.items() if not i.startswith("P"))
+    assert all(c.source == "ehr" for i, c in reports.items() if not i.startswith(("P", "M")))   # M = PM patient level
 
 
 @pytest.mark.parametrize("rid", P1)
