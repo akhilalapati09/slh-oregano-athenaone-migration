@@ -6,6 +6,23 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.10.0 - 2026-12-29 - enhancement
+Other practices' documents with a signed ONA addendum move with it (#37, practice_owned ADDENDUM)
+
+### Changed
+- **Other practices' documents with a signed ONA addendum move with it** (client answer #37, 12/28 status call: "If attached,
+  keep attached. Bring both."). S09 / S11 / S12 (and the all-patients copies) gain an `oadd` CTE: a signed Append document owned
+  or signed by an ONA user marks its parent; the parent gets `practice_owned ADDENDUM` and `include_flag Y` (when signed, of a
+  migrated type). S10 already carries the signed addenda with the note. `extract_note_text` accepts ADDENDUM
+  (`handlers.DOCUMENT_OWNERS`); the visit run keeps `IN_SCOPE_OWNERS` (Stage 3 unchanged). Q37 on 12/18 counted 1,049 such
+  documents.
+
+### Verified
+- ehr_bridge text tests (S09 / S11 / S12 rule identical, ADDENDUM case), 2 agent tests. Full suite 3,311 passed, 8 skipped.
+
+### Deploy
+- `agent_release_tool publish --version 3.10.0`, then `agent_release_tool update --version 3.10.0 --wait 900`.
+
 ## 3.9.0 - 2026-12-29 - enhancement
 Notes stored as XML / other MIME data (ML.DOCDATA2) are moved as stored by extract_note_text
 
