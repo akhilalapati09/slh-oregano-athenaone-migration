@@ -61,6 +61,8 @@ DEFAULTS = {"client": "migration/Oregon", "region": REGION, "bucket": "slh-rpa-i
             "result_queue_url": f"https://sqs.{REGION}.amazonaws.com/{ACCOUNT}/slh-migration-oregano-sync-results"}
 AUDIT_DIR, REPORTS_DIR, PM_REPORTS_DIR, EXTRACT_DIR = "4_ehr_audit", "5_ehr_reports", "7_pm_reports", "1_pm_extract"
 PATIENT_LEVEL_DIR = "8_ehr_patient_level"   # reports that may return patient identifiers (MRNs, document ids): agent 3.7.0
+PM_PATIENT_LEVEL_DIR = "9_pm_patient_level"  # the same for PM (M<n>_*.sql; agent PmSource.report has patient_level since 3.7.0)
+PATIENT_LEVEL_DIRS = (PATIENT_LEVEL_DIR, PM_PATIENT_LEVEL_DIR)
 EXTRACTS = ("PM_E01", "PM_E02", "PM_E03",   # demographicsmatch, patientinsurance, future appointments (athena import files)
             "PM_E05")                       # all appointments (review list, 12/15) - nothing else
 RUN_ID, EXTRACT_RUN_ID = "reports", "extracts"
@@ -152,6 +154,7 @@ def collect(root: Path) -> list[Collected]:
     sources += [(f, f.stem.split("_")[0], "ehr") for f in sorted((root / REPORTS_DIR).glob("*.sql"))]
     sources += [(f, f.stem.split("_")[0], "pm") for f in sorted((root / PM_REPORTS_DIR).glob("P*_*.sql"))]
     sources += [(f, f.stem.split("_")[0], "ehr") for f in sorted((root / PATIENT_LEVEL_DIR).glob("L*_*.sql"))]
+    sources += [(f, f.stem.split("_")[0], "pm") for f in sorted((root / PM_PATIENT_LEVEL_DIR).glob("M*_*.sql"))]
     for code in EXTRACTS:
         files = sorted((root / EXTRACT_DIR).glob(f"{code}_*.sql"))
         if len(files) == 1:
@@ -163,7 +166,7 @@ def collect(root: Path) -> list[Collected]:
             qid = base if len(stmts) == 1 else base + "ABCDEFGHIJ"[n - 1]
             qp.check_read_only(sql)
             found.append(Collected(qid, f"{path.parent.name}/{path.name}#{n}", sql, source,
-                                   patient_level=path.parent.name == PATIENT_LEVEL_DIR))
+                                   patient_level=path.parent.name in PATIENT_LEVEL_DIRS))
     ids = [c.id for c in found]
     dupes = sorted({i for i in ids if ids.count(i) > 1})
     if dupes or not all(qp.is_report_id(i) for i in ids):
@@ -408,7 +411,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--wait", type=int, default=3600, help="seconds to wait for the result")
     run.add_argument("--results", type=Path, default=DEFAULT_RESULTS / datetime.now().strftime("%Y%m%d"))
     run.add_argument("--phi-results", type=Path, default=DEFAULT_PHI_RESULTS / datetime.now().strftime("%Y%m%d"),
-                     help="where a patient-level report (8_ehr_patient_level) is saved - outside the project folder")
+                     help="where a patient-level report (8_ehr / 9_pm_patient_level) is saved - outside the project folder")
     ex = sub.choices["extract"]
     ex.add_argument("--report", required=True, help="an extract id: " + ", ".join(EXTRACTS))
     ex.add_argument("--pack", default=None, help="default: the newest pack in --out")

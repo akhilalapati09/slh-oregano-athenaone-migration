@@ -423,6 +423,17 @@ def test_collect_marks_the_patient_level_folder_and_only_it(tmp_path):
     assert not any(c.patient_level for i, c in found.items() if i != "L1")
 
 
+
+def test_collect_marks_pm_patient_level_queries_as_pm_source(tmp_path):
+    root = _queries(tmp_path / "q")
+    folder = root / "9_pm_patient_level"
+    folder.mkdir()
+    (folder / "M1_file_examples.sql").write_text("SELECT a.PatientProfileId AS pm_patient_id FROM dbo.PatientProfileAttachment a;\n",
+                                                 encoding="utf-8")
+    found = {c.id: c for c in tool.collect(root)}
+    assert found["M1"].patient_level and found["M1"].source == "pm" and found["M1"].kind == "report"
+    assert not any(c.patient_level for i, c in found.items() if i != "M1")
+
 def test_build_writes_patient_level_only_for_those_queries(tmp_path):
     out = tool.build(_with_patient_level(_queries(tmp_path / "q")), tmp_path / "packs", "20261217.3", KEY)
     raw = {q["id"]: q for q in json.loads((out / "manifest.json").read_bytes())["queries"]}
