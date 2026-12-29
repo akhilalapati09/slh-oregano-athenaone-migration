@@ -86,9 +86,9 @@ d2 AS (
 pick AS (
   SELECT g.SDID, g.PID, g.doc_type,
          CASE WHEN g.XSLID IS NULL OR g.XSLID = 0 THEN '(none)' ELSE NVL(xs.DESCRIPTION, 'style sheet ' || g.XSLID) END AS style_sheet,
-         ROW_NUMBER() OVER (PARTITION BY CASE WHEN UPPER(xs.DESCRIPTION) LIKE '%CCD%' THEN 'CCD' ELSE g.doc_type END
+         ROW_NUMBER() OVER (PARTITION BY CASE WHEN NVL(g.XSLID, 0) <> 0 AND UPPER(xs.DESCRIPTION) LIKE '%CCD%' THEN 'CCD' ELSE g.doc_type END
                             ORDER BY g.CLINICALDATE DESC, g.SDID DESC) AS rn,
-         CASE WHEN UPPER(xs.DESCRIPTION) LIKE '%CCD%' THEN 'CCD style sheet' ELSE g.doc_type END AS sample_group
+         CASE WHEN NVL(g.XSLID, 0) <> 0 AND UPPER(xs.DESCRIPTION) LIKE '%CCD%' THEN 'CCD style sheet' ELSE g.doc_type END AS sample_group
     FROM gap g
     JOIN d2 ON d2.SDID = g.SDID
     LEFT JOIN ML.XSLDATA xs ON xs.XSLID = g.XSLID)
