@@ -867,6 +867,8 @@ NOTE_PRINT_EXTRA = ("print_home_phone", "print_provider", "print_signatures",  #
                     "print_header", "print_filed")                             # exact print (3.3.0)
 NOTE_PDF_EXTRA = ("pdf_status", "pdf_reason", "pdf_missing", "pdf_s3_key", "pdf_sha256")     # encounter PDF (3.4.0)
 IN_SCOPE_OWNERS = ("OWNER", "SIGNER", "BOTH")
+MAX_NOTE_DATA2_BYTES = 50 * 1024 * 1024       # athena's per-file limit; a DOCDATA2 note larger than this is not read (3.8.3)
+DATA2_PDF_CELLS = ["not_built", "NOTE_DOCDATA2", "", "", ""]   # XML notes: rendered once the sample shows the format
 
 
 def _note_parts(chunks: list[tuple[str, str, str]]) -> list[tuple[str, str, int]]:
@@ -880,26 +882,38 @@ def _note_parts(chunks: list[tuple[str, str, str]]) -> list[tuple[str, str, int]
 
 def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bool, names: dict[str, str],
               places: dict[str, Location], files: Path, counts: dict[str, int], items: list[Item],
-              lines: list[list[str]]) -> tuple[list[tuple[str, str]], dict[str, str]]:
+              lines: list[list[str]], read_data2: bool = False) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """Reads one note and uploads its parts (and its PDF) -> its (part document id, text) and its print / PDF cells; both
-    empty for an empty note. Adds the note's lines, counts and items."""
+    empty for an empty note. Adds the note's lines, counts and items. read_data2 (extract_note_text, 3.8.3): a note with no
+    typed text is read from ML.DOCDATA2 and moved as stored (note.xml / note.txt), no PDF yet; the visit run leaves it off."""
     doc_id = row["src_document_id"]
     with _limits(ctx, DOCUMENT_LIMITS):
         parts = _note_parts(ctx.ehr.note_text(doc_id))
-    if not parts or not any(text.strip() for _p, text, _n in parts):
-        counts["rows"] += 1
-        counts["rejected"] += 1
-        items.append(Item(doc_id, "rejected", "NOTE_EMPTY"))
-        lines.append([row.get(c, "") for c in header] + [doc_id, "", "0", "", "", "", "", "rejected", "NOTE_EMPTY"]
-                     + [""] * len(NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA))
-        return [], {}
+    data2 = None
+    if read_data2 and not any(text.strip() for _p, text, _n in parts):     # XML / other MIME content (3.8.3)
+        try:
+            with _limits(ctx, DOCUMENT_LIMITS):
+                segments = ctx.ehr.note_data2(doc_id, MAX_NOTE_DATA2_BYTES)
+        except ValueError:
+            return _note_rejected(row, header, doc_id, "OVER_SIZE_LIMIT", counts, items, lines)
+        data2 = b"".join(segments)
+        if not data2.strip():
+            return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines)
+        parts = [(doc_id, data2.decode("utf-8", errors="replace"), len(segments))]
+    if not any(text.strip() for _p, text, _n in parts):
+        return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines)
     printed = _note_print_cells(ctx, doc_id, counts, items)
     made = [""] * len(NOTE_PDF_EXTRA)
-    if pdf:
+    if pdf and data2 is not None:
+        made = list(DATA2_PDF_CELLS)
+    elif pdf:
         cells = row | dict(zip(NOTE_PRINT_EXTRA, printed, strict=True))
         made = _note_pdf_cells(ctx, cells, [text for _p, text, _n in parts], names, places, files, counts, items)
     for part_id, text, n in parts:
-        fmt = "rtf" if text.lstrip().startswith("{\\rtf") else "txt"
+        if data2 is not None:
+            fmt = "xml" if data2.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<") else "txt"
+        else:
+            fmt = "rtf" if text.lstrip().startswith("{\\rtf") else "txt"
         counts["rows"] += 1
         try:
             key = keys.patient_document_key(ctx.client, row["Client Record Number 1"].strip(), doc_id, f"note.{fmt}",
@@ -908,12 +922,13 @@ def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bo
             result = _FileResult("rejected", "DOCUMENT_KEY_INVALID")
         else:
             local = files / f"n{part_id}.{fmt}"
-            local.write_bytes(text.encode("utf-8"))
+            stored = data2 if data2 is not None else text.encode("utf-8")      # DOCDATA2 bytes exactly as stored
+            local.write_bytes(stored)
             try:
                 up = _upload_document(ctx, local, lambda _sha, k=key: k, ref=f"{doc_id}:{part_id}")
             finally:
                 local.unlink(missing_ok=True)
-            size = str(len(text.encode("utf-8")))
+            size = str(len(stored))
             result = _FileResult(up.status, up.reason, up.s3_key, up.sha256, size if up.s3_key else "")
         counts[result.status] += 1
         if result.status in ("rejected", "failed"):
@@ -923,6 +938,16 @@ def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bo
                      + printed + made)
     return ([(part_id, text) for part_id, text, _n in parts],
             dict(zip(NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA, printed + made, strict=True)))
+
+
+def _note_rejected(row: dict[str, str], header: list[str], doc_id: str, reason: str, counts: dict[str, int],
+                   items: list[Item], lines: list[list[str]]) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    counts["rows"] += 1
+    counts["rejected"] += 1
+    items.append(Item(doc_id, "rejected", reason))
+    lines.append([row.get(c, "") for c in header] + [doc_id, "", "0", "", "", "", "", "rejected", reason]
+                 + [""] * len(NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA))
+    return [], {}
 
 
 def write_note_lines(ctx: AgentContext, command_run: str, batch_id: str, work: Path, header: list[str],
@@ -939,7 +964,10 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     SDID>_note.<ext>). A document is read only when the batch's S09 list holds it, signed, owned or signed by a practice
     user (the user list must be loaded); anything else is NOT_IN_SCOPE and never read. One part per batch: the S09 columns
     + NOTE_PART_EXTRA + METADATA_DOC_EXTRA + NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA. The text itself is never converted.
+    A note with no typed text whose content is in ML.DOCDATA2 (XML results / reports, 3.8.3) is moved as stored ->
+    <SDID>_note.xml (or .txt), src_note_format xml, src_note_chunks = its segments; larger than 50 MB -> OVER_SIZE_LIMIT.
     pdf=true (3.4.0) also builds each note's encounter PDF as athenaFlow prints it -> <patient>/<SDID>_encounter.pdf;
+    a DOCDATA2 note gets pdf_status not_built / NOTE_DOCDATA2 until its rendering is built;
     The clinic lines of its header come from the EHR location table (3.8.2); locations = {src_location_id: [address, phone]}
     overrides them."""
     params = command.params
@@ -982,7 +1010,7 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
             counts["excluded"] += 1
             items.append(Item(doc_id, "excluded", "NOT_IN_SCOPE"))
             continue
-        move_note(ctx, row, header, pdf, names, places, files, counts, items, lines)
+        move_note(ctx, row, header, pdf, names, places, files, counts, items, lines, read_data2=True)
     artifact = write_note_lines(ctx, command.run_id, batch_id, work, header, lines)
     return Outcome(counts, [artifact], items, partial=bool(items))
 

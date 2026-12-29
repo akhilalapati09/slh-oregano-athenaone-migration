@@ -143,3 +143,12 @@ def test_the_ehr_locations_are_not_read_without_the_pdf_switch(tmp_path):
 def test_a_location_table_fault_fails_the_command_with_a_code(tmp_path):
     result, up, _ehr = run_places(tmp_path, {"301": RTF}, EhrSourceError("EHR_LOCATIONS_READ_FAILED", "locations"))
     assert result.status == "failed" and not up.files
+
+
+def test_docdata2_note_gets_no_pdf_yet(tmp_path):
+    uploader = FakeUploader()
+    ehr = FakeEhr(s09=[doc("301")], data2={"301": [b"<Report>x</Report>"]}, prints={"301": PRINT})
+    result = _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", document_ids=["301"], pdf=True, locations=PLACES)
+    (row,) = _part(uploader, "note_text")
+    assert (row["pdf_status"], row["pdf_reason"]) == ("not_built", "NOTE_DOCDATA2") and key("301") not in uploader.files
+    assert result.counts["pdf"] == 0 and result.counts["pdf_failed"] == 0 and result.status == "ok"

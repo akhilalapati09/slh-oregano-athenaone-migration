@@ -43,9 +43,10 @@ ODD = b"GEIMG\x00\x01" + b"\x00" * 24          # not a format we know: shipped a
 class FakeEhr:
     """Writes S12 / S09 rows as the runner would and serves image bytes and note chunks."""
 
-    def __init__(self, s12=(), s09=(), images=None, notes=None, user_pvids=USERS, prints=None):
+    def __init__(self, s12=(), s09=(), images=None, notes=None, user_pvids=USERS, prints=None, data2=None):
         self.s12, self.s09, self.user_pvids = list(s12), list(s09), tuple(user_pvids)
         self.images, self.notes, self.prints = dict(images or {}), dict(notes or {}), dict(prints or {})
+        self.data2 = dict(data2 or {})
         self.calls: list[str] = []
 
     @contextmanager
@@ -73,6 +74,13 @@ class FakeEhr:
     def note_text(self, document_id: str) -> list[tuple[str, str, str]]:
         self.calls.append(f"note:{document_id}")
         return self.notes.get(document_id, [])
+
+    def note_data2(self, document_id: str, max_bytes: int) -> list[bytes]:
+        self.calls.append(f"data2:{document_id}")
+        value = self.data2.get(document_id, [])
+        if isinstance(value, Exception):
+            raise value
+        return value
 
     def note_print(self, document_id: str) -> dict:
         self.calls.append(f"print:{document_id}")
@@ -218,6 +226,48 @@ def test_note_without_text_is_rejected(tmp_path):
     ehr = FakeEhr(s09=[_doc("301")], notes={"301": [("0", "301", "   ")]})
     result = _run(_ctx(tmp_path, ehr), "extract_note_text", document_ids=["301"])
     assert result.counts["rejected"] == 1 and result.items[0].reason == "NOTE_EMPTY"
+    assert ehr.calls == ["extract:S09", "note:301", "data2:301"]           # DOCDATA2 looked at before giving up (3.8.3)
+
+
+# ---------- notes whose content is in ML.DOCDATA2 (3.8.3, Q40: 6,267 text/xml documents) ----------
+
+XML = [b"<?xml version=\"1.0\"?><Report><Line>TESTPATIENT result ", b"normal</Line></Report>"]
+
+
+def test_note_in_docdata2_uploaded_as_stored(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301")], data2={"301": XML})
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", document_ids=["301"])
+    assert uploader.files[keys.patient_document_key(CLIENT, "TP-1001", "301", "note.xml")] == b"".join(XML)
+    assert ehr.calls == ["extract:S09", "note:301", "data2:301", "print:301"]
+    (row,) = _part(uploader, "note_text")
+    assert (row["src_part_document_id"], row["src_note_format"], row["src_note_chunks"]) == ("301", "xml", "2")
+    assert result.status == "ok" and result.counts["uploaded"] == 1
+
+
+def test_docdata2_text_that_is_not_xml_is_a_txt_file(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301")], data2={"301": [b"Plain report text"]})
+    uploader = FakeUploader()
+    _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", document_ids=["301"])
+    assert uploader.files[keys.patient_document_key(CLIENT, "TP-1001", "301", "note.txt")] == b"Plain report text"
+
+
+def test_blank_docdata2_is_still_an_empty_note(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301")], data2={"301": [b"  \r\n"]})
+    result = _run(_ctx(tmp_path, ehr), "extract_note_text", document_ids=["301"])
+    assert result.items[0].reason == "NOTE_EMPTY" and "print:301" not in ehr.calls
+
+
+def test_docdata2_over_the_size_limit_is_rejected_unread(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301")], data2={"301": ValueError("blob larger than max_bytes")})
+    result = _run(_ctx(tmp_path, ehr), "extract_note_text", document_ids=["301"])
+    assert result.counts["rejected"] == 1 and result.items[0].reason == "OVER_SIZE_LIMIT"
+
+
+def test_typed_text_wins_over_docdata2(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301")], notes={"301": [("0", "301", "Typed")]}, data2={"301": XML})
+    _run(_ctx(tmp_path, ehr), "extract_note_text", document_ids=["301"])
+    assert "data2:301" not in ehr.calls
 
 
 @pytest.mark.parametrize("ids", [[], ["12a"], ["1"] * 201])
@@ -268,3 +318,10 @@ def test_empty_note_reads_no_print_fields(tmp_path):
     ehr = FakeEhr(s09=[_doc("301")], notes={"301": [("0", "301", " ")]})
     _run(_ctx(tmp_path, ehr), "extract_note_text", document_ids=["301"])
     assert "print:301" not in ehr.calls
+
+
+def test_the_visit_run_reads_no_docdata2(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301")], data2={"301": XML})
+    ctx, counts, items, lines = _ctx(tmp_path, ehr), {"rows": 0, "rejected": 0}, [], []
+    texts, cells = h.move_note(ctx, _doc("301"), list(_doc("301")), False, {}, {}, tmp_path, counts, items, lines)
+    assert (texts, cells) == ([], {}) and items[0].reason == "NOTE_EMPTY" and "data2:301" not in ehr.calls

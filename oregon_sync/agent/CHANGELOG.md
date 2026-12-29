@@ -6,6 +6,30 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.9.0 - 2026-12-29 - enhancement
+Notes stored as XML / other MIME data (ML.DOCDATA2) are moved as stored by extract_note_text
+
+### Added
+- **Notes stored as XML / other MIME data are moved** (user 12/29, Q39/Q40 12/28). 6,267 moving documents (Progress Note - Exp,
+  Imaging, Lab, Outside Medical Records, EKG ...) have no text in ML.DOCDATA and no attached file: their content is in
+  ML.DOCDATA2 (BLOB segments, format "ASCII Text", at most 2 segments). `extract_note_text` now reads a note with no typed text
+  from DOCDATA2 (`ehr.note_data2`, the SDID bound; `Db.fetch_blobs` reads every segment inside the read-only transaction, the
+  total checked before any read) and moves it exactly as stored: `<SDID>_note.xml` (content starting with `<`) or
+  `<SDID>_note.txt`; `src_note_format` xml, `src_note_chunks` = segments. Over 50 MB -> rejected `OVER_SIZE_LIMIT`, unread;
+  blank -> `NOTE_EMPTY` as before. Typed text still wins (DOCDATA2 is not read when DOCDATA has text).
+- With `pdf=true` such a note gets `pdf_status not_built`, `pdf_reason NOTE_DOCDATA2` (no PDF, not a failure) until its
+  rendering is built from the live sample.
+- The visit run (`encounter_run`) is unchanged: it does not read DOCDATA2 (`move_note(read_data2=False)`).
+
+### Verified
+- 11 new tests (test_extract_ehr_images_and_notes, test_ehr_source_images_notes, test_extract_note_pdf): stored bytes, xml/txt
+  name, blank, over the limit unread, typed text wins, no PDF yet, visit run untouched, segment order inside the transaction,
+  NULL segments, bad id, typed database fault without driver text. Agent suite 873+ passed.
+
+### Deploy
+- `agent_release_tool publish --version 3.9.0`, then `agent_release_tool update --version 3.9.0 --wait 900`.
+- Query pack with `8_ehr_patient_level/L3_xml_document_samples.sql` (5 sample documents for the live run).
+
 ## 3.8.2 - 2026-12-28 - fix
 Note PDFs: clinic address/phone from the EHR location table for every location of care (a 4th clinic had none)
 

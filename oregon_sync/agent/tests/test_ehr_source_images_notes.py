@@ -106,6 +106,37 @@ def test_note_text_refuses_a_non_numeric_id():
     assert err.value.code == "INVALID_ID" and con.log == []
 
 
+def test_note_data2_segments_read_in_order_inside_the_transaction():
+    src, con = _source(lambda sql, p, log: (["DATA"], [(FakeLob(b"<a>", log),), (FakeLob(b"</a>", log),)]))
+    assert src.note_data2("301", 100) == [b"<a>", b"</a>"]
+    sql, params = con.log[0]
+    assert sql == ehr.DOCDATA2_SQL and params == {"sdid": "301"}
+    assert [e[0] for e in con.log[1:4]] == ["READ", "READ", "COMMIT"]
+
+
+def test_note_data2_null_segments_are_skipped_and_none_is_empty():
+    src, _ = _source(lambda sql, p, log: (["DATA"], [(None,)]))
+    assert src.note_data2("301", 100) == []
+
+
+def test_note_data2_over_the_limit_is_not_read():
+    src, con = _source(lambda sql, p, log: (["DATA"], [(FakeLob(b"x" * 6, log),), (FakeLob(b"y" * 6, log),)]))
+    with pytest.raises(ValueError):
+        src.note_data2("301", 10)
+    assert ("READ", None) not in con.log
+
+
+def test_note_data2_refuses_a_bad_id_and_types_a_database_fault():
+    src, con = _source(lambda *a: ([], []))
+    with pytest.raises(EhrSourceError) as err:
+        src.note_data2("301 OR 1=1", 10)
+    assert err.value.code == "INVALID_ID" and con.log == []
+    src, _ = _source(lambda *a: ([], []), error=RuntimeError("ORA-00942: secret TESTPATIENT"))
+    with pytest.raises(EhrSourceError) as err:
+        src.note_data2("301", 10)
+    assert err.value.code == "EHR_NOTE_READ_FAILED" and "TESTPATIENT" not in str(err.value)
+
+
 def test_s12_is_an_extractable_segment_and_s10_still_is_not():
     ehr.check_segments(["S12"])
     with pytest.raises(EhrSourceError):

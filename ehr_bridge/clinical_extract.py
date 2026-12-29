@@ -378,6 +378,33 @@ class Db:
                 self._backoff(attempt)
         raise AssertionError("unreachable")
 
+    def fetch_blobs(self, sql: str, binds: dict[str, str], max_bytes: int) -> list[bytes]:
+        """Every row's one BLOB column, in the query's order (a note's ML.DOCDATA2 segments, agent 3.8.3), read inside the
+        read-only transaction; NULL values are left out. When the values together are larger than max_bytes none is read
+        (ValueError). Retries transient faults like fetch."""
+        for attempt in range(1, self.max_attempts + 1):
+            self._arm()
+            try:
+                cur = self.con.cursor()
+                cur.execute(sql, dict(binds))
+                values = [row[0] for row in cur.fetchall() if row[0] is not None]
+                if sum(v.size() if hasattr(v, "size") else len(v) for v in values) > max_bytes:
+                    self._end_transaction()
+                    raise ValueError("blobs larger than max_bytes")
+                data = [bytes(v.read() if hasattr(v, "read") else v) for v in values]
+                self._end_transaction()
+                return data
+            except ValueError:
+                raise
+            except Exception as e:  # noqa: BLE001 - classified, never swallowed
+                err = self._classify(e)
+                if not isinstance(err, Transient) or attempt == self.max_attempts:
+                    self.close()            # never keep a connection that failed: the next call reconnects
+                    raise err from e
+                self.close()
+                self._backoff(attempt)
+        raise AssertionError("unreachable")
+
     def stream(self, sql: str, write_header, write_rows) -> int:
         """Version 2: one query, rows fetched FETCH_ROWS at a time and handed to the writer. Returns the row count.
         A fault is raised (transient ones as Transient) - the caller restarts the whole query."""

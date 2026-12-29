@@ -47,6 +47,8 @@ RUNNER_SEGMENTS = ("S00", "S01", "S02", "S03", "S04", "S05", "S06", "S07", "S08"
 DOCUMENT_SEGMENTS = ("S11",)
 IMAGE_SEGMENTS = ("S12",)                             # images stored inside the database (extract_ehr_images, 2.7.0)
 IMAGE_SQL = "SELECT IMAGE FROM ML.DOCIMAGES WHERE PIC_ID = :pic_id AND SDID = :sdid"
+# a note stored as XML / other MIME data (3.8.3): its segments, originals first, then appended ones (LINKID = first DDID)
+DOCDATA2_SQL = "SELECT DATA FROM ML.DOCDATA2 WHERE SDID = :sdid ORDER BY CASE WHEN NVL(LINKID, 0) = 0 THEN 0 ELSE 1 END, DDID"
 NOTE_TEXT_FILE = "EHR_S10_document_text_and_audit_trail.sql"   # Query A: note chunks; C / D: print signatures and header
 SIGN_ACTIONS = {6: "initial", 7: "final", 8: "additional"}       # DOCCONTB.CONTB_ACTION signature codes (Query C)
 NAME_PARTS = (("first", "first_name"), ("middle", "middle_name"), ("last", "last_name"), ("suffix", "name_suffix"))
@@ -252,6 +254,17 @@ class EhrSource:
         at = {c: cols.index(c) for c in ("is_addendum", "part_document_id", "chunk_text")}
         return [(clinical_extract.cell(r[at["is_addendum"]]), clinical_extract.cell(r[at["part_document_id"]]),
                  clinical_extract.cell(r[at["chunk_text"]])) for r in rows]
+
+    def note_data2(self, document_id: str, max_bytes: int) -> list[bytes]:
+        """The ML.DOCDATA2 segments of one note (agent 3.8.3: XML and other MIME documents keep their content there, not in
+        DOCDATA), bytes as stored in segment order; [] when it has none. Larger than max_bytes together -> ValueError, nothing
+        read. The id is bound; a database fault -> EHR_NOTE_READ_FAILED."""
+        if not str(document_id).isdigit():
+            raise EhrSourceError("INVALID_ID", "S10")
+        try:
+            return self._db.fetch_blobs(DOCDATA2_SQL, {"sdid": str(document_id)}, max_bytes)
+        except clinical_extract.ExtractError as exc:
+            raise EhrSourceError("EHR_NOTE_READ_FAILED", "S10", type(exc).__name__) from exc
 
     def locations(self) -> dict[str, Location]:
         """The clinic lines of the encounter header per location id (agent 3.5.0). A fault -> EHR_LOCATIONS_READ_FAILED."""
