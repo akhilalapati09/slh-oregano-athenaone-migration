@@ -92,3 +92,9 @@ def test_other_s3_error_propagates():
 def test_workers_must_be_positive():
     with pytest.raises(ValueError):
         verify_documents(FakeS3({}), BUCKET, [], workers=0)
+
+
+def test_unknown_size_is_checked_by_sha256_only():
+    s3 = FakeS3({_key(A): (10, A, False), _key(B): (10, A, False)})     # B's object holds A's bytes
+    assert verify_documents(s3, BUCKET, [DocRef(_key(A), A, None), DocRef(_key(B), B, None)]) == {
+        _key(A): "verified", _key(B): "mismatch"}

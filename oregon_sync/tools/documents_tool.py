@@ -17,6 +17,9 @@ build the athena Documents import files. Same ledger, send loop and fetch as cli
                                                   [--load <folder>] [--max-rows 50000] [--appointments <PM_E05 csv>]
        athena loads: --bucket slh-rpa --identity-name slh-rpa (Identity Name = the bucket name, athena guidance 12/28);
        --appointments: visit files get 'Related to Office Visit: <PM appointment type> <date>' (ONA 12/24)
+       typed-note runs (plan --all-notes --pdf): verify / rejects / build work the same; athena gets each note's encounter
+       PDF (addenda are inside it; notes that only point to an attached file are left out - that file moves with the
+       documents run; XML notes go as stored)
 
 verify writes <ledger folder>/verify.csv (S3 key -> verified | missing | mismatch; keys are content hashes, no PHI). build
 writes <load>/documents/Documents_NNNN.csv + exceptions.csv and <load>/reconciliation.json (default <out>/athena); then run

@@ -21,7 +21,7 @@ DEFAULT_WORKERS = 16
 class DocRef(NamedTuple):
     s3_key: str
     sha256: str
-    size: int
+    size: int | None            # None: not recorded (a note run's encounter PDF) - checked by SHA-256 only
 
 
 def verify_documents(s3: Any, bucket: str, rows: Iterable[DocRef], workers: int = DEFAULT_WORKERS) -> dict[str, str]:
@@ -32,7 +32,7 @@ def verify_documents(s3: Any, bucket: str, rows: Iterable[DocRef], workers: int 
         distinct.setdefault(ref.s3_key, ref)
 
     def check(ref: DocRef) -> str:
-        return verify_artifact(s3, bucket, Artifact(ref.s3_key, ref.sha256, ref.size, 0))
+        return verify_artifact(s3, bucket, Artifact(ref.s3_key, ref.sha256, ref.size or 0, 0), check_size=ref.size is not None)
 
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="verify") as pool:
         return dict(zip(distinct, pool.map(check, distinct.values()), strict=True))

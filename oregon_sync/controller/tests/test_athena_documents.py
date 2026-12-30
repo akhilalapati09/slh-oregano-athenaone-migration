@@ -299,3 +299,111 @@ def test_the_reconciliation_says_whether_pm_appointment_types_were_used(tmp_path
     build(tmp_path, [meta()], appointments=AppointmentTypes({}))
     data = json.loads((tmp_path / "load" / "reconciliation.json").read_text(encoding="utf-8"))
     assert data["documents"]["pm_appointment_types"] is True
+
+
+# ---------- extract_note_text parts (agent 3.4.0+): one line per note part; athena gets the note's encounter PDF
+
+NOTE_COLUMNS = [c for c in PART_COLUMNS if c not in ("Middle Name", "src_extref_id", "src_file_extension")] + [
+    "src_part_document_id", "src_note_format", "src_note_chunks", "pdf_status", "pdf_reason", "pdf_missing", "pdf_s3_key",
+    "pdf_sha256"]       # as the agent writes them: no Middle Name, no src_extref_id, no PDF size
+KEY_NOTE = "migration/Oregon/sync/documents/TP-1001/101_note.rtf"
+KEY_PDF = "migration/Oregon/sync/documents/TP-1001/101_encounter.pdf"
+KEY_XML = "migration/Oregon/sync/documents/TP-1001/102_note.xml"
+
+
+def note(doc="101", part=None, fmt="rtf", pdf_status="uploaded", pdf_reason="", status="uploaded", reason="",
+         **overrides) -> dict[str, str]:
+    row = {c: v for c, v in meta(doc=doc, key=KEY_NOTE, status=status, reason=reason).items() if c in NOTE_COLUMNS}
+    row.update({"src_part_document_id": part or doc, "src_note_format": fmt, "src_note_chunks": "1",
+                "pdf_status": pdf_status, "pdf_reason": pdf_reason,
+                "pdf_s3_key": KEY_PDF if pdf_status in ("uploaded", "rejected") else "",
+                "pdf_sha256": SHA_B if pdf_status in ("uploaded", "rejected") else ""})
+    row.update(overrides)
+    return row
+
+
+def write_note_part(path: Path, rows: list[dict[str, str]]) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with gzip.open(path, "wt", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, NOTE_COLUMNS, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+    return path
+
+
+def build_notes(tmp_path, rows, verified=None):
+    part = write_note_part(tmp_path / "parts" / "b0001" / "documents.csv.gz", rows)
+    verified = verified if verified is not None else {KEY_PDF: "verified", KEY_XML: "verified", KEY_NOTE: "verified"}
+    return ad.build_documents([part], verified, BUCKET, IDENTITY, tmp_path / "load", now=NOW)
+
+
+def delivered_links(tmp_path) -> list[str]:
+    rows = read_csv(tmp_path / "load" / "documents" / "Documents_0001.csv")
+    return [dict(zip(rows[0], r))["Document Link"] for r in rows[1:]]
+
+
+def exception_rows(tmp_path) -> list[list[str]]:
+    return read_csv(tmp_path / "load" / "documents" / "exceptions.csv")[1:]
+
+
+def test_a_typed_note_is_delivered_as_its_encounter_pdf_not_its_rtf(tmp_path):
+    counts = build_notes(tmp_path, [note()])
+    assert (counts.rows, counts.delivered) == (1, 1)
+    assert delivered_links(tmp_path) == [f"s3://{BUCKET}/{KEY_PDF}"]
+
+
+def test_note_part_reads_without_middle_name_or_extref_columns(tmp_path):
+    rows = list(ad.read_parts([write_note_part(tmp_path / "b" / "documents.csv.gz", [note()])]))
+    assert rows[0]["Middle Name"] == "" and rows[0]["src_extref_id"] == ""
+
+
+def test_a_signed_addendum_is_excluded_it_is_printed_inside_the_note_pdf(tmp_path):
+    counts = build_notes(tmp_path, [note(), note(part="201")])
+    assert (counts.rows, counts.delivered, counts.excluded) == (2, 1, 1)
+    assert exception_rows(tmp_path) == [["101", "201", "excluded", "NOTE_ADDENDUM_IN_PDF"]]
+
+
+def test_a_note_that_only_points_to_an_attached_file_is_excluded(tmp_path):
+    counts = build_notes(tmp_path, [note(pdf_status="attached_file")])
+    assert (counts.delivered, counts.excluded) == (0, 1)
+    assert exception_rows(tmp_path) == [["101", "", "excluded", "NOTE_ATTACHED_FILE"]]
+
+
+def test_a_note_without_a_pdf_run_is_excluded_not_delivered_as_rtf(tmp_path):
+    counts = build_notes(tmp_path, [note(pdf_status="")])
+    assert (counts.delivered, counts.excluded) == (0, 1)
+    assert exception_rows(tmp_path) == [["101", "", "excluded", "NOTE_PDF_NOT_BUILT"]]
+
+
+def test_an_xml_note_is_delivered_as_stored(tmp_path):
+    row = note(doc="102", fmt="xml", pdf_status="not_built", pdf_reason="NOTE_DOCDATA2", s3_key=KEY_XML)
+    counts = build_notes(tmp_path, [row])
+    assert counts.delivered == 1 and delivered_links(tmp_path) == [f"s3://{BUCKET}/{KEY_XML}"]
+
+
+def test_a_failed_pdf_is_failed_with_the_pdf_reason(tmp_path):
+    counts = build_notes(tmp_path, [note(pdf_status="failed", pdf_reason="PDF_RENDER_FAILED")])
+    assert (counts.delivered, counts.failed) == (0, 1)
+    assert exception_rows(tmp_path) == [["101", "", "failed", "PDF_RENDER_FAILED"]]
+
+
+def test_an_over_limit_pdf_is_rejected_and_goes_to_may_error(tmp_path):
+    counts = build_notes(tmp_path, [note(pdf_status="rejected", pdf_reason="OVER_PAGE_LIMIT")])
+    assert (counts.delivered, counts.rejected, counts.may_error) == (0, 1, 1)
+    rows = read_csv(tmp_path / "load" / "documents_may_error" / "Documents_0001.csv")
+    assert dict(zip(rows[0], rows[1]))["Document Link"] == f"s3://{BUCKET}/{KEY_PDF}"
+
+
+def test_an_empty_note_stays_excluded_with_its_reason(tmp_path):
+    counts = build_notes(tmp_path, [note(status="excluded", reason="NOTE_EMPTY", pdf_status="")])
+    assert counts.excluded == 1 and exception_rows(tmp_path) == [["101", "", "excluded", "NOTE_EMPTY"]]
+
+
+def test_an_unverified_pdf_is_not_delivered(tmp_path):
+    counts = build_notes(tmp_path, [note()], verified={})
+    assert (counts.delivered, counts.missing) == (0, 1)
+
+
+def test_doc_refs_of_a_note_part_are_the_pdfs_with_unknown_size(tmp_path):
+    part = write_note_part(tmp_path / "b" / "documents.csv.gz", [note(), note(part="201"), note(pdf_status="attached_file")])
+    assert list(ad.doc_refs([part])) == [DocRef(KEY_PDF, SHA_B, None)]

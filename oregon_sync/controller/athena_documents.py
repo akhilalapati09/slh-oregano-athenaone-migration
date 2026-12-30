@@ -1,6 +1,7 @@
 """Builds the athena Documents import files from the extract_documents metadata parts (one row per attached file, EHR_S11
 columns + s3_key / sha256 / size / pages / status / reason) and the S3 verification of every uploaded file
-(document_verify.verify_documents).
+(document_verify.verify_documents). extract_note_text parts (typed notes) are read through note_row: a note is delivered as
+its encounter PDF.
 
     counts = build_documents(parts, verified, "slh-rpa-intg", identity_name, load_dir, max_rows=50_000)
     -> <load_dir>/documents/Documents_0001.csv, _0002, ...   athena Document spec, HEADERS order (PHI: secure folder only)
@@ -104,21 +105,58 @@ def to_row(meta: Mapping[str, str], bucket: str, identity_name: str, now: dateti
     return [values[h] for h in HEADERS]
 
 
+NOTE_MARKER = "src_note_format"            # only an extract_note_text part has it
+NOTE_REQUIRED = (*(c for c in FROM_PART if c != "Middle Name"), "src_document_id", "src_part_document_id", NOTE_MARKER,
+                 "s3_key", "sha256", "size", "status", "reason", "pdf_status", "pdf_reason", "pdf_s3_key", "pdf_sha256")
+
+
+def note_row(row: Mapping[str, str]) -> dict[str, str]:
+    """An extract_note_text line (Adapter) as an attached-file row: athena takes no RTF / TXT, so a typed note is delivered
+    as its encounter PDF (D5, client 12/15). A signed addendum is printed inside its note's PDF -> excluded
+    NOTE_ADDENDUM_IN_PDF; a note that only points to an attached file -> excluded NOTE_ATTACHED_FILE (the file moves with
+    extract_documents); no PDF built -> excluded NOTE_PDF_NOT_BUILT; a failed / over-limit PDF -> failed / rejected with
+    the PDF's reason. An XML note goes as stored (#43); a note whose text did not move keeps its status. The PDF's size is
+    not in the part (size blank: verified by SHA-256 only)."""
+    doc, part, fmt = row["src_document_id"], row["src_part_document_id"], row[NOTE_MARKER]
+    out = {**row, "Middle Name": row.get("Middle Name", ""), "src_extref_id": "" if part == doc else part,
+           "src_file_extension": fmt}
+
+    def left_out(status: str, reason: str) -> dict[str, str]:
+        return {**out, "s3_key": "", "sha256": "", "size": "", "status": status, "reason": reason}
+
+    if part != doc:
+        return left_out("excluded", "NOTE_ADDENDUM_IN_PDF")
+    if fmt == "xml" or row["status"] != "uploaded":
+        return out
+    pdf = row["pdf_status"]
+    if pdf in ("uploaded", "rejected"):
+        return {**out, "s3_key": row["pdf_s3_key"], "sha256": row["pdf_sha256"], "size": "", "pages": "", "status": pdf,
+                "reason": row["pdf_reason"], "src_file_extension": "pdf"}
+    if pdf == "attached_file":
+        return left_out("excluded", "NOTE_ATTACHED_FILE")
+    if pdf == "failed":
+        return left_out("failed", row["pdf_reason"])
+    return left_out("excluded", "NOTE_PDF_NOT_BUILT")
+
+
 def read_parts(paths: Iterable[Path]) -> Iterator[dict[str, str]]:
+    """Rows of extract_documents-style parts as they are; extract_note_text parts through note_row."""
     for path in paths:
         with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
             reader = csv.DictReader(fh)
-            if not set(PART_REQUIRED) <= set(reader.fieldnames or ()):
+            columns = set(reader.fieldnames or ())
+            notes = NOTE_MARKER in columns
+            if not set(NOTE_REQUIRED if notes else PART_REQUIRED) <= columns:
                 raise LoadError("DOCUMENT_PART_COLUMNS_MISSING", FOLDER)
-            yield from reader
+            yield from (note_row(r) for r in reader) if notes else reader
 
 
 def doc_refs(paths: Iterable[Path]) -> Iterator[DocRef]:
     """Every row whose file is in S3 (uploaded, or rejected for athena's limits and shipped), as DocRef
-    (duplicates kept; verify_documents checks each key once)."""
+    (duplicates kept; verify_documents checks each key once). Size None when the part does not record it."""
     for row in read_parts(paths):
         if row["s3_key"]:
-            yield DocRef(row["s3_key"], row["sha256"], int(row["size"]))
+            yield DocRef(row["s3_key"], row["sha256"], int(row["size"]) if row["size"] else None)
 
 
 class _SplitWriter:

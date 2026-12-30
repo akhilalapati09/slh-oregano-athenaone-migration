@@ -28,17 +28,18 @@ def _server_sha256(head: dict[str, Any]) -> str | None:
         return None
 
 
-def verify_artifact(s3: Any, bucket: str, a: Artifact) -> str:
+def verify_artifact(s3: Any, bucket: str, a: Artifact, check_size: bool = True) -> str:
     """verified when the object exists with a.size bytes and a.sha256. The SHA-256 is S3's full-object checksum when present
     (the uploader's put_object path: checked by S3 on upload). Otherwise it is Metadata["sha256"] (the multipart path, whose
-    checksum is CRC64NVME): that value is what the uploader asserted, not something S3 verified. Neither present -> mismatch."""
+    checksum is CRC64NVME): that value is what the uploader asserted, not something S3 verified. Neither present -> mismatch.
+    check_size=False: the reporter did not record the size (encounter PDFs of note runs) - the SHA-256 alone decides."""
     try:
         head = s3.head_object(Bucket=bucket, Key=a.s3_key, ChecksumMode="ENABLED")
     except ClientError as exc:
         if exc.response.get("Error", {}).get("Code") in _NOT_FOUND:
             return "missing"
         raise
-    if head.get("ContentLength") != a.size:
+    if check_size and head.get("ContentLength") != a.size:
         return "mismatch"
     sha = _server_sha256(head) or head.get("Metadata", {}).get("sha256")
     return "verified" if sha is not None and sha.lower() == a.sha256.lower() else "mismatch"
