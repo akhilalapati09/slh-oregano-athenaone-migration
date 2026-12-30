@@ -6,6 +6,37 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.11.0 - 2026-12-30 - enhancement
+extract_note_text all-notes mode: the agent finds every moving typed note of a patient batch (full typed-notes pull)
+
+### Added
+- **`extract_note_text` all-notes mode** (`all_notes: true`, the full typed-notes pull, user 12/30). Instead of a list of
+  at most 200 document ids, the agent takes a patient batch and reads every document of those patients that moves
+  (EHR_S09 `include_flag` Y: signed, a migrated document type, owned / signed by a practice user or carrying an ONA
+  addendum). About 1.88M ONA documents hold typed text or XML and no file; before, they could only be moved by hand-made
+  200-id lists (~9,400 batches). Each note is moved as stored (rtf / txt / xml) exactly as in the id mode, with its
+  encounter PDF when `pdf` is set.
+- A document with no note text at all in this mode (its content is its attached files, which `extract_documents`
+  moves) is written as a line `excluded` / `NOTE_EMPTY` and counted under `excluded`, with **no item** - so a batch is
+  not flooded with items for every file-only document. In the id mode it is still `rejected` / `NOTE_EMPTY`.
+
+### Changed
+- `extract_note_text` needs exactly one of `document_ids` and `all_notes` (both or neither -> `BAD_PARAMS`).
+
+### ETL builder (our side)
+- `documents_tool plan --all-notes` (with `--ids-file` / `--crn`, `--batch-size`, `--limit`, optional `--pdf`):
+  a note text run with no document list; every batch carries `all_notes: true`. `clinical_extract_tool.plan` refuses
+  all notes with a document list or on another run kind.
+
+### Deploy
+- Publish, then `agent_release_tool update --version 3.11.0`. Older agents refuse `all_notes` (`BAD_PARAMS`): update
+  before planning an all-notes run.
+
+### Verification
+- New tests: 3 agent (every moving document read and nothing else; a file-only document is an excluded line, not an
+  item; document list vs all notes refused 4 ways), 2 tool (plan carries `all_notes`; bad combinations refused).
+- oregon_sync suite 2,737 passed / 4 skipped; ehr_bridge 373 passed.
+
 ## 3.10.1 - 2026-12-29 - fix
 PM files unzipped to the original before checks and upload; encounter PDFs checked against athena's 50 MB / 175 pages
 

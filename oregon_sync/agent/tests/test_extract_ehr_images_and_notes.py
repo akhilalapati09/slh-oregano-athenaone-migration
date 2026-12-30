@@ -338,3 +338,34 @@ def test_other_practice_note_with_an_ona_addendum_is_moved_with_it(tmp_path):
 
 def test_the_visit_run_scope_is_unchanged_by_addendum_ownership():
     assert "ADDENDUM" not in h.IN_SCOPE_OWNERS and "ADDENDUM" in h.DOCUMENT_OWNERS
+
+
+# ---------- all_notes: every moving note of the batch's patients, found by the agent (3.11.0, full typed-notes pull) ----------
+
+def test_all_notes_reads_every_moving_document_of_the_batch(tmp_path):
+    skipped = _doc("302") | {"include_flag": "N"}                       # e.g. a type ONA does not migrate
+    ehr = FakeEhr(s09=[_doc("301"), skipped, _doc("303", owned="N") | {"include_flag": "N"},
+                       _doc("304", status="U") | {"include_flag": "N"}, _doc("305", owned="ADDENDUM")],
+                  notes={"301": [("0", "301", "Typed note")], "305": [("0", "305", "Outside note")]})
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", all_notes=True)
+    assert ehr.calls == ["extract:S09", "note:301", "print:301", "note:305", "print:305"]   # only what moves is read
+    assert result.counts == {"rows": 2, "uploaded": 2, "excluded": 0, "rejected": 0, "failed": 0, "print_failed": 0}
+    assert result.status == "ok" and not result.items
+    assert [r["src_document_id"] for r in _part(uploader, "note_text")] == ["301", "305"]
+
+
+def test_all_notes_document_without_note_text_is_excluded_not_rejected(tmp_path):
+    ehr = FakeEhr(s09=[_doc("301"), _doc("302")], notes={"302": [("0", "302", "Typed")]})   # 301: its files move elsewhere
+    uploader = FakeUploader()
+    result = _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", all_notes=True)
+    assert result.counts["excluded"] == 1 and result.counts["rejected"] == 0 and result.counts["uploaded"] == 1
+    assert result.status == "ok" and not result.items                  # one line per document, no item flood
+    assert [(r["src_document_id"], r["status"], r["reason"]) for r in _part(uploader, "note_text")] == [
+        ("301", "excluded", "NOTE_EMPTY"), ("302", "uploaded", "")]
+
+
+@pytest.mark.parametrize("params", [{}, {"all_notes": False}, {"all_notes": "yes"}, {"all_notes": True, "document_ids": ["1"]}])
+def test_note_text_needs_either_a_document_list_or_all_notes(tmp_path, params):
+    result = _run(_ctx(tmp_path, FakeEhr(s09=[_doc("301")])), "extract_note_text", **params)
+    assert result.status == "failed" and result.error_code == "BAD_PARAMS"

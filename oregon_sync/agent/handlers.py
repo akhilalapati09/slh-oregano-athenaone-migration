@@ -913,10 +913,12 @@ def _note_parts(chunks: list[tuple[str, str, str]]) -> list[tuple[str, str, int]
 
 def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bool, names: dict[str, str],
               places: dict[str, Location], files: Path, counts: dict[str, int], items: list[Item],
-              lines: list[list[str]], read_data2: bool = False) -> tuple[list[tuple[str, str]], dict[str, str]]:
+              lines: list[list[str]], read_data2: bool = False,
+              empty_excluded: bool = False) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """Reads one note and uploads its parts (and its PDF) -> its (part document id, text) and its print / PDF cells; both
     empty for an empty note. Adds the note's lines, counts and items. read_data2 (extract_note_text, 3.8.3): a note with no
-    typed text is read from ML.DOCDATA2 and moved as stored (note.xml / note.txt), no PDF yet; the visit run leaves it off."""
+    typed text is read from ML.DOCDATA2 and moved as stored (note.xml / note.txt), no PDF yet; the visit run leaves it off.
+    empty_excluded (all_notes, 3.11.0): a note with no text is a line excluded / NOTE_EMPTY, not a rejected item."""
     doc_id = row["src_document_id"]
     with _limits(ctx, DOCUMENT_LIMITS):
         parts = _note_parts(ctx.ehr.note_text(doc_id))
@@ -929,10 +931,10 @@ def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bo
             return _note_rejected(row, header, doc_id, "OVER_SIZE_LIMIT", counts, items, lines)
         data2 = b"".join(segments)
         if not data2.strip():
-            return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines)
+            return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines, empty_excluded)
         parts = [(doc_id, data2.decode("utf-8", errors="replace"), len(segments))]
     if not any(text.strip() for _p, text, _n in parts):
-        return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines)
+        return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines, empty_excluded)
     printed = _note_print_cells(ctx, doc_id, counts, items)
     made = [""] * len(NOTE_PDF_EXTRA)
     if pdf and data2 is not None:
@@ -972,11 +974,14 @@ def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bo
 
 
 def _note_rejected(row: dict[str, str], header: list[str], doc_id: str, reason: str, counts: dict[str, int],
-                   items: list[Item], lines: list[list[str]]) -> tuple[list[tuple[str, str]], dict[str, str]]:
+                   items: list[Item], lines: list[list[str]],
+                   excluded: bool = False) -> tuple[list[tuple[str, str]], dict[str, str]]:
+    status = "excluded" if excluded else "rejected"
     counts["rows"] += 1
-    counts["rejected"] += 1
-    items.append(Item(doc_id, "rejected", reason))
-    lines.append([row.get(c, "") for c in header] + [doc_id, "", "0", "", "", "", "", "rejected", reason]
+    counts[status] += 1
+    if not excluded:
+        items.append(Item(doc_id, status, reason))
+    lines.append([row.get(c, "") for c in header] + [doc_id, "", "0", "", "", "", "", status, reason]
                  + [""] * len(NOTE_PRINT_EXTRA + NOTE_PDF_EXTRA))
     return [], {}
 
@@ -1000,14 +1005,19 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     pdf=true (3.4.0) also builds each note's encounter PDF as athenaFlow prints it -> <patient>/<SDID>_encounter.pdf;
     a DOCDATA2 note gets pdf_status not_built / NOTE_DOCDATA2 until its rendering is built;
     The clinic lines of its header come from the EHR location table (3.8.2); locations = {src_location_id: [address, phone]}
-    overrides them."""
+    overrides them.
+    all_notes=true instead of document_ids (3.11.0, the full typed-notes pull): every document of the batch's patients that
+    moves (S09 include_flag Y, signed, practice scope) is read; one with no note text at all is a line excluded /
+    NOTE_EMPTY with no item - its attached files move with extract_documents."""
     params = command.params
-    _check_keys(params, ("batch_id", "pm_patient_ids", "document_ids"), ("phase", "pdf", "locations"))
+    _check_keys(params, ("batch_id", "pm_patient_ids"), ("phase", "pdf", "locations", "document_ids", "all_notes"))
     pdf, places = _flag(params, "pdf"), _locations(params.get("locations", {}))
     batch_id, ids = _batch_id(params), _id_list(params["pm_patient_ids"], str)
-    wanted = params["document_ids"]
-    if (not isinstance(wanted, list) or not 0 < len(wanted) <= MAX_NOTE_DOCUMENTS
-            or not all(isinstance(d, str) and d.isdigit() and len(d) <= 38 for d in wanted)):
+    all_notes, wanted = _flag(params, "all_notes"), params.get("document_ids")
+    if all_notes == ("document_ids" in params):
+        raise Refused("BAD_PARAMS")
+    if not all_notes and (not isinstance(wanted, list) or not 0 < len(wanted) <= MAX_NOTE_DOCUMENTS
+                          or not all(isinstance(d, str) and d.isdigit() and len(d) <= 38 for d in wanted)):
         raise Refused("BAD_PARAMS")
     try:
         ehr.validated_ids(ids)
@@ -1027,7 +1037,11 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     with gzip.open(path, "rt", encoding="utf-8", newline="") as fh:
         reader = csv.DictReader(fh)
         header = list(reader.fieldnames or ())
-        docs = {r["src_document_id"]: r for r in reader if r.get("src_document_id") in set(wanted)}
+        if all_notes:
+            docs = {r["src_document_id"]: r for r in reader if r.get("include_flag") == "Y"}
+            wanted = list(docs)
+        else:
+            docs = {r["src_document_id"]: r for r in reader if r.get("src_document_id") in set(wanted)}
     files = work / "files"
     files.mkdir()
     counts = {"rows": 0, "uploaded": 0, "excluded": 0, "rejected": 0, "failed": 0, "print_failed": 0,
@@ -1041,7 +1055,8 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
             counts["excluded"] += 1
             items.append(Item(doc_id, "excluded", "NOT_IN_SCOPE"))
             continue
-        move_note(ctx, row, header, pdf, names, places, files, counts, items, lines, read_data2=True)
+        move_note(ctx, row, header, pdf, names, places, files, counts, items, lines, read_data2=True,
+                  empty_excluded=all_notes)
     artifact = write_note_lines(ctx, command.run_id, batch_id, work, header, lines)
     return Outcome(counts, [artifact], items, partial=bool(items))
 

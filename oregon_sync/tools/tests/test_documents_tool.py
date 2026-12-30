@@ -378,3 +378,24 @@ def test_a_run_without_a_documents_bucket_uses_the_default_bucket(tmp_path):
     ext.plan(runs, "docval3", ["P1"], kind="extract_documents")
     assert dt.documents_bucket(runs, "docval3", None) == dt.tool.DEFAULTS["bucket"]
     assert dt.documents_bucket(runs, "docval3", "slh-rpa-intg") == "slh-rpa-intg"
+
+
+def test_all_notes_run_lets_the_agent_find_the_notes_of_each_patient_batch(tmp_path):
+    runs = tmp_path / "runs"
+    ids = tmp_path / "ids.csv"
+    ids.write_text("pm_id\nP0\nP1\nP2\n", encoding="utf-8")
+    assert dt.main(["plan", "--run-id", "notes1", "--runs", str(runs), "--ids-file", str(ids), "--all-notes",
+                    "--batch-size", "2"]) == 0
+    ledger = ext.load(runs, "notes1")
+    assert ledger["kind"] == "extract_note_text" and ledger["options"] == {"all_notes": True}
+    assert [b["ids"] for b in ledger["batches"]] == [["P0", "P1"], ["P2"]]
+    assert ext.command_params(ledger, ledger["batches"][0]) == {
+        "batch_id": "b0001", "pm_patient_ids": ["P0", "P1"], "all_notes": True}
+
+
+def test_all_notes_and_a_document_list_cannot_be_combined(tmp_path):
+    with pytest.raises(ext.ToolError):
+        ext.plan(tmp_path / "runs", "n2", ["P0"], kind="extract_note_text", documents={"P0": ["1"]},
+                 options={"all_notes": True})
+    with pytest.raises(ext.ToolError):
+        ext.plan(tmp_path / "runs", "n3", ["P0"], kind="extract_documents", options={"all_notes": True})

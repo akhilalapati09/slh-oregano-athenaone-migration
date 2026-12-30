@@ -115,11 +115,15 @@ def plan(runs: Path, run_id: str, ids: list[str], batch_size: int = MAX_BATCH, s
          options: dict[str, Any] | None = None) -> dict:
     """documents (extract_note_text only): PM PatientId -> the document ids to read; batches then also stop before their
     document ids pass MAX_BATCH_DOCUMENTS and carry them ('document_ids'); a patient with more is split over batches.
-    options: further command parameters, the same for every batch (extract_note_text: pdf, locations)."""
+    options: further command parameters, the same for every batch (extract_note_text: pdf, locations; all_notes = the agent
+    finds every moving note of each patient batch itself, agent 3.11.0)."""
     if kind not in KINDS:
         raise ToolError(f"kind must be one of {', '.join(KINDS)}")
-    if (kind == "extract_note_text") != bool(documents):
-        raise ToolError("a note text run needs a document list, and only a note text run takes one")
+    all_notes = bool((options or {}).get("all_notes"))
+    if all_notes and (kind != "extract_note_text" or documents):
+        raise ToolError("all notes is a note text run without a document list")
+    if (kind == "extract_note_text") != (bool(documents) or all_notes):
+        raise ToolError("a note text run needs a document list (or all notes), and only a note text run takes one")
     if documents:
         ids = [i for i in ids if documents.get(i)]
     segments = list(segments or SEGMENTS) if kind == "extract_ehr" else []

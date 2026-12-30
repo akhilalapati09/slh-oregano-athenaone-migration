@@ -236,7 +236,7 @@ def read_locations(path: Path) -> dict[str, Location]:
 
 
 def _plan_options(a: argparse.Namespace) -> dict[str, Any] | None:
-    options = {**(pdf_options(a.pdf) if a.pdf else {}),
+    options = {**(pdf_options(a.pdf) if a.pdf else {}), **({"all_notes": True} if a.all_notes else {}),
                **({"documents_bucket": a.documents_bucket} if a.documents_bucket else {})}
     return options or None
 
@@ -265,8 +265,11 @@ def main(argv: list[str] | None = None) -> int:
                       help="the images stored inside athenaFlow (extract_ehr_images, agent 2.7.0)")
     what.add_argument("--note-text", type=Path, default=None, metavar="DOCS_CSV",
                       help="note text of these documents (extract_note_text, agent 2.7.0): CSV with pm_id, document_id")
+    what.add_argument("--all-notes", action="store_true",
+                      help="every moving typed note of each patient batch, found by the agent (extract_note_text, agent "
+                           "3.11.0): the full typed-notes pull")
     sub.choices["plan"].add_argument("--pdf", type=Path, default=None, metavar="LOCATIONS_CSV",
-                                     help="with --note-text: the agent also builds each note's encounter PDF (agent 3.4.0); "
+                                     help="with --note-text / --all-notes: the agent also builds each note's encounter PDF (agent 3.4.0); "
                                           "CSV with location_id, address, phone for the clinic lines of the page header")
     sub.choices["plan"].add_argument("--documents-bucket", choices=keys.DOCUMENT_BUCKETS, default=None,
                                      help="where the agent puts the document FILES (agent 3.8.0+): slh-rpa-intg for tests, "
@@ -291,10 +294,10 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
     try:
         if a.cmd == "plan":
-            if a.pdf and not a.note_text:
-                raise ext.ToolError("--pdf needs --note-text")
+            if a.pdf and not (a.note_text or a.all_notes):
+                raise ext.ToolError("--pdf needs --note-text or --all-notes")
             ids = ext.pm_patient_ids(a.crn) if a.crn else ext.ids_from_file(a.ids_file)
-            kind = PM_FILES_KIND if a.pm_files else IMAGES_KIND if a.ehr_images else NOTES_KIND if a.note_text else KIND
+            kind = PM_FILES_KIND if a.pm_files else IMAGES_KIND if a.ehr_images else NOTES_KIND if a.note_text or a.all_notes else KIND
             documents = documents_from_file(a.note_text) if a.note_text else None
             ledger = ext.plan(a.runs, a.run_id, ids, a.batch_size, limit=a.limit, kind=kind, documents=documents,
                               options=_plan_options(a))
