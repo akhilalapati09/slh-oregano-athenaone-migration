@@ -11,7 +11,10 @@ Visit types = encounter_scope.VISIT_TYPES (Office Visit, Telehealth, Office Proc
 In) - the EMR type keeps ONA's own name. The appointment type comes from PM (the master for visits): every non-canceled
 appointment of the patient on the document's date, in start-time order, each named once, joined by ' / '. No appointment
 that day -> type and date only. Title = src_attachment_title (the file's own name), else the summary after ' - ' in the
-EMR note. Cut to athena's 4,000 characters. The appointment file is patient data: read it, never log it."""
+EMR note. Cut to athena's 4,000 characters. The appointment file is patient data: read it, never log it.
+The visit's own progress note (a typed-note PDF, extract_note_text row) is labelled as Natalie asked 12/24, without
+'Related to' or a summary: 'Office Visit: Follow Up 05/02/2024'. Its category (Encounter Document) takes no Document
+Label in athena, so the text goes in Internal Notes like the files'."""
 from __future__ import annotations
 
 import csv
@@ -25,6 +28,7 @@ from oregon_sync.controller.row_hash import LoadError
 APPOINTMENT_COLUMNS = ("Client Record Number", "Appointment Date", "Start Time", "Appointment Type", "Canceled")
 MAX_NOTE_CHARS = 4000
 NOTE = "Internal Notes/Description"
+NOTE_FORMAT = "src_note_format"     # set only on extract_note_text rows (the visit note itself, not a file of it)
 SOURCE = "pm_appointments"
 
 
@@ -65,6 +69,8 @@ def label(row: Mapping[str, str], types: AppointmentTypes) -> str:
         return note
     date = (row.get("Document Date/Time") or "")[:10]
     kinds = " / ".join(types.types(row.get("Client Record Number 1", ""), date))
+    if row.get(NOTE_FORMAT):                    # the visit's own progress note (typed-note PDF): exactly as ONA asked
+        return f"{doc_type}: " + " ".join(p for p in (kinds, date) if p)
     title = (row.get("src_attachment_title") or "").strip() or _summary(note)
     text = f"Related to {doc_type}: " + " ".join(p for p in (kinds, date) if p) + (f" - {title}" if title else "")
     return text[:MAX_NOTE_CHARS]

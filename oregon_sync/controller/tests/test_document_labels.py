@@ -101,3 +101,22 @@ def test_an_appointments_file_without_the_needed_columns_is_refused(tmp_path):
 def test_blank_appointment_types_are_skipped(tmp_path):
     path = write_appts(tmp_path / "appts.csv", [appt(kind=""), appt(start="10:00", kind="Follow Up")])
     assert dl.AppointmentTypes.from_csv(path).types("TP-1001", "05/02/2024") == ("Follow Up",)
+
+
+def note_doc(doc_type="Office Visit", fmt="rtf") -> dict[str, str]:
+    row = doc(doc_type=doc_type, title="")
+    row["src_note_format"] = fmt          # an extract_note_text row: the visit's own progress note
+    return row
+
+
+def test_a_visit_progress_note_is_labelled_as_natalie_asked():
+    types = dl.AppointmentTypes({("TP-1001", "05/02/2024"): ("Follow Up",)})
+    assert dl.label(note_doc(), types) == "Office Visit: Follow Up 05/02/2024"      # ONA 12/24: no 'Related to', no summary
+
+
+def test_a_visit_progress_note_without_an_appointment_that_day_has_type_and_date():
+    assert dl.label(note_doc("Office Procedure"), dl.AppointmentTypes({})) == "Office Procedure: 05/02/2024"
+
+
+def test_a_non_visit_typed_note_keeps_its_internal_note():
+    assert dl.label(note_doc("Phone Note"), dl.AppointmentTypes({})) == "Office Visit 05/02/2024 - Follow up visit"
