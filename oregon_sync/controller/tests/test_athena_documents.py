@@ -407,3 +407,26 @@ def test_an_unverified_pdf_is_not_delivered(tmp_path):
 def test_doc_refs_of_a_note_part_are_the_pdfs_with_unknown_size(tmp_path):
     part = write_note_part(tmp_path / "b" / "documents.csv.gz", [note(), note(part="201"), note(pdf_status="attached_file")])
     assert list(ad.doc_refs([part])) == [DocRef(KEY_PDF, SHA_B, None)]
+
+
+# ---------- #39 (ONA 12/30): the Outlook .msg / web page .html files held in PM are not needed
+
+@pytest.mark.parametrize("ext", [".msg", ".html", ".htm"])
+def test_pm_email_and_web_page_files_are_left_out_not_may_error(tmp_path, ext):
+    row = meta(status="rejected", reason="UNSUPPORTED_FORMAT", key=KEY_B, sha=SHA_B, src_doc_type="PM file",
+               src_file_extension=ext, s3_key=KEY_B, sha256=SHA_B, size="10")
+    counts = build(tmp_path, [row])
+    assert (counts.excluded, counts.rejected, counts.may_error) == (1, 0, 0)
+    assert read_csv(tmp_path / "load" / "documents" / "exceptions.csv")[1][2:] == ["excluded", "ONA_NOT_NEEDED_PM_FILE"]
+
+
+def test_an_ehr_html_file_is_not_touched_by_the_pm_rule(tmp_path):
+    row = meta(status="rejected", reason="UNSUPPORTED_FORMAT", key=KEY_B, sha=SHA_B, src_doc_type="External Other",
+               src_file_extension=".html", s3_key=KEY_B, sha256=SHA_B, size="10")
+    counts = build(tmp_path, [row])
+    assert (counts.rejected, counts.may_error) == (1, 1)
+
+
+def test_a_pm_tif_file_still_moves(tmp_path):
+    counts = build(tmp_path, [meta(src_doc_type="PM file", src_file_extension=".tif")])
+    assert counts.delivered == 1

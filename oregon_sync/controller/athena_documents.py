@@ -186,6 +186,8 @@ class _SplitWriter:
 def _classify(row: Mapping[str, str], verified: Mapping[str, str], bucket: str, identity_name: str,
               now: datetime) -> tuple[str, str, list[str] | None]:
     """(bucket, reason, athena row or None)."""
+    if not_needed_pm_file(row):
+        return "excluded", NOT_NEEDED_PM_FILE, None
     if row["status"] != "uploaded":
         return row["status"], row["reason"], None
     if is_confidential(row):
@@ -202,6 +204,17 @@ def _classify(row: Mapping[str, str], verified: Mapping[str, str], bucket: str, 
 # ML.CONFTYPES ids ONA confirmed for migration. 'Confidential' 1497990261300710 (5,614): decision #14, ONA lead via Sam
 # 12/10. 'Genetic' 1489691003300680 (896) and 'Behavioral Health' 1723460078829160 (1): D1, 12/16. Every other type stays held.
 RELEASED_CONFTYPES = frozenset({"1497990261300710", "1489691003300680", "1723460078829160"})
+
+
+# #39 (ONA, Connie 12/30): the Outlook e-mails and web pages held in PM (links to insurance cards) are not needed.
+NOT_NEEDED_PM_FILE = "ONA_NOT_NEEDED_PM_FILE"
+NOT_NEEDED_PM_EXTENSIONS = frozenset({".msg", ".html", ".htm"})
+
+
+def not_needed_pm_file(row: Mapping[str, str]) -> bool:
+    """A PM-held file (extract_pm_files: src_doc_type 'PM file') of a type ONA left out (#39)."""
+    return (row.get("src_doc_type") or "").strip() == "PM file" \
+        and (row.get("src_file_extension") or "").strip().lower() in NOT_NEEDED_PM_EXTENSIONS
 
 
 def is_confidential(row: Mapping[str, str]) -> bool:
@@ -225,7 +238,7 @@ def _may_error_row(row: Mapping[str, str], verified: Mapping[str, str], bucket: 
                    now: datetime) -> list[str] | None:
     """The athena row of a rejected file that is in S3 and verified (reason first in Internal Notes), else None."""
     if row["status"] != "rejected" or not row["s3_key"] or verified.get(row["s3_key"]) != "verified" \
-            or is_confidential(row):
+            or is_confidential(row) or not_needed_pm_file(row):
         return None
     note = (_may_error_note(row) + _clean(row.get("Internal Notes/Description", "")))[:MAX_NOTE_CHARS]
     out = to_row({**row, "Internal Notes/Description": note}, bucket, identity_name, now)

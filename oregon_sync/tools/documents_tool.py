@@ -15,7 +15,8 @@ build the athena Documents import files. Same ledger, send loop and fetch as cli
     py -m oregon_sync.tools.documents_tool build  --run-id docval20261203 --out <same folder> --bucket slh-rpa-intg
                                                   (--identity-name <name from the athena Imports PM> | --placeholder-identity)
                                                   [--load <folder>] [--max-rows 50000] [--appointments <PM_E05 csv>]
-       athena loads: --bucket slh-rpa --identity-name slh-rpa (Identity Name = the bucket name, athena guidance 12/28);
+       athena loads: --bucket slh-rpa --identity-name Smartlink (athena 12/30: Identity Name 'Smartlink' with a
+       read-only key kept in athena's vault - Option B; it replaces the bucket name used since 12/28);
        --appointments: visit files get 'Related to Office Visit: <PM appointment type> <date>' (ONA 12/24)
        typed-note runs (plan --all-notes --pdf): verify / rejects / build work the same; athena gets each note's encounter
        PDF (addenda are inside it; notes that only point to an attached file are left out - that file moves with the
