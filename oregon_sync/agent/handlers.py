@@ -30,7 +30,7 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent import encounter_job, note_pdf
-from oregon_sync.agent.cda_text import CdaUnreadable, cda_text
+from oregon_sync.agent.cda_text import CdaUnreadable, cda_rtf
 from oregon_sync.agent.encounter_job import JobError
 from oregon_sync.agent.loop import Handler, TransientFailure, log_ids
 from oregon_sync.agent.note_page import Location, page_of
@@ -916,11 +916,11 @@ def _is_xml(data2: bytes) -> bool:
 
 def _data2_texts(data2: bytes) -> list[str] | str:
     """The text the encounter PDF of a DOCDATA2 note prints (3.12.0, athena takes no XML - 12/30): a CDA document read by
-    cda_text, plain text as it is; or the reason code when the XML is not a readable CDA."""
+    cda_rtf (tables, headings), plain text as it is; or the reason code when the XML is not a readable CDA."""
     if not _is_xml(data2):
         return [data2.decode("utf-8", errors="replace")]
     try:
-        return [cda_text(data2)]
+        return [cda_rtf(data2)]
     except CdaUnreadable as exc:
         return str(exc)
 
@@ -1031,7 +1031,7 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     A note with no typed text whose content is in ML.DOCDATA2 (XML results / reports, 3.8.3) is moved as stored ->
     <SDID>_note.xml (or .txt), src_note_format xml, src_note_chunks = its segments; larger than 50 MB -> OVER_SIZE_LIMIT.
     pdf=true (3.4.0) also builds each note's encounter PDF as athenaFlow prints it -> <patient>/<SDID>_encounter.pdf;
-    a DOCDATA2 note gets its PDF too (3.12.0): an XML (HL7 CDA) note through cda_text, plain text as it is; XML that is
+    a DOCDATA2 note gets its PDF too (3.12.0): an XML (HL7 CDA) note through cda_rtf, plain text as it is; XML that is
     not a readable CDA -> pdf_status failed / XML_UNREADABLE or NON_XML_BODY (the stored copy still moves);
     The clinic lines of its header come from the EHR location table (3.8.2); locations = {src_location_id: [address, phone]}
     overrides them.

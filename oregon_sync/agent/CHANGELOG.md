@@ -6,6 +6,30 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.12.1 - 2026-12-31 - fix
+XML-note PDFs print real tables (bordered, columns sized to their text) instead of pipe-joined lines
+
+### Fixed
+- XML-note PDFs (3.12.0) printed every table row as one `cell | cell | cell` line in Courier New, wrapped across the page:
+  the columns could not be read (user review 12/31). `cda_text.cda_rtf` now writes the CDA as RTF and the PDF goes
+  through the same RTF reader and layout as a typed note:
+  - tables are real bordered tables: header row bold and shaded, text wrapping inside each cell, line breaks kept inside
+    the cell, a short row (colspan) spanning to the last column;
+  - each column is at least as wide as its longest word (a date or code never breaks) and the rest of the 6.5 inch width
+    is shared by how much text each column holds;
+  - document title and section titles in bold Arial, text in Arial 10 pt (tables 9 pt), list items as bullets, Bold /
+    Italics / Underline style codes kept; RTF special and non-ASCII characters escaped.
+- `cda_text()` (plain text) is replaced by `cda_rtf()`; the handler passes the RTF to `page_of`, which already routes RTF.
+
+### Deploy
+- `agent_release_tool publish --version 3.12.1` then `update --version 3.12.1` (`--profile slh-oregano-agent`). No new
+  package.
+
+### Verified
+- oregon_sync suite 2784 passed. 24 cda_text tests (tables read back with rtf_reader, column widths measured with the
+  PDF's own Arial metrics). Synthetic Problems / Medications tables reviewed as images. 8 real XML samples render 1-44
+  pages, no unknown characters.
+
 ## 3.12.0 - 2026-12-31 - enhancement
 XML notes get their encounter PDF (athena takes no XML): HL7 CDA read with the standard library
 
