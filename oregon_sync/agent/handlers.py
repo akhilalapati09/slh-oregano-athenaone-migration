@@ -30,6 +30,7 @@ from typing import Any
 
 from ehr_bridge import clinical_extract
 from oregon_sync.agent import encounter_job, note_pdf
+from oregon_sync.agent.cda_text import CdaUnreadable, cda_text
 from oregon_sync.agent.encounter_job import JobError
 from oregon_sync.agent.loop import Handler, TransientFailure, log_ids
 from oregon_sync.agent.note_page import Location, page_of
@@ -41,7 +42,15 @@ from oregon_sync.agent.updater import ReleaseUnavailable
 from oregon_sync.agent.uploader import UploadError, is_transient, sha256_file
 from oregon_sync.agent.version import AGENT_VERSION
 from oregon_sync.common import agent_release, keys, query_pack
-from oregon_sync.common.protocol import REASONS, Artifact, Command, Item, ProtocolError, Result, encode
+from oregon_sync.common.protocol import (
+    REASONS,
+    Artifact,
+    Command,
+    Item,
+    ProtocolError,
+    Result,
+    encode,
+)
 
 log = logging.getLogger(__name__)
 
@@ -899,7 +908,21 @@ IN_SCOPE_OWNERS = ("OWNER", "SIGNER", "BOTH")
 # the visit run (encounter_batch) keeps IN_SCOPE_OWNERS
 DOCUMENT_OWNERS = (*IN_SCOPE_OWNERS, "ADDENDUM")
 MAX_NOTE_DATA2_BYTES = 50 * 1024 * 1024       # athena's per-file limit; a DOCDATA2 note larger than this is not read (3.8.3)
-DATA2_PDF_CELLS = ["not_built", "NOTE_DOCDATA2", "", "", ""]   # XML notes: rendered once the sample shows the format
+
+
+def _is_xml(data2: bytes) -> bool:
+    return data2.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<")
+
+
+def _data2_texts(data2: bytes) -> list[str] | str:
+    """The text the encounter PDF of a DOCDATA2 note prints (3.12.0, athena takes no XML - 12/30): a CDA document read by
+    cda_text, plain text as it is; or the reason code when the XML is not a readable CDA."""
+    if not _is_xml(data2):
+        return [data2.decode("utf-8", errors="replace")]
+    try:
+        return [cda_text(data2)]
+    except CdaUnreadable as exc:
+        return str(exc)
 
 
 def _note_parts(chunks: list[tuple[str, str, str]]) -> list[tuple[str, str, int]]:
@@ -917,7 +940,8 @@ def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bo
               empty_excluded: bool = False) -> tuple[list[tuple[str, str]], dict[str, str]]:
     """Reads one note and uploads its parts (and its PDF) -> its (part document id, text) and its print / PDF cells; both
     empty for an empty note. Adds the note's lines, counts and items. read_data2 (extract_note_text, 3.8.3): a note with no
-    typed text is read from ML.DOCDATA2 and moved as stored (note.xml / note.txt), no PDF yet; the visit run leaves it off.
+    typed text is read from ML.DOCDATA2 and moved as stored (note.xml / note.txt), its PDF from that text (3.12.0); the
+    visit run leaves it off.
     empty_excluded (all_notes, 3.11.0): a note with no text is a line excluded / NOTE_EMPTY, not a rejected item."""
     doc_id = row["src_document_id"]
     with _limits(ctx, DOCUMENT_LIMITS):
@@ -937,14 +961,18 @@ def move_note(ctx: AgentContext, row: dict[str, str], header: list[str], pdf: bo
         return _note_rejected(row, header, doc_id, "NOTE_EMPTY", counts, items, lines, empty_excluded)
     printed = _note_print_cells(ctx, doc_id, counts, items)
     made = [""] * len(NOTE_PDF_EXTRA)
-    if pdf and data2 is not None:
-        made = list(DATA2_PDF_CELLS)
-    elif pdf:
+    if pdf:
         cells = row | dict(zip(NOTE_PRINT_EXTRA, printed, strict=True))
-        made = _note_pdf_cells(ctx, cells, [text for _p, text, _n in parts], names, places, files, counts, items)
+        texts = [text for _p, text, _n in parts] if data2 is None else _data2_texts(data2)
+        if isinstance(texts, str):                    # an XML note that is not a readable CDA: its PDF fails, text moves
+            counts["pdf_failed"] += 1
+            items.append(Item(f"{doc_id}:pdf"[:MAX_REF_CHARS], "failed", texts))
+            made = ["failed", texts, "", "", ""]
+        else:
+            made = _note_pdf_cells(ctx, cells, texts, names, places, files, counts, items)
     for part_id, text, n in parts:
         if data2 is not None:
-            fmt = "xml" if data2.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"<") else "txt"
+            fmt = "xml" if _is_xml(data2) else "txt"
         else:
             fmt = "rtf" if text.lstrip().startswith("{\\rtf") else "txt"
         counts["rows"] += 1
@@ -1003,7 +1031,8 @@ def _extract_note_text(command: Command, ctx: AgentContext, work: Path) -> Outco
     A note with no typed text whose content is in ML.DOCDATA2 (XML results / reports, 3.8.3) is moved as stored ->
     <SDID>_note.xml (or .txt), src_note_format xml, src_note_chunks = its segments; larger than 50 MB -> OVER_SIZE_LIMIT.
     pdf=true (3.4.0) also builds each note's encounter PDF as athenaFlow prints it -> <patient>/<SDID>_encounter.pdf;
-    a DOCDATA2 note gets pdf_status not_built / NOTE_DOCDATA2 until its rendering is built;
+    a DOCDATA2 note gets its PDF too (3.12.0): an XML (HL7 CDA) note through cda_text, plain text as it is; XML that is
+    not a readable CDA -> pdf_status failed / XML_UNREADABLE or NON_XML_BODY (the stored copy still moves);
     The clinic lines of its header come from the EHR location table (3.8.2); locations = {src_location_id: [address, phone]}
     overrides them.
     all_notes=true instead of document_ids (3.11.0, the full typed-notes pull): every document of the batch's patients that

@@ -145,13 +145,41 @@ def test_a_location_table_fault_fails_the_command_with_a_code(tmp_path):
     assert result.status == "failed" and not up.files
 
 
-def test_docdata2_note_gets_no_pdf_yet(tmp_path):
+CDA = (b'<?xml version="1.0"?><ClinicalDocument xmlns="urn:hl7-org:v3"><title>Imaging Report</title>'
+       b'<effectiveTime value="20240502"/><component><structuredBody><component><section><title>Impression</title>'
+       b'<text><paragraph>No acute findings in the synthetic study.</paragraph></text></section></component>'
+       b'</structuredBody></component></ClinicalDocument>')
+
+
+def run_data2(tmp_path, data2):
     uploader = FakeUploader()
-    ehr = FakeEhr(s09=[doc("301")], data2={"301": [b"<Report>x</Report>"]}, prints={"301": PRINT})
+    ehr = FakeEhr(s09=[doc("301")], data2={"301": data2}, prints={"301": PRINT})
     result = _run(_ctx(tmp_path, ehr, uploader), "extract_note_text", document_ids=["301"], pdf=True, locations=PLACES)
-    (row,) = _part(uploader, "note_text")
-    assert (row["pdf_status"], row["pdf_reason"]) == ("not_built", "NOTE_DOCDATA2") and key("301") not in uploader.files
-    assert result.counts["pdf"] == 0 and result.counts["pdf_failed"] == 0 and result.status == "ok"
+    return result, uploader
+
+
+def test_an_xml_note_gets_a_pdf_with_its_text_and_the_print_header(tmp_path):
+    result, up = run_data2(tmp_path, [CDA])
+    text = PdfReader(io.BytesIO(up.files[key("301")])).pages[0].extract_text()
+    for shown in ("Imaging Report", "Impression", "No acute findings in the synthetic study.", "Ann Q TESTPATIENT"):
+        assert shown in text
+    (row,) = _part(up, "note_text")
+    assert (row["src_note_format"], row["pdf_status"]) == ("xml", "uploaded") and row["pdf_s3_key"] == key("301")
+    assert up.files[keys.patient_document_key(CLIENT, "TP-1001", "301", "note.xml")] == CDA       # stored copy as it is
+    assert result.counts["pdf"] == 1 and result.status == "ok"
+
+
+def test_an_xml_note_that_is_not_a_cda_document_fails_its_pdf_only(tmp_path):
+    result, up = run_data2(tmp_path, [b"<Report>x</Report>"])
+    (row,) = _part(up, "note_text")
+    assert (row["status"], row["pdf_status"], row["pdf_reason"]) == ("uploaded", "failed", "XML_UNREADABLE")
+    assert key("301") not in up.files and result.counts["pdf_failed"] == 1
+
+
+def test_plain_text_held_in_docdata2_gets_a_pdf_too(tmp_path):
+    result, up = run_data2(tmp_path, [b"Plain synthetic report text for the PDF."])
+    assert "Plain synthetic report text" in PdfReader(io.BytesIO(up.files[key("301")])).pages[0].extract_text()
+    assert result.counts["pdf"] == 1
 
 
 @pytest.mark.parametrize(("limit", "value", "reason"), [("MAX_PAGES", 0, "OVER_PAGE_LIMIT"),

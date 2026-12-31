@@ -115,8 +115,9 @@ def note_row(row: Mapping[str, str]) -> dict[str, str]:
     as its encounter PDF (D5, client 12/15). A signed addendum is printed inside its note's PDF -> excluded
     NOTE_ADDENDUM_IN_PDF; a note that only points to an attached file -> excluded NOTE_ATTACHED_FILE (the file moves with
     extract_documents); no PDF built -> excluded NOTE_PDF_NOT_BUILT; a failed / over-limit PDF -> failed / rejected with
-    the PDF's reason. An XML note goes as stored (#43); a note whose text did not move keeps its status. The PDF's size is
-    not in the part (size blank: verified by SHA-256 only)."""
+    the PDF's reason. An XML note is delivered as its PDF too (#43: athena takes no XML, 12/30; agent 3.12.0 builds it); a
+    note whose text did not move keeps its status. The PDF's size is not in the part (size blank: verified by SHA-256
+    only)."""
     doc, part, fmt = row["src_document_id"], row["src_part_document_id"], row[NOTE_MARKER]
     out = {**row, "Middle Name": row.get("Middle Name", ""), "src_extref_id": "" if part == doc else part,
            "src_file_extension": fmt}
@@ -126,7 +127,7 @@ def note_row(row: Mapping[str, str]) -> dict[str, str]:
 
     if part != doc:
         return left_out("excluded", "NOTE_ADDENDUM_IN_PDF")
-    if fmt == "xml" or row["status"] != "uploaded":
+    if row["status"] != "uploaded":
         return out
     pdf = row["pdf_status"]
     if pdf in ("uploaded", "rejected"):

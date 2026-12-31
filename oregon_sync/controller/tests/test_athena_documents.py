@@ -375,10 +375,16 @@ def test_a_note_without_a_pdf_run_is_excluded_not_delivered_as_rtf(tmp_path):
     assert exception_rows(tmp_path) == [["101", "", "excluded", "NOTE_PDF_NOT_BUILT"]]
 
 
-def test_an_xml_note_is_delivered_as_stored(tmp_path):
+def test_an_xml_note_is_delivered_as_its_pdf_not_as_xml(tmp_path):
+    counts = build_notes(tmp_path, [note(doc="102", fmt="xml", s3_key=KEY_XML)])      # athena takes no XML (12/30)
+    assert counts.delivered == 1 and delivered_links(tmp_path) == [f"s3://{BUCKET}/{KEY_PDF}"]
+
+
+def test_an_xml_note_of_an_older_run_without_its_pdf_is_excluded(tmp_path):
     row = note(doc="102", fmt="xml", pdf_status="not_built", pdf_reason="NOTE_DOCDATA2", s3_key=KEY_XML)
     counts = build_notes(tmp_path, [row])
-    assert counts.delivered == 1 and delivered_links(tmp_path) == [f"s3://{BUCKET}/{KEY_XML}"]
+    assert (counts.delivered, counts.excluded) == (0, 1)
+    assert exception_rows(tmp_path) == [["102", "", "excluded", "NOTE_PDF_NOT_BUILT"]]
 
 
 def test_a_failed_pdf_is_failed_with_the_pdf_reason(tmp_path):

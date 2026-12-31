@@ -6,6 +6,43 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.12.0 - 2026-12-31 - enhancement
+XML notes get their encounter PDF (athena takes no XML): HL7 CDA read with the standard library
+
+### Added
+- `agent/cda_text.py`: an HL7 CDA document (the XML notes held in `ML.DOCDATA2` - results, reports, outside records;
+  6,267 moving documents, Q39/Q40) as readable text: title, date, author, then each section (nested too) with its
+  narrative - paragraphs and line breaks as lines, list items as `- item`, table rows as `cell | cell` (caption and
+  header row first). The patient block of the CDA header is left out (the PDF header prints the patient from the EHR).
+  Standard library only - nothing new to install on the client machine. A DOCTYPE / ENTITY declaration is refused before
+  parsing, so entity expansion can never run.
+- Reason codes `XML_UNREADABLE` (XML that is not a readable CDA document) and `NON_XML_BODY` (a CDA holding a non-XML
+  body) in `common/protocol.py`.
+
+### Changed
+- `extract_note_text` with `pdf=true`: a note whose content is in `ML.DOCDATA2` now gets its encounter PDF like a typed
+  note (`<patient>/<SDID>_encounter.pdf`, same athenaFlow print header): an XML note through `cda_text`, plain text as it
+  is. Before, it got `pdf_status not_built / NOTE_DOCDATA2`. XML that is not a readable CDA -> `pdf_status failed` with
+  the reason; the stored copy (`<SDID>_note.xml`) still moves. athena takes no XML (athena via Sam 12/30, decision #43),
+  user OK 12/31.
+
+### ETL builder (our side - not in the agent bundle)
+- `athena_documents.note_row`: an XML note is delivered as its PDF (was: the XML as stored); an XML note of an older run
+  without a PDF is excluded `NOTE_PDF_NOT_BUILT`.
+- `athena_documents`: PM-held `.msg` / `.html` / `.htm` files are excluded `ONA_NOT_NEEDED_PM_FILE` (#39, Connie 12/30);
+  never in the may-error files.
+- `documents_tool`: athena loads use `--identity-name Smartlink` (athena 12/30, Option B: read-only key in athena's vault;
+  policy `aws/athena-import-read-policy.json`).
+- Query pack 20261231.2: L6 (the #38 examples checked for content in signed addenda) and Q44 (empty-note recount).
+
+### Deploy
+- `agent_release_tool publish --version 3.12.0` then `update --version 3.12.0` (with `--profile slh-oregano-agent`).
+  No new package.
+
+### Verified
+- oregon_sync suite: all passed. 8 real XML notes (12/29 sample, 16 KB - 1.5 MB) read and rendered on the workstation:
+  1-25 pages each, no unknown characters, all under athena's 175-page limit.
+
 ## 3.11.0 - 2026-12-30 - enhancement
 extract_note_text all-notes mode: the agent finds every moving typed note of a patient batch (full typed-notes pull)
 

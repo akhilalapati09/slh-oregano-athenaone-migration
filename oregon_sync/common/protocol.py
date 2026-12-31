@@ -34,6 +34,8 @@ REASONS = (
     "NOTE_PRINT_FAILED",
     # extract_note_text with pdf=true (3.4.0): the encounter PDF could not be built; a font it needs is not on the machine
     "PDF_RENDER_FAILED", "PDF_FONT_MISSING",
+    # extract_note_text with pdf=true (3.12.0): an XML note that is not a readable HL7 CDA document; a CDA holding a non-XML body
+    "XML_UNREADABLE", "NON_XML_BODY",
     # encounter_run (3.5.0): another run is open; there is none; nothing to do; a note listed under two patients
     "JOB_OPEN", "NO_JOB", "NO_PATIENTS", "DOCUMENT_TWO_PATIENTS",
 )
