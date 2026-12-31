@@ -36,6 +36,8 @@ REASONS = (
     "PDF_RENDER_FAILED", "PDF_FONT_MISSING",
     # extract_note_text with pdf=true (3.12.0): an XML note that is not a readable HL7 CDA document; a CDA holding a non-XML body
     "XML_UNREADABLE", "NON_XML_BODY",
+    # (3.12.2): a character of the XML note would not be printed - no PDF rather than a short one
+    "XML_TEXT_INCOMPLETE",
     # encounter_run (3.5.0): another run is open; there is none; nothing to do; a note listed under two patients
     "JOB_OPEN", "NO_JOB", "NO_PATIENTS", "DOCUMENT_TWO_PATIENTS",
 )

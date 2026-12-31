@@ -193,3 +193,12 @@ def test_pdf_over_the_athena_limit_is_uploaded_and_flagged(tmp_path, monkeypatch
     assert (row["pdf_status"], row["pdf_reason"]) == ("rejected", reason)
     assert (result.counts["pdf"], result.counts["pdf_rejected"]) == (0, 1)
     assert [(i.ref, i.status, i.reason) for i in result.items] == [("301:pdf", "rejected", reason)]
+
+
+def test_an_xml_note_that_would_print_short_gets_no_pdf(tmp_path, monkeypatch):
+    from oregon_sync.agent import cda_text
+    monkeypatch.setattr(cda_text, "_escape", lambda text: text.replace("N", ""))
+    result, up = run_data2(tmp_path, [CDA])
+    (row,) = _part(up, "note_text")
+    assert (row["status"], row["pdf_status"], row["pdf_reason"]) == ("uploaded", "failed", "XML_TEXT_INCOMPLETE")
+    assert key("301") not in up.files and result.counts["pdf_failed"] == 1

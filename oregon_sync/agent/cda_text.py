@@ -1,19 +1,28 @@
 """An HL7 CDA document (the 6,267 XML notes held in ML.DOCDATA2 - results, reports, outside records) as RTF, so the agent
 builds its encounter PDF through the same RTF reader and layout as a typed note (athena takes no XML, 12/30).
 
-    rtf = cda_rtf(xml_bytes)        # CdaUnreadable("XML_UNREADABLE" | "NON_XML_BODY") when it is not a readable CDA
+    rtf = cda_rtf(xml_bytes)        # CdaUnreadable(reason): XML_UNREADABLE | NON_XML_BODY | XML_TEXT_INCOMPLETE
 
 What it prints, the way a CDA viewer shows it: the title (bold), 'Date: MM/DD/YYYY HH:MM', 'Author: ...', then per section
 (nested sections too) its title (bold) and narrative block - paragraphs and line breaks as lines, list items as bullets,
 Bold / Italics / Underline style codes kept, and tables as real bordered tables (header row bold and shaded, columns sized
-to their text across the 6.5 inch page width, text wrapping inside each cell). The patient block of the CDA header is left
-out: the PDF header already prints the patient from the EHR. Standard library only (no new package on the client machine);
+to their text across the 6.5 inch page width, text wrapping inside each cell). Section-level participants (author, subject,
+informant) follow their section's text. Then 'Document Details': every CDA header block in document order - the patient
+as the document sent it, author, custodian, recipients, participants, service event and performers, the encounter,
+authenticators - each as 'Field: value' lines (names, addresses, phones, times, coded values' display names, any other
+text). Coded entries (<entry>) are not printed: they are the machine-coded copy of the narrative, as in any CDA viewer.
+
+Completeness (user 12/31: not a single character may be lost): after building, every text node of the document outside
+the coded entries is looked up, in order, in the text rtf_reader reads back from the RTF; one missing -> CdaUnreadable
+XML_TEXT_INCOMPLETE and no PDF is made. Standard library only (no new package on the client machine);
 a DOCTYPE / ENTITY declaration is refused before parsing, so entity expansion can never run. Pure: no logging - the text is
 patient data."""
 from __future__ import annotations
 
 import re
 import xml.etree.ElementTree as ET
+
+from oregon_sync.agent.rtf_reader import Paragraph, read_rtf
 
 NS = "{urn:hl7-org:v3}"
 PAGE_TWIPS = 9360                                     # 6.5 inch between the 1 inch margins of the print
@@ -24,6 +33,29 @@ TITLE, HEADING = "\\pard\\sa80\\f0\\fs24\\b ", "\\pard\\sb200\\sa60\\f0\\fs22\\b
 TEXT, BULLET, CELL = "\\pard\\f0\\fs20 ", "\\pard\\li360\\fi-200\\f0\\fs20 ", "\\pard\\intbl\\f0\\fs18 "
 CELL_BORDERS = "\\clbrdrt\\brdrs\\brdrw10\\clbrdrl\\brdrs\\brdrw10\\clbrdrb\\brdrs\\brdrw10\\clbrdrr\\brdrs\\brdrw10"
 STYLES = {"bold": "\\b", "italics": "\\i", "underline": "\\ul"}
+BLOCK, SUB_BLOCK, FIELD = "\\pard\\sb120\\f0\\fs20\\b ", "\\pard\\li180\\sb40\\f0\\fs20\\i ", "\\pard\\li360\\f0\\fs20 "
+# root elements that only carry codes / ids in attributes, or are printed elsewhere (title, body)
+HEADER_SKIP = frozenset({"realmCode", "typeId", "templateId", "id", "code", "title", "effectiveTime", "confidentialityCode",
+                         "languageCode", "setId", "versionNumber", "component"})
+SECTION_SKIP = frozenset({"templateId", "id", "code", "title", "text", "confidentialityCode", "languageCode", "entry",
+                          "component"})
+BLOCK_LABELS = {"recordTarget": "Patient (as sent in the document)", "author": "Author", "dataEnterer": "Data Enterer",
+                "informant": "Informant", "custodian": "Custodian", "informationRecipient": "Information Recipient",
+                "legalAuthenticator": "Legal Authenticator", "authenticator": "Authenticator", "participant": "Participant",
+                "inFulfillmentOf": "In Fulfillment Of", "documentationOf": "Documentation Of",
+                "relatedDocument": "Related Document", "authorization": "Authorization", "componentOf": "Encounter",
+                "subject": "Subject"}
+SUB_BLOCKS = {"performer": "Performer", "encounterParticipant": "Encounter Participant", "responsibleParty": "Responsible Party",
+              "guardian": "Guardian", "languageCommunication": "Language", "providerOrganization": "Provider Organization",
+              "birthplace": "Birthplace", "serviceEvent": "Service Event", "order": "Order", "parentDocument": "Parent Document",
+              "consent": "Consent"}
+ORGANIZATIONS = frozenset({"representedOrganization", "scopingOrganization", "receivedOrganization", "wholeOrganization",
+                           "serviceProviderOrganization", "providerOrganization", "representedCustodianOrganization"})
+CODE_LABELS = {"code": "Type", "functionCode": "Role", "administrativeGenderCode": "Gender", "raceCode": "Race",
+               "ethnicGroupCode": "Ethnicity", "languageCode": "Language", "maritalStatusCode": "Marital Status",
+               "religiousAffiliationCode": "Religion", "priorityCode": "Priority", "modeCode": "Mode"}
+TIMES = {"time": "Time", "effectiveTime": "Time", "birthTime": "Date of Birth"}
+TELECOM = {"tel": "Phone", "fax": "Fax", "mailto": "Email", "http": "Web", "https": "Web"}
 _SPACE = re.compile(r"\s+")
 
 
@@ -232,6 +264,133 @@ def _heading(element: ET.Element | None, pard: str) -> str:
     return pard + _escape(text) + "\\b0\\par\n" if text else ""
 
 
+def _label(tag: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", " ", tag).capitalize()
+
+
+def _field(label: str, value: str) -> str:
+    return FIELD + "{\\b " + _escape(label) + ":} " + _escape(value) + "\\par\n" if _line(value) else ""
+
+
+def _time(element: ET.Element) -> str:
+    value = element.get("value", "")
+    return _when(value) or value
+
+
+def _telecom(element: ET.Element) -> str:
+    value = element.get("value", "")
+    scheme, _, rest = value.partition(":")
+    return _field(TELECOM.get(scheme.lower(), "Contact"), rest if scheme.lower() in TELECOM else value)
+
+
+class _Details:
+    """'Field: value' lines of a header block, in document order; every text node of the block is printed."""
+
+    def __init__(self) -> None:
+        self.out: list[str] = []
+
+    def block(self, element: ET.Element, label: str) -> None:
+        self.out.append(BLOCK + _escape(label) + "\\b0\\par\n")
+        self._own(element)
+        self.walk(element)
+
+    def _own(self, element: ET.Element, label: str = "Text") -> None:
+        if element.text and _line(element.text):
+            self.out.append(_field(label, element.text))
+
+    def walk(self, element: ET.Element) -> None:
+        parent = _local(element)
+        for child in element:
+            tag = _local(child)
+            if tag == "name":
+                label = "Organization" if parent in ORGANIZATIONS else "Location" if parent == "location" else "Name"
+                self.out.append(_field(label, " ".join(child.itertext())))
+            elif tag == "addr":
+                self.out.append(_field("Address", " ".join(child.itertext())))
+            elif tag == "telecom":
+                self.out.append(_telecom(child))
+                self._own(child)
+            elif tag in TIMES:
+                low, high = child.find(f"{NS}low"), child.find(f"{NS}high")
+                if low is not None or high is not None:
+                    span = " - ".join(_time(t) for t in (low, high) if t is not None and _time(t))
+                    self.out.append(_field("Period", span))
+                else:
+                    self.out.append(_field(TIMES[tag], _time(child)))
+                self._own(child)
+                self.walk(child)
+            elif tag in SUB_BLOCKS:
+                self.out.append(SUB_BLOCK + _escape(SUB_BLOCKS[tag]) + "\\i0\\par\n")
+                self._own(child)
+                self.walk(child)
+            else:
+                if child.get("displayName"):
+                    self.out.append(_field(CODE_LABELS.get(tag, _label(tag)), child.get("displayName", "")))
+                self._own(child, _label(tag))
+                self.walk(child)
+            if child.tail and _line(child.tail):
+                self.out.append(_field("Text", child.tail))
+
+    def rtf(self) -> str:
+        return "".join(self.out)
+
+
+def _has_content(element: ET.Element) -> bool:
+    return bool(_line("".join(element.itertext()))) or any(
+        e.get("displayName") or (_local(e) in ("telecom", *TIMES, "low", "high") and e.get("value")) for e in element.iter())
+
+
+def _document_details(root: ET.Element) -> str:
+    blocks = [e for e in root if _local(e) not in HEADER_SKIP and _has_content(e)]
+    if not blocks:
+        return ""
+    details = _Details()
+    for element in blocks:
+        details.block(element, BLOCK_LABELS.get(_local(element), _label(_local(element))))
+    return HEADING + "Document Details\\b0\\par\n" + details.rtf()
+
+
+def _text_nodes(element: ET.Element) -> list[str]:
+    """Every non-blank text node of the element, document order, whitespace removed; coded entries left out."""
+    out = ["".join(element.text.split())] if element.text and element.text.strip() else []
+    for child in element:
+        if _local(child) != "entry":
+            out += _text_nodes(child)
+        if child.tail and child.tail.strip():
+            out.append("".join(child.tail.split()))
+    return out
+
+
+def _expected(root: ET.Element) -> list[str]:
+    """The document's readable text in the order the RTF prints it: title, the body sections, then the header blocks."""
+    title = root.find(f"{NS}title")
+    out = _text_nodes(title) if title is not None else []
+    body = root.find(f"{NS}component/{NS}structuredBody")
+    if body is not None:
+        out += _text_nodes(body)
+    for element in root:
+        if _local(element) not in ("title", "component"):
+            out += _text_nodes(element)
+    return out
+
+
+def _printed(rtf: str) -> str:
+    texts = []
+    for block in read_rtf(rtf):
+        paragraphs = [block] if isinstance(block, Paragraph) else [p for c in block.cells for p in c.paragraphs]
+        texts += [p.text for p in paragraphs]
+    return "".join("".join(texts).split())
+
+
+def _check_complete(root: ET.Element, rtf: str) -> None:
+    printed, at = _printed(rtf), 0
+    for node in _expected(root):
+        found = printed.find(node, at)
+        if found < 0:
+            raise CdaUnreadable("XML_TEXT_INCOMPLETE")
+        at = found + len(node)
+
+
 def _section(section: ET.Element, out: list[str]) -> None:
     out.append(_heading(section.find(f"{NS}title"), HEADING))
     text = section.find(f"{NS}text")
@@ -240,6 +399,12 @@ def _section(section: ET.Element, out: list[str]) -> None:
         writer.walk(text)
         writer.end()
         out.append(writer.rtf())
+    extra = [e for e in section if _local(e) not in SECTION_SKIP and _has_content(e)]
+    if extra:
+        found = _Details()
+        for element in extra:
+            found.block(element, BLOCK_LABELS.get(_local(element), _label(_local(element))))
+        out.append(found.rtf())
     for inner in section.findall(f"{NS}component/{NS}section"):
         _section(inner, out)
 
@@ -263,4 +428,7 @@ def cda_rtf(data: bytes) -> str:
         out.append(TEXT + _escape(f"Author: {author}") + "\\par\n")
     for section in root.findall(f"{NS}component/{NS}structuredBody/{NS}component/{NS}section"):
         _section(section, out)
-    return "".join(out) + "}"
+    out.append(_document_details(root))
+    rtf = "".join(out) + "}"
+    _check_complete(root, rtf)
+    return rtf

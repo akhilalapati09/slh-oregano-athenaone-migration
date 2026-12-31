@@ -6,6 +6,29 @@ Semantic versions MAJOR.MINOR.PATCH: feature addition -> MAJOR, minor enhancemen
 Added / Changed / Fixed / Removed, ETL builder (our side - not in the agent bundle, takes effect on the next build), Deploy,
 Verified. Releases live in `s3://<bucket>/migration/Oregon/query-packs/agent-releases/<version>/`.
 
+## 3.12.2 - 2026-12-31 - fix
+XML-note PDFs: Document Details (the CDA header) printed + completeness check (no character lost, else no PDF)
+
+### Added
+- XML-note PDFs end with **Document Details**: every CDA header block in document order - the patient as the document sent
+  it, author, custodian, information recipients, participants, service event and performers, the encounter (type, time,
+  location, participants), authenticators - as bold block labels and `Field: value` lines (names, organizations,
+  addresses, phones / email, times and periods, coded values' display names, any other text). Section-level author /
+  subject / informant print after their section's text. Coded entries (`<entry>`) stay out: the machine-coded copy of the
+  narrative, as in any CDA viewer. (User 12/31: header details were the only text not printed.)
+- **Completeness check** in `cda_rtf` (user 12/31: not a single character may be lost): after building, every text node
+  of the document outside the coded entries is looked up, in order, in the text rtf_reader reads back from the RTF; one
+  missing -> `pdf_status failed / XML_TEXT_INCOMPLETE`, no PDF (the stored XML still moves). New reason code
+  `XML_TEXT_INCOMPLETE` in `common/protocol.py`.
+
+### Deploy
+- `agent_release_tool publish --version 3.12.2` then `update --version 3.12.2` (`--profile slh-oregano-agent`). No new
+  package.
+
+### Verified
+- oregon_sync suite 2791 passed; 30 cda_text tests. Character-level audit (independent of cda_text) on 8 real XML samples:
+  body 0 missing / 0 extra / same order, header 0 missing / in order, RTF -> PDF text 0 missing.
+
 ## 3.12.1 - 2026-12-31 - fix
 XML-note PDFs print real tables (bordered, columns sized to their text) instead of pipe-joined lines
 
